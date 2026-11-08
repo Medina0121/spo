@@ -12,6 +12,13 @@ import {
 import AppError from "../errors/AppError.js";
 // [#11] sanitizador centralizado
 import { sanitizeFileName } from "../utils/files.js";
+// [#FIX-DEEZER-SCORE] Scoring de resultados y tope de calidad gratuita.
+import {
+  scoreDeezerResult,
+  isAcceptableDeezerResult,
+  effectiveQuality,
+  extensionForQuality,
+} from "./scoring.js";
 
 const QUALITY_MAP = {
   1: "MP3_128",
@@ -93,8 +100,15 @@ export default class DeezerDownloader {
 
   /**
    * Busca una pista en Deezer por artista + título usando la API pública.
+   *
+   * [#FIX-DEEZER-SCORE] Antes devolvía results[0] SIN verificar nada:
+   * con títulos comunes descargaba la pista equivocada y el upgrade
+   * sobrescribía el archivo correcto. Ahora se puntúan los 5
+   * resultados (artista + título + duración) y solo se acepta el mejor
+   * si pasa el umbral. Si ninguno pasa, devuelve null: mejor no
+   * mejorar que mejorar con la pista equivocada.
    */
-  async searchTrack(artist, title) {
+  async searchTrack(artist, title, duration = null) {
     const queries = [
       `artist:"${artist}" track:"${title}"`,
       `${artist} ${title}`,
@@ -123,16 +137,38 @@ export default class DeezerDownloader {
           const results = data?.data ?? [];
           if (results.length === 0) break;
 
-          const match = results[0];
+          const scored = results
+            .map((r) => ({
+              result: r,
+              ...scoreDeezerResult(r, artist, title, duration),
+            }))
+            .sort((a, b) => b.score - a.score);
+          for (const s of scored.slice(0, 3)) {
+            this.#logger.debug(
+              `  🔍 Deezer candidato [${Math.round(s.score)}]: "${s.result.artist?.name}" - "${s.result.title}" (id=${s.result.id})`,
+            );
+          }
+
+          const best = scored[0];
+          if (
+            best &&
+            isAcceptableDeezerResult(best.result, artist, title, duration)
+          ) {
+            const match = best.result;
+            this.#logger.debug(
+              `  🔍 Deezer: "${match.artist?.name}" - "${match.title}" (id=${match.id}, score ${Math.round(best.score)})`,
+            );
+            return {
+              id: String(match.id),
+              title: match.title,
+              artist: match.artist?.name ?? "",
+              duration: match.duration,
+            };
+          }
           this.#logger.debug(
-            `  🔍 Deezer: "${match.artist?.name}" - "${match.title}" (id=${match.id})`,
+            `  ⚠️ Deezer: ningún resultado aceptable para "${artist} - ${title}" (mejor score ${best ? Math.round(best.score) : "n/a"}).`,
           );
-          return {
-            id: String(match.id),
-            title: match.title,
-            artist: match.artist?.name ?? "",
-            duration: match.duration,
-          };
+          return null;
         } catch (err) {
           this.#logger.debug(`  ⚠️ Error buscando en Deezer: ${err.message}`);
           if (attempt === 2) break;
@@ -154,12 +190,23 @@ export default class DeezerDownloader {
     // [#11] Sanitizador unificado
     const safeArtist = sanitizeFileName(meta.artist || "Unknown Artist");
     const safeTitle = sanitizeFileName(meta.title || "Unknown Title");
-    const expectedFileName = `${safeArtist} - ${safeTitle}.mp3`;
-    const expectedFilePath = path.join(destination, expectedFileName);
 
     // [#29] Forzamos a número; si "quality" venía como string "1", antes
     // QUALITY_MAP[quality] caía al ?? y mostraba el string literal.
-    const quality = Number(this.#config.get("deezer.quality", 1)) || 1;
+    const requestedQuality = Number(this.#config.get("deezer.quality", 1)) || 1;
+    // [#FIX-DEEZER-FREE] FLAC (quality 9) exige Deezer HiFi (de pago).
+    // El proyecto es 100% gratis: se baja a MP3_320 con aviso.
+    const quality = effectiveQuality(requestedQuality);
+    if (quality !== requestedQuality) {
+      this.#logger.warn(
+        `  ⚠️ Deezer quality 9 (FLAC) requiere HiFi de pago. El proyecto es gratis: usando MP3_320.`,
+      );
+    }
+    // [#FIX-DEEZER-EXT] La extensión depende de la calidad: antes un
+    // FLAC quedaba guardado como .mp3 y mentía sobre su contenido.
+    const ext = extensionForQuality(quality);
+    const expectedFileName = `${safeArtist} - ${safeTitle}${ext}`;
+    const expectedFilePath = path.join(destination, expectedFileName);
 
     this.#logger.info(
       `  ⬇ Deezer (${QUALITY_MAP[quality] ?? quality}): ${expectedFileName}`,
@@ -262,19 +309,25 @@ export default class DeezerDownloader {
   async searchAndDownload(artist, title, destination, opts = {}) {
     const safeArtist = sanitizeFileName(artist || "Unknown Artist");
     const safeTitle = sanitizeFileName(title || "Unknown Title");
+    // [#FIX-DEEZER-EXT] Extensión según la calidad efectiva (ver
+    // downloadById): un FLAC nunca debe nacer como .mp3.
+    const quality = effectiveQuality(
+      Number(this.#config.get("deezer.quality", 1)) || 1,
+    );
+    const ext = extensionForQuality(quality);
     const expectedFilePath = path.join(
       destination,
-      `${safeArtist} - ${safeTitle}.mp3`,
+      `${safeArtist} - ${safeTitle}${ext}`,
     );
 
     if (fs.existsSync(expectedFilePath) && !opts.overwrite) {
       this.#logger.info(
-        `  ⏭ Deezer: ya existe ${safeArtist} - ${safeTitle}.mp3`,
+        `  ⏭ Deezer: ya existe ${safeArtist} - ${safeTitle}${ext}`,
       );
       return { file: expectedFilePath, success: true, skipped: true };
     }
 
-    const found = await this.searchTrack(artist, title);
+    const found = await this.searchTrack(artist, title, opts.duration ?? null);
     if (!found) {
       throw new AppError(
         `Sin coincidencias en Deezer para "${artist} - ${title}"`,

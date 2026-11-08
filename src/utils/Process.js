@@ -32,8 +32,14 @@ export default class Process extends EventEmitter {
     this.#options = options;
   }
 
-  run({ timeoutMs = 600_000 } = {}) {
+  run({ timeoutMs = 600_000, signal = null } = {}) {
     return new Promise((resolve, reject) => {
+      // [#FIX-ABORT] Si la señal ya viene abortada, no spawnear nada.
+      if (signal?.aborted) {
+        reject(new AppError("Proceso abortado antes de arrancar", "PROCESS_ABORTED"));
+        return;
+      }
+
       const child = spawn(this.#command, this.#args, {
         shell: false,
         windowsHide: true,
@@ -56,10 +62,10 @@ export default class Process extends EventEmitter {
       let stderr = "";
       let buffer = "";
       let timedOut = false;
+      let aborted = false;
       let killTimer = null;
 
-      const timer = setTimeout(() => {
-        timedOut = true;
+      const killChild = () => {
         // [#26] SIGTERM primero (permite cleanup), SIGKILL tras 2s.
         try {
           child.kill("SIGTERM");
@@ -73,7 +79,21 @@ export default class Process extends EventEmitter {
             /* ignorar */
           }
         }, 2000);
+      };
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        killChild();
       }, timeoutMs);
+
+      // [#FIX-ABORT] AbortSignal externo (lo dispara DownloadQueue
+      // cuando el timeout de la tarea gana): matar al hijo de inmediato
+      // en vez de dejarlo escribiendo en disco después del reporte.
+      const onAbort = () => {
+        aborted = true;
+        killChild();
+      };
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
 
       const onChunk = (stream) => (data) => {
         const text = data.toString();
@@ -104,6 +124,7 @@ export default class Process extends EventEmitter {
       const cleanup = () => {
         clearTimeout(timer);
         if (killTimer) clearTimeout(killTimer);
+        if (signal) signal.removeEventListener("abort", onAbort);
         ACTIVE_CHILDREN.delete(child);
       };
 
@@ -114,6 +135,13 @@ export default class Process extends EventEmitter {
 
       child.on("close", (code) => {
         cleanup();
+
+        if (aborted) {
+          reject(
+            new AppError("Proceso abortado (timeout de la cola)", "PROCESS_ABORTED"),
+          );
+          return;
+        }
 
         if (timedOut) {
           reject(

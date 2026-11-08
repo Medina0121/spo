@@ -16,6 +16,17 @@ const KNOWN_FAILURE_PATTERNS = [
   },
 ];
 
+// [#FIX-BLACKLIST-TTL] TTL por motivo. Los fallos permanentes (privado,
+// eliminado, no disponible, geo-bloqueo) bloquean 30 días; los
+// transitorios (p. ej. "age-restricted" por cookies expiradas) solo 1
+// día: un error temporal no debe castigar una URL un mes entero.
+export const TRANSIENT_FAILURE_REASONS = new Set(["age-restricted"]);
+export const TRANSIENT_FAILURE_TTL_MS = 24 * 3600 * 1000; // 1 día
+
+export function isTransientFailureReason(reason) {
+  return TRANSIENT_FAILURE_REASONS.has(reason);
+}
+
 export function classifyYtDlpFailure(message) {
   const msg = String(message || "");
   for (const { regex, reason } of KNOWN_FAILURE_PATTERNS) {
@@ -58,8 +69,14 @@ export default class KnownFailedUrls {
       const now = Date.now();
       let expiradas = 0;
       for (const [id, entry] of Object.entries(raw.urls ?? {})) {
-        const addedAt = entry?.addedAt ? new Date(entry.addedAt).getTime() : 0;
-        if (now - addedAt > this.#ttlMs) {
+        // [#FIX-BLACKLIST-TTL] Preferir expiresAt por entrada; si la
+        // entrada es vieja (sin expiresAt), calcularlo desde addedAt.
+        const expiresAt = entry?.expiresAt
+          ? new Date(entry.expiresAt).getTime()
+          : entry?.addedAt
+            ? new Date(entry.addedAt).getTime() + this.#ttlMs
+            : 0;
+        if (now > expiresAt) {
           expiradas++;
           continue;
         }
@@ -83,9 +100,15 @@ export default class KnownFailedUrls {
 
   add(videoId, reason) {
     if (this.#urls.has(videoId)) return false;
+    // [#FIX-BLACKLIST-TTL] Cada entrada guarda su propio expiresAt: el
+    // TTL depende del motivo (transitorio = 1 día, permanente = ttlMs).
+    const ttlMs = isTransientFailureReason(reason)
+      ? TRANSIENT_FAILURE_TTL_MS
+      : this.#ttlMs;
     this.#urls.set(videoId, {
       reason,
       addedAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + ttlMs).toISOString(),
     });
     this.#dirty = true;
     return true;

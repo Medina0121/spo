@@ -60,25 +60,36 @@ export default class DownloadQueue {
       this.#running++;
 
       (async () => {
+        // [#FIX-ABORT] Cada tarea tiene su propio AbortController. El
+        // handler lo recibe como argumento y debe pasarlo a Process.run
+        // (spotdl / yt-dlp). Cuando el timeout gana, abortamos la señal
+        // y el hijo muere de verdad: antes el Promise.race solo
+        // liberaba el slot y el proceso fantasma seguía vivo, pudiendo
+        // escribir el archivo DESPUÉS de que el reporte ya dijera que
+        // la pista faltaba.
+        const controller = new AbortController();
+        let timer = null;
         try {
           let result;
           if (item.timeoutMs > 0) {
+            const timeoutPromise = new Promise((_, rej) => {
+              timer = setTimeout(() => {
+                controller.abort();
+                rej(new Error(`Task timeout ${item.timeoutMs}ms`));
+              }, item.timeoutMs);
+            });
             result = await Promise.race([
-              item.handler(),
-              new Promise((_, rej) =>
-                setTimeout(
-                  () => rej(new Error(`Task timeout ${item.timeoutMs}ms`)),
-                  item.timeoutMs,
-                ),
-              ),
+              item.handler(controller.signal),
+              timeoutPromise,
             ]);
           } else {
-            result = await item.handler();
+            result = await item.handler(controller.signal);
           }
           item.resolve(result);
         } catch (error) {
           item.reject(error);
         } finally {
+          if (timer) clearTimeout(timer);
           this.#running--;
           this.#next();
         }

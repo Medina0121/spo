@@ -1,3 +1,25 @@
+# Dependencias
 node_modules/
+
+# Secretos — NUNCA commitear (el repo es público)
+.env
+.env.*
+!.env.example
+
+# Logs
 *.log
+
+# Archivos de estado en tiempo de ejecución (cachés, reportes, cookies)
+cookies.txt
+last-run.json
+*-cache.json
+known-failed-urls.json
+meta-sync-failures.json
+lyrics-providers.json
+test-deezer.mp3
+*.tmp
+
+# Sistema
 .DS_Store
+# Entorno virtual local de Python (pruebas)
+.venv/

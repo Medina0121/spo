@@ -1,15 +1,16 @@
 {
   "name": "download-spo",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "CLI para descargar música desde Spotify (100% gratis, sin cuentas premium): spotdl para metadata, yt-dlp como fallback, letras .lrc sincronizadas y reporte JSON.",
+  "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
+    "test": "node --test \"test/*.test.js\"",
     "test-deezer": "node src/test/test-deezer.js"
   },
-  "keywords": [],
-  "author": "",
+  "keywords": ["spotify", "music", "downloader", "yt-dlp", "spotdl", "cli", "lyrics"],
+  "author": "Arturo Medina",
   "license": "ISC",
   "devEngines": {
     "packageManager": {

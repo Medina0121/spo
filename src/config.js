@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import AppError from "./errors/AppError.js";
+import { deepMerge } from "./utils/deepMerge.js";
 import "dotenv/config";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -45,6 +46,15 @@ const DEFAULTS = {
     ytdlp_timeout_ms: 5 * 60_000,
     cookies_extract_timeout_ms: 60_000,
     proxy: { enabled: false, url: "", providers: [] },
+    // [#FIX-TOKEN] Retries ante el fallo del client token de Spotify.
+    // Antes estas claves se leían en SpotifyDownloader pero NO estaban
+    // en DEFAULTS, así que no estaban documentadas en ningún lado.
+    spotdl_token_retries: 3,
+    spotdl_token_retry_delay_ms: 5000,
+    // [#FIX-CREDS] client_id/client_secret se mantienen por compatibilidad
+    // pero HOY NO SE USAN: spotdl tiene un bug interno y los ignora al
+    // llamar a `spotdl meta`. El proyecto no los pasa por argv (antes el
+    // secret era visible con `ps`). Ver README, sección "Credenciales".
     client_id: "",
     client_secret: "",
     use_official_api: false,
@@ -64,25 +74,6 @@ const DEFAULTS = {
   logging: { level: "info", file: "spotify-dl.log" },
   paths: { music: "~/Music/Spotify", log: "~/Music/Spotify/logs" },
 };
-
-function deepMerge(base, overrides) {
-  const out = { ...base };
-  for (const [key, value] of Object.entries(overrides ?? {})) {
-    if (
-      value &&
-      typeof value === "object" &&
-      !Array.isArray(value) &&
-      typeof out[key] === "object" &&
-      out[key] !== null &&
-      !Array.isArray(out[key])
-    ) {
-      out[key] = deepMerge(out[key], value);
-    } else if (value !== undefined) {
-      out[key] = value;
-    }
-  }
-  return out;
-}
 
 function expandPath(p) {
   if (!p) return p;
@@ -233,6 +224,14 @@ export class Config {
     this.#config.spotify.cookies_extract_timeout_ms =
       Number.isFinite(cookiesT) && cookiesT > 0 ? cookiesT : 60_000;
 
+    // [#FIX-TOKEN] Normalizar retries del client token (ver DEFAULTS).
+    const tokR = Number(this.#config.spotify.spotdl_token_retries);
+    this.#config.spotify.spotdl_token_retries =
+      Number.isFinite(tokR) && tokR >= 1 ? Math.floor(tokR) : 3;
+    const tokD = Number(this.#config.spotify.spotdl_token_retry_delay_ms);
+    this.#config.spotify.spotdl_token_retry_delay_ms =
+      Number.isFinite(tokD) && tokD > 0 ? tokD : 5000;
+
     const cb = this.#config.spotify.lyrics_circuit_breaker ?? {};
     this.#config.spotify.lyrics_circuit_breaker = {
       hard_threshold:
@@ -274,4 +273,18 @@ export class Config {
   }
 }
 
-export default new Config();
+// [#FIX-TESTS] Sin instancia eager. Antes, `export default new Config()`
+// corría al importar el módulo: leía config.json (lanzaba si faltaba) y
+// creaba los directorios de música/logs. Eso impedía importar CUALQUIER
+// módulo que dependiera de config en un test sin un config.json válido.
+// Ahora la instancia se crea bajo demanda con getConfig(); los módulos
+// puros (scoring, URLs, utils) ya no arrastran ese side effect.
+export { deepMerge };
+
+let _defaultConfig = null;
+export function getConfig() {
+  if (!_defaultConfig) _defaultConfig = new Config();
+  return _defaultConfig;
+}
+
+export default getConfig;

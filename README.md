@@ -1,0 +1,149 @@
+# download-spo
+
+CLI en Node.js para descargar música desde Spotify: la pista **correcta**, en la mejor calidad gratuita posible, con metadatos completos y letra sincronizada (`.lrc`).
+
+**Regla del proyecto: todo gratis.** Nada de cuentas premium ni servicios de pago. Si una función exige pagar, no entra (o se capa a la versión gratuita).
+
+## Cómo funciona
+
+1. Lee la metadata con `spotdl save` (artista, título, duración de cada pista).
+2. Descarga el audio: por defecto con `yt-dlp` buscando en YouTube (spotdl download está deshabilitado por defecto, ver `spotify.use_spotdl_download`).
+3. Si la pista no se encuentra, la busca con scoring estricto (ver "La pista correcta").
+4. Opcionalmente, mejora la calidad con Deezer (**deshabilitado por defecto**).
+5. Busca la letra sincronizada en qqmusic → lrclib → netease y la guarda como `.lrc`.
+6. Escribe un reporte JSON en `last-run.json`.
+
+## Requisitos
+
+- Node.js 20+ y pnpm
+- Python 3.10+ con:
+  - `pip install spotdl`
+  - `pip install yt-dlp` (o el binario `yt-dlp`)
+- `ffmpeg` en el PATH (lo usan yt-dlp y spotdl para convertir/etiquetar)
+
+## Instalación
+
+```bash
+pnpm install
+cp .env.example .env   # y rellena tus valores (ver abajo)
+```
+
+> El `.env` real **nunca** se commitea (está en `.gitignore`).
+
+## Uso
+
+```bash
+# Una canción
+node src/index.js https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC
+
+# Una playlist entera
+node src/index.js https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M
+
+# Varias entradas (también valen URIs spotify:track:...)
+pnpm start https://open.spotify.com/track/XXX https://open.spotify.com/album/YYY
+```
+
+Códigos de salida: `0` = todas las pistas tienen archivo; `1` = alguna pista sin archivo, o no se pudo leer la metadata de ninguna entrada, o error fatal. Un run que no descarga nada **no** reporta éxito.
+
+## Variables de entorno (`.env`)
+
+| Variable | Para qué | ¿Obligatoria? |
+|---|---|---|
+| `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` | App gratuita de Spotify | No (hoy no se usan, ver "Credenciales") |
+| `CLAVE_ARL` | Cookie ARL de Deezer (cuenta gratuita) | Solo si activas Deezer |
+| `SPOTIFY_PROXY_URL` | Proxy local para las letras | Solo si usas proxy |
+| `LOG_LEVEL` | `debug` / `info` / `warn` / `error` | No (default `info`) |
+
+## Configuración (`config.json`)
+
+Los valores importantes:
+
+- `concurrency`: tareas en paralelo en la fase principal (default `2`).
+- `spotify.threads`: threads de spotdl por tarea (default `4`).
+- `spotify.format`: `opus` (recomendado, pass-through sin re-encode), `mp3`, `m4a`, `ogg`, `flac`.
+- `spotify.bitrate`: `"disable"` (pass-through, sin re-encode) o `"192k"`, `"320k"`. Se pasa tal cual a yt-dlp.
+- `spotify.use_spotdl_download`: `false` por defecto. Cuando es `false`, no se invoca `spotdl download` y **todas** las pistas se resuelven vía yt-dlp con búsqueda. Ahorra ~1:30–2 min por run cuando spotdl no aporta nada.
+- `spotify.sync_metadata`: `false` por defecto. Si es `true`, corre `spotdl meta` por archivo (20 s c/u). Tras 3 timeouts seguidos, el sync se deshabilita 7 días (ver `logs/meta-sync-failures.json`).
+- `spotify.yt_dlp_args`: argumentos extra para yt-dlp (cookies, fragmentos, etc.).
+- `deezer.enabled`: `false` por defecto. Ver "Deezer".
+- `paths.music` / `paths.log`: dónde van la música y los logs/estado.
+
+### Concurrencia real
+
+El número de `concurrency` **no** es el número de descargas simultáneas: cada tarea de la fase 1 corre spotdl con `threads` hilos, y yt-dlp usa sus propios fragmentos (`-N 4` en `yt_dlp_args`). Con `concurrency: 4` y `threads: 8` son hasta 32 descargas simultáneas contra YouTube. El run lo loguea al arrancar para que no haya sorpresas. Si te rate-limitean, baja `concurrency` y `threads` antes que tocar otra cosa.
+
+## La pista correcta (anti-mix)
+
+El bug principal del proyecto era descargar **mixes** que nadie pidió. Ahora un candidato de YouTube solo se descarga si pasa TODAS estas reglas:
+
+1. **No es un mix/compilación**: se rechazan títulos con `mix`, `megamix`, `DJ mix`, `compilation`, `full album`, `1 hour`, `playlist`, `nonstop`, `greatest hits`… salvo que el título pedido ya contenga esos términos.
+2. **El artista coincide**: debe aparecer en el título o en el uploader del video.
+3. **El título coincide**: al menos la mitad de las palabras significativas del título pedido están en el candidato.
+4. **La duración coincide**: diferencia mayor a 90 s con la duración de Spotify = otra versión (mix, live, extendido).
+5. **Score mínimo**: 40 puntos (un match exacto con duración ronda 150–200).
+
+Si ningún candidato pasa, la pista queda como **no encontrada** en vez de descargar la pista equivocada. El fallback "clásico" (primer resultado de `ytsearch1` sin scoring) se eliminó por este mismo motivo: ahora el último intento también puntúa.
+
+Además, cuando yt-dlp no devuelve el path del archivo, el fallback heurístico exige cobertura del título ≥ 60% **y** al menos una palabra del artista: antes bastaba una sola palabra del título y con 2 tareas concurrentes se agarraba el archivo de la otra pista.
+
+## Letras y el proxy local
+
+Las letras se buscan en qqmusic → lrclib → netease, con circuit breaker por proveedor (3 fallos duros o 15 vacíos = circuito abierto 5 min).
+
+**El proxy:** QQMusic se caía en cada petición sin él. El proxy es un servicio **local que tú levantas** (por defecto `http://127.0.0.1:20808`, configurado en `spotify.proxy`) y solo se usa para qqmusic. Al arrancar, el programa hace un health-check TCP al proxy: si no responde, avisa con un mensaje claro y sigue (las letras intentan lrclib/netease). Si no tienes proxy, desactívalo en `config.json` (`spotify.proxy.enabled=false`) y quita `SPOTIFY_PROXY_URL` del `.env`.
+
+## Credenciales de Spotify (el bug de spotdl)
+
+Las credenciales `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` **hoy no se usan**: spotdl tiene un bug interno y no las pasa a su librería al invocar `spotdl meta`, así que `spotdl meta` corre sin ellas. Antes se pasaban por argv (`--client-id ... --client-secret ...`), lo cual era inútil **y** peligroso: el secret quedaba visible con `ps` para cualquier proceso local. Se mantienen en config/`.env` por si la librería lo corrige en el futuro.
+
+## Deezer (deshabilitado)
+
+Deezer está **deshabilitado por defecto** (`deezer.enabled=false`) porque fallaba. Si lo reactivas algún día, ten en cuenta:
+
+- **Calidad máxima gratuita: MP3_320.** FLAC (`quality: 9`) exige Deezer HiFi (de pago), así que el código lo baja automáticamente a 3 con un aviso.
+- La búsqueda puntúa los 5 resultados (artista + título + duración) y solo acepta si artista y título coinciden. Antes tomaba el primer resultado a ciegas.
+- La extensión del archivo depende de la calidad (`.flac` para FLAC, `.mp3` para MP3). Antes un FLAC quedaba guardado como `.mp3`.
+- El original **no se borra** hasta verificar que el reemplazo es audio válido: extensión correcta, tamaño razonable (≥ 100 KB y no más chico que el original en proporción) y duración coherente (con ffprobe, si está disponible). Un MP3_128 más chico que el opus original es un downgrade, no un upgrade: se descarta y se conserva el original.
+
+Para activarlo: `deezer.enabled=true` en `config.json` y `CLAVE_ARL` en el `.env`.
+
+## Tests
+
+```bash
+pnpm test   # node:test + node:assert, sin dependencias nuevas
+```
+
+Hay 61 tests de las funciones puras: scoring de candidatos (anti-mix), `SpotifyUrl`, `classifyYtDlpFailure` y TTL de la blacklist, `deepMerge`, `sanitizeFileName`, scoring y verificación de Deezer, y la cola con `AbortSignal` (el timeout mata al hijo de verdad). El script manual de Deezer sigue en `pnpm test-deezer` (requiere `CLAVE_ARL` real y descarga de verdad).
+
+Para que los tests existan, la config ya no se instancia al importar: `Config` se crea en `src/index.js` y se inyecta en `run()`. Los módulos puros no arrastran `config.json`.
+
+## Archivos de estado (en `paths.log`)
+
+- `last-run.json`: reporte del último run.
+- `metadata-cache.json` / `search-cache.json`: cachés persistentes (24 h / 7 días).
+- `known-failed-urls.json`: URLs irreparables. Los fallos permanentes bloquean 30 días; los transitorios (p. ej. `age-restricted` por cookies expiradas) solo 1 día.
+- `meta-sync-failures.json`: salud de `spotdl meta`.
+- `lyrics-providers.json`: qué proveedor dio cada `.lrc`.
+- `cookies.txt`: cookies de Firefox cacheadas (6 h). Son cookies de sesión: no las compartas ni las subas a ningún lado.
+
+Ninguno de estos archivos se commitea (están en `.gitignore`).
+
+## Estructura
+
+```
+src/
+  index.js            CLI + shutdown limpio (mata hijos en SIGINT/SIGTERM)
+  orchestrator.js     El pipeline en 10 fases
+  config.js           Config con validación (sin instancia al importar)
+  logger.js           pino + redactado de secretos (perezoso)
+  spotify/            SpotifyMetadata, SpotifyDownloader, SpotifyUrl, YtDlpFallback
+  deezer/             DeezerDownloader, scoring.js, verifyReplacement.js
+  queue/              DownloadQueue (con AbortSignal real)
+  utils/              Process, PersistentCache, LyricsFetcher, KnownFailedUrls, ...
+  errors/AppError.js
+test/                 Tests con node:test
+```
+
+## Licencia
+
+ISC. Proyecto personal, 100% gratis.

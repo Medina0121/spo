@@ -32,19 +32,36 @@ export default class SpotifyMetadata {
     }
   }
 
-  async fetch(url) {
+  #cacheKey(url) {
+    try {
+      const u = new URL(url);
+      u.search = "";
+      u.hash = "";
+      return u.toString();
+    } catch {
+      return url;
+    }
+  }
+
+  async fetch(url, signal = null) {
+    // [#FIX-CACHE-KEY] La clave ignora query params (?si=...) y
+    // fragmento: la misma playlist con distinto `si=` es la misma
+    // playlist y no debe generar otra entrada de caché ni otro
+    // `spotdl save`. La URL original se sigue pasando a spotdl.
+    const cacheKey = this.#cacheKey(url);
+
     // 1) LRU en memoria (mismo run)
-    if (this.#cache.has(url)) {
+    if (this.#cache.has(cacheKey)) {
       this.logger.debug(`  💾 Metadatos en RAM-caché para ${url}`);
-      return this.#cache.get(url);
+      return this.#cache.get(cacheKey);
     }
 
     // 2) Disco-caché (sobrevive entre runs)
     if (this.#diskCache) {
-      const hit = this.#diskCache.get(url);
+      const hit = this.#diskCache.get(cacheKey);
       if (hit) {
         this.logger.info(`  💾 Metadatos en disco-caché para ${url}`);
-        this.#setCache(url, hit);
+        this.#setCache(cacheKey, hit);
         return hit;
       }
     }
@@ -65,7 +82,8 @@ export default class SpotifyMetadata {
         "ERROR",
       ]);
 
-      await proc.run({ timeoutMs: 30 * 60_000 });
+      // [#FIX-ABORT] La señal viene de DownloadQueue.
+      await proc.run({ timeoutMs: 30 * 60_000, signal });
 
       if (!fs.existsSync(tmpFile)) {
         throw new AppError("SpotDL no generó metadatos.", "METADATA_MISSING");
@@ -74,9 +92,9 @@ export default class SpotifyMetadata {
       const raw = fs.readFileSync(tmpFile, "utf8");
       const data = JSON.parse(raw);
       const result = Array.isArray(data) ? data : [data];
-      this.#setCache(url, result);
+      this.#setCache(cacheKey, result);
       // [#MEJORA-CACHE] Guardar en disco-caché para futuros runs.
-      if (this.#diskCache) this.#diskCache.set(url, result);
+      if (this.#diskCache) this.#diskCache.set(cacheKey, result);
       return result;
     } finally {
       fs.rmSync(tmpFile, { force: true });

@@ -46,12 +46,13 @@ function weapiRsaEncrypt(text) {
 }
 
 function weapiRandomKey() {
+  // [#FIX-CRYPTO] La clave AES efímera del WEAPI se generaba con
+  // Math.random (predecible). Ahora con crypto.randomBytes.
   const chars =
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  const bytes = crypto.randomBytes(16);
   let s = "";
-  for (let i = 0; i < 16; i++) {
-    s += chars[Math.floor(Math.random() * chars.length)];
-  }
+  for (const b of bytes) s += chars[b % chars.length];
   return s;
 }
 

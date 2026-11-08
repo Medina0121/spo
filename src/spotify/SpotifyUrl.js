@@ -83,4 +83,10 @@ export default class SpotifyUrl {
   toString() {
     return this.url.toString();
   }
+
+  // URL canónica sin query params ni fragmento: la identidad real del
+  // recurso. Úsala como clave de caché y para deduplicar inputs.
+  canonical() {
+    return `https://open.spotify.com/${this.type}/${this.id}`;
+  }
 }

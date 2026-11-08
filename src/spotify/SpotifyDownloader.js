@@ -54,7 +54,7 @@ export default class SpotifyDownloader {
 
   // [#FIX-TOKEN] Envuelve un intento. Devuelve { tokenFail } en el stats
   // para que el retry externo decida si reintentar.
-  async #attemptOnce(url, destination) {
+  async #attemptOnce(url, destination, signal = null) {
     const args = this.#buildArgs(url, destination);
     const stats = {
       downloaded: [],
@@ -157,7 +157,9 @@ export default class SpotifyDownloader {
         "spotify.spotdl_timeout_ms",
         10 * 60_000,
       );
-      const result = await proc.run({ timeoutMs });
+      // [#FIX-ABORT] La señal viene de DownloadQueue: si el timeout de
+      // la tarea gana, el hijo muere en vez de seguir en background.
+      const result = await proc.run({ timeoutMs, signal });
       return { ok: true, stats, result };
     } catch (error) {
       return { ok: false, stats, error };
@@ -166,7 +168,7 @@ export default class SpotifyDownloader {
     }
   }
 
-  async download(url, destination) {
+  async download(url, destination, signal = null) {
     this.logger.info("Iniciando descarga con SpotDL.", { url, destination });
 
     // [#FIX-TOKEN] Retry con backoff exponencial ante fallo de client token.
@@ -185,6 +187,7 @@ export default class SpotifyDownloader {
       const { ok, stats, result, error } = await this.#attemptOnce(
         url,
         destination,
+        signal,
       );
       lastStats = stats;
       lastError = error;

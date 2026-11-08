@@ -1,6 +1,7 @@
 // src/index.js
 import process from "node:process";
 import logger from "./logger.js";
+import { getConfig } from "./config.js";
 import { run } from "./orchestrator.js";
 // [#13] Importamos la utilidad para matar procesos hijos en el shutdown
 import { killAllChildren } from "./utils/Process.js";
@@ -42,7 +43,9 @@ async function main() {
   }
 
   try {
-    const { exitCode } = await run(inputs);
+    // [#FIX-TESTS] La config se instancia aquí (entry point) y se
+    // inyecta en run(): ningún módulo la crea al importar.
+    const { exitCode } = await run(inputs, { config: getConfig() });
     await logger.flush();
     process.exit(exitCode);
   } catch (err) {

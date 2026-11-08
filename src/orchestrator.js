@@ -4,7 +4,8 @@ import fs from "node:fs";
 // [#MEJORA-3] importamos spawnSync para reemplazar execSync sin timeout.
 import { spawnSync } from "node:child_process";
 
-import config from "./config.js";
+import net from "node:net";
+import { getConfig } from "./config.js";
 import logger from "./logger.js";
 import AppError from "./errors/AppError.js";
 import ProcessFactory from "./utils/ProcessFactory.js";
@@ -33,6 +34,14 @@ import MetaSyncHealth from "./utils/MetaSyncHealth.js";
 import PersistentCache from "./utils/PersistentCache.js";
 // [#NEW-LYRICS-PROVIDERS] Persistencia del proveedor de letras por archivo.
 import LyricsProviderStore from "./utils/LyricsProviderStore.js";
+// [#FIX-DEEZER-VERIFY] Verificación del reemplazo antes de borrar el original.
+import { verifyReplacementFile } from "./deezer/verifyReplacement.js";
+import { effectiveQuality } from "./deezer/scoring.js";
+
+// [#FIX-TESTS] La config se instancia bajo demanda (getConfig) y
+// run() puede inyectar otra: antes el import eager de config.js
+// impedía testear cualquier módulo que la importara.
+let config = getConfig();
 
 const EMPTY_STATS = () => ({ downloaded: [], skipped: [], failed: [] });
 
@@ -80,6 +89,37 @@ function ensureSpotdl() {
   );
 }
 
+// [#FIX-PROXY-HEALTH] Health-check TCP del proxy local de letras.
+// El proxy (por defecto http://127.0.0.1:20808) lo levanta el usuario
+// para que QQMusic no se caiga en cada petición. Si no responde, las
+// letras de QQMusic fallan con ECONNREFUSED y el circuit breaker solo
+// dice "circuito abierto", sin explicar por qué. Devuelve { ok, reason }.
+async function checkProxyHealth(proxyUrl) {
+  try {
+    const u = new URL(proxyUrl);
+    const port = Number(u.port) || (u.protocol === "https:" ? 443 : 80);
+    await new Promise((resolve, reject) => {
+      const socket = net.connect({ host: u.hostname, port });
+      const timer = setTimeout(() => {
+        socket.destroy();
+        reject(new Error("timeout 3s"));
+      }, 3000);
+      socket.once("connect", () => {
+        clearTimeout(timer);
+        socket.destroy();
+        resolve();
+      });
+      socket.once("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: String(err.message || err).split("\n")[0] };
+  }
+}
+
 function extractVideoId(url) {
   try {
     const u = new URL(url);
@@ -103,15 +143,17 @@ async function downloadPhase(
   const useSpotdl = config.get("spotify.use_spotdl_download", false);
   const queue = new DownloadQueue(concurrency);
 
-  const tasks = inputs.map((input) => {
-    const spotify = new SpotifyUrl(input);
-    const source = spotify.toString();
+  // [#FIX-URLS] `inputs` ya son SpotifyUrl validados en run()
+  // (las inválidas se listaron y se ignoraron). La fuente es la URL
+  // CANÓNICA (sin ?si=...): misma playlist, misma clave de caché.
+  const tasks = inputs.map((spotify) => {
+    const source = spotify.canonical();
 
     // [#FIX-QUEUE-TIMEOUT] Pasamos timeout explícito por tarea para que
     // metadata.fetch (timeout interno 30 min) pueda terminar sin que el
     // DownloadQueue lo mate a los 20 min. Ver constante arriba.
     return queue.add(
-      async () => {
+      async (signal) => {
         logger.info(`▶ Procesando ${spotify.type}`, {
           id: spotify.id,
           url: source,
@@ -122,10 +164,12 @@ async function downloadPhase(
         // incluso si saltamos spotdl download: la necesitamos para la
         // fase 4 y para el reporte final.
         let metadataTracks = [];
+        let metadataOk = true;
         try {
-          metadataTracks = await metadata.fetch(source);
+          metadataTracks = await metadata.fetch(source, signal);
           logger.info(`  ${metadataTracks.length} pista(s) detectada(s).`);
         } catch (err) {
+          metadataOk = false;
           logger.warn(`  No se pudieron leer metadatos: ${err.message}`);
         }
 
@@ -141,13 +185,14 @@ async function downloadPhase(
           return {
             source,
             metadataTracks,
+            metadataOk,
             stats: EMPTY_STATS(),
           };
         }
 
         try {
-          const result = await downloader.download(source, destination);
-          return { ...result, source, metadataTracks };
+          const result = await downloader.download(source, destination, signal);
+          return { ...result, source, metadataTracks, metadataOk };
         } catch (err) {
           // [#FIX-CRITICAL] Antes, si downloader.download() lanzaba (timeout
           // de spotdl, crash, etc.), perdíamos metadataTracks y TODAS las
@@ -157,6 +202,7 @@ async function downloadPhase(
           // Ahora adjuntamos metadataTracks al error para preservar el
           // pipeline. summarizeResults lo extrae de r.reason.
           err.metadataTracks = metadataTracks;
+          err.metadataOk = metadataOk;
           err.source = source;
           throw err;
         }
@@ -182,10 +228,12 @@ function summarizeResults(results) {
       source = null,
       metadataTracks = [];
 
+    let metadataOk = true;
     if (r.status === "fulfilled") {
       stats = r.value.stats ?? EMPTY_STATS();
       source = r.value.source ?? null;
       metadataTracks = r.value.metadataTracks ?? [];
+      metadataOk = r.value.metadataOk ?? true;
     } else {
       stats = r.reason?.stats ?? EMPTY_STATS();
       // [#FIX-CRITICAL] Recuperar source y metadataTracks del error
@@ -193,6 +241,7 @@ function summarizeResults(results) {
       // spotdl dejaba allTracks=[] → fases 3, 4, 5, 7 sin hacer nada.
       source = r.reason?.source ?? r.reason?.url ?? null;
       metadataTracks = r.reason?.metadataTracks ?? [];
+      metadataOk = r.reason?.metadataOk ?? true;
       logger.error(`✖ ${r.reason?.message ?? r.reason}`);
     }
 
@@ -200,7 +249,7 @@ function summarizeResults(results) {
     downloaded += stats.downloaded.length;
     skipped += stats.skipped.length;
 
-    perJob.push({ status: r.status, source, stats, metadataTracks });
+    perJob.push({ status: r.status, source, stats, metadataTracks, metadataOk });
   }
 
   const seenKeys = new Set();
@@ -330,16 +379,22 @@ async function urlFallbackPhase(
   const queue = new DownloadQueue(2);
 
   const retryTasks = toRetry.map((entry) =>
-    queue.add(async () => {
-      const { url } = typeof entry === "string" ? { url: entry } : entry;
-      try {
-        const result = await fallback.download(url, destination);
-        return { url, ok: true, file: result.file };
-      } catch (err) {
-        const reason = classifyYtDlpFailure(err.tail || err.message || "");
-        return { url, ok: false, error: err.message, reason };
-      }
-    }),
+    queue.add(
+      async (signal) => {
+        const { url } = typeof entry === "string" ? { url: entry } : entry;
+        try {
+          const result = await fallback.download(url, destination, signal);
+          return { url, ok: true, file: result.file };
+        } catch (err) {
+          const reason = classifyYtDlpFailure(err.tail || err.message || "");
+          return { url, ok: false, error: err.message, reason };
+        }
+      },
+      // [#FIX-QUEUE-TIMEOUT] Timeout explícito: 1 descarga yt-dlp son
+      // hasta 3 intentos × 5 min. Antes usaba el default de 20 min
+      // sin cancelar el trabajo real.
+      { timeoutMs: 20 * 60_000 },
+    ),
   );
 
   const retryResults = await Promise.allSettled(retryTasks);
@@ -413,7 +468,12 @@ async function searchFallbackPhase(
       : track.artist || "Unknown";
     const fullName = `${artists} - ${track.name}`;
 
-    return queue.add(async () => {
+    // [#FIX-QUEUE-TIMEOUT] Timeout explícito de 50 min: una
+    // búsqueda puede tardar hasta ~48 min (3 queries × (búsqueda 60s +
+    // 3 intentos yt-dlp × 5 min)). Antes usaba el default de 20 min y
+    // el orquestador registraba "?" como pista no encontrada mientras
+    // el proceso fantasma seguía descargando.
+    return queue.add(async (signal) => {
       try {
         // [#FIX-MULTIARTIST] Pasamos también el array completo de artists
         // a `meta`. El #buildArgs de YtDlpFallback lo usa para construir
@@ -423,12 +483,17 @@ async function searchFallbackPhase(
         // corto y requerían rename posterior, generando thumbnails
         // huérfanos y ruido en el log. Con `artists` presente, el
         // archivo nace directamente como "A, B, C - Title.ext".
-        const result = await fallback.searchAndDownload(fullName, destination, {
-          artist: track.artist || track.artists?.join(", ") || "",
-          artists: track.artists || (track.artist ? [track.artist] : []),
-          title: track.name,
-          duration: track.duration || null,
-        });
+        const result = await fallback.searchAndDownload(
+          fullName,
+          destination,
+          {
+            artist: track.artist || track.artists?.join(", ") || "",
+            artists: track.artists || (track.artist ? [track.artist] : []),
+            title: track.name,
+            duration: track.duration || null,
+          },
+          signal,
+        );
 
         if (result.file && fs.existsSync(result.file)) {
           const ext = path.extname(result.file);
@@ -451,7 +516,7 @@ async function searchFallbackPhase(
       } catch (err) {
         return { fullName, ok: false, track, error: err.message };
       }
-    });
+    }, { timeoutMs: 50 * 60_000 });
   });
 
   const searchResults = await Promise.allSettled(searchTasks);
@@ -496,7 +561,9 @@ async function deezerUpgradePhase(
     return { upgraded: 0, skipped: 0, failed: 0, aborted: false };
   }
 
-  const quality = config.get("deezer.quality", 1);
+  // [#FIX-DEEZER-FREE] Calidad efectiva: FLAC (9) exige HiFi de
+  // pago, así que nunca es la ruta. Ver src/deezer/scoring.js.
+  const quality = effectiveQuality(config.get("deezer.quality", 1));
   const qualityName =
     { 1: "MP3_128", 3: "MP3_320", 9: "FLAC" }[quality] ?? quality;
   logger.info(`🎧 Upgrade de calidad con Deezer (${qualityName})...`);
@@ -531,7 +598,7 @@ async function deezerUpgradePhase(
           artists,
           title,
           destination,
-          { overwrite: true },
+          { overwrite: true, duration: track.duration ?? null },
         );
 
         if (!result?.success || !result?.file) {
@@ -541,6 +608,30 @@ async function deezerUpgradePhase(
           logger.warn(
             `  ⚠️ Deezer reportó éxito pero no hay archivo en disco: ${result.file}. Conservando original.`,
           );
+          return { kind: "fail" };
+        }
+
+        // [#FIX-DEEZER-VERIFY] NO borrar el original hasta verificar
+        // que el reemplazo es audio válido y no un downgrade. Antes
+        // bastaba con que el archivo existiera: un FLAC mal etiquetado
+        // como .mp3 o un MP3_128 (peor que el opus original) podían
+        // destruir la pista buena. Si no pasa, se borra el reemplazo
+        // y se conserva el original.
+        const check = verifyReplacementFile(
+          result.file,
+          existingPath,
+          quality,
+          track.duration ?? null,
+        );
+        if (!check.ok) {
+          logger.warn(
+            `  ⚠️ Deezer: reemplazo inválido para "${artists} - ${title}": ${check.reason}. Conservando original.`,
+          );
+          try {
+            fs.rmSync(result.file, { force: true });
+          } catch {
+            /* ignorar */
+          }
           return { kind: "fail" };
         }
 
@@ -652,44 +743,17 @@ async function lyricsPhase(
   }
 }
 
-// [#FIX-META-VALIDATE] Pre-flight: valida credenciales contra Spotify
-// (accounts.spotify.com/api/token) ANTES de invocar spotdl meta.
-async function validateSpotifyCredentials(clientId, clientSecret) {
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8_000);
-    try {
-      const res = await fetch("https://accounts.spotify.com/api/token", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          Authorization:
-            "Basic " +
-            Buffer.from(`${clientId}:${clientSecret}`).toString("base64"),
-        },
-        body: "grant_type=client_credentials",
-        signal: controller.signal,
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.access_token) return { ok: true };
-        return { ok: false, reason: "sin access_token en respuesta" };
-      }
-      return { ok: false, reason: `HTTP ${res.status}` };
-    } finally {
-      clearTimeout(timer);
-    }
-  } catch (err) {
-    return { ok: false, reason: err.message.split("\n")[0] };
-  }
-}
-
 // ─────────────────────────────────────────────
 // FASE 7: Sync metadatos
 // ─────────────────────────────────────────────
+// [#FIX-CREDS] `spotdl meta` corre SIN --client-id/--client-secret.
+// Motivo: spotdl tiene un bug interno y NO pasa las credenciales al
+// invocar su librería (lo confirmó Arturo: "no se pasaban por un bug
+// interno de la librería de spotdl"), así que pasarlas era inútil Y
+// peligroso: el secret quedaba visible con `ps` para cualquier proceso
+// local. Las variables SPOTIFY_CLIENT_ID/SECRET se mantienen en config
+// por si la librería lo corrige, pero el proyecto no las usa.
 async function syncMetadataPhase(recoveredFiles, { processFactory, health }) {
-  const clientId = config.get("spotify.client_id");
-  const clientSecret = config.get("spotify.client_secret");
   const useOfficial = config.get("spotify.use_official_api");
   // [#FIX] Flag para habilitar/deshabilitar el sync completo.
   const syncEnabled = config.get("spotify.sync_metadata", false);
@@ -713,23 +777,6 @@ async function syncMetadataPhase(recoveredFiles, { processFactory, health }) {
     return;
   }
 
-  if (!clientId || !clientSecret) {
-    logger.info(
-      `⏭ Omitiendo sync de metadata para ${recoveredFiles.size} archivo(s): ` +
-        "requiere SPOTIFY_CLIENT_ID + SPOTIFY_CLIENT_SECRET " +
-        "(gratis en developer.spotify.com/dashboard).",
-    );
-    return;
-  }
-
-  const valid = await validateSpotifyCredentials(clientId, clientSecret);
-  if (!valid.ok) {
-    logger.warn(
-      `⚠️ Credenciales de Spotify inválidas (${valid.reason}). Omitiendo sync.`,
-    );
-    return;
-  }
-
   logger.info(
     `🔄 Sincronizando metadatos con Spotify para ${recoveredFiles.size} archivo(s)...`,
   );
@@ -741,25 +788,19 @@ async function syncMetadataPhase(recoveredFiles, { processFactory, health }) {
   let sawTimeout = false;
 
   const tasks = [...recoveredFiles].map((filePath) =>
-    queue.add(async () => {
+    queue.add(async (signal) => {
       if (bailOut) return;
       if (!fs.existsSync(filePath)) return;
 
-      const metaArgs = [
-        "meta",
-        filePath,
-        "--client-id",
-        clientId,
-        "--client-secret",
-        clientSecret,
-        "--log-level",
-        "ERROR",
-      ];
+      // [#FIX-CREDS] Sin --client-id/--client-secret (ver comentario
+      // arriba de esta función): spotdl los ignora y el secret quedaba
+      // expuesto en la línea de comandos.
+      const metaArgs = ["meta", filePath, "--log-level", "ERROR"];
       if (useOfficial) metaArgs.push("--use-official-api");
 
       const proc = processFactory.create(metaArgs);
       try {
-        await proc.run({ timeoutMs: 20_000 });
+        await proc.run({ timeoutMs: 20_000, signal });
         okMeta++;
       } catch (err) {
         failMeta++;
@@ -851,8 +892,59 @@ function buildLyricsSnapshot(destination, lyricsMap, lyricsStore) {
 // ─────────────────────────────────────────────
 // ORQUESTADOR PRINCIPAL
 // ─────────────────────────────────────────────
-export async function run(inputs) {
+export async function run(inputs, { config: configOverride } = {}) {
+  // [#FIX-TESTS] Config inyectable (tests y futuros callers).
+  if (configOverride) config = configOverride;
+
+  // [#FIX-URLS] Validar TODAS las URLs upfront. Antes, una sola URL
+  // inválida lanzaba dentro de inputs.map() en downloadPhase y abortaba
+  // el batch entero aunque las demás fueran válidas. Ahora se listan
+  // las inválidas, se sigue con las válidas y se deduplica por URL
+  // canónica (misma playlist con distinto ?si= es la misma).
+  const validInputs = [];
+  const invalidInputs = [];
+  const seenCanonical = new Set();
+  for (const input of inputs) {
+    try {
+      const spotify = new SpotifyUrl(input);
+      const canonical = spotify.canonical();
+      if (seenCanonical.has(canonical)) {
+        logger.info(`  ⏭ Duplicado, saltando: ${input}`);
+        continue;
+      }
+      seenCanonical.add(canonical);
+      validInputs.push(spotify);
+    } catch (err) {
+      invalidInputs.push({ input, error: err.message });
+    }
+  }
+  for (const { input, error } of invalidInputs) {
+    logger.error(`  ✖ URL inválida, se ignora: ${input} (${error})`);
+  }
+  if (validInputs.length === 0) {
+    throw new AppError(
+      "Ninguna URL válida. Revisa las URLs de Spotify e inténtalo de nuevo.",
+      "NO_VALID_INPUTS",
+    );
+  }
+
   ensureSpotdl();
+
+  // [#FIX-PROXY-HEALTH] Health-check del proxy local de letras antes
+  // de arrancar: si no responde, QQMusic fallará en cada petición.
+  const proxyCfg = config.get("spotify.proxy", {});
+  if (proxyCfg.enabled && proxyCfg.url) {
+    const proxyHealth = await checkProxyHealth(proxyCfg.url);
+    if (!proxyHealth.ok) {
+      logger.warn(
+        `  ⚠️ Proxy local ${proxyCfg.url} no responde (${proxyHealth.reason}). ` +
+          "Las letras de QQMusic probablemente fallarán. Levanta tu proxy " +
+          "o desactívalo en config.json (spotify.proxy.enabled=false).",
+      );
+    } else {
+      logger.info(`  🔀 Proxy de letras OK: ${proxyCfg.url}`);
+    }
+  }
 
   const processFactory = new ProcessFactory("python", ["-m", "spotdl"]);
 
@@ -913,6 +1005,14 @@ export async function run(inputs) {
 
   const destination = config.get("paths.music");
   const concurrency = config.get("concurrency", 1);
+  // [#FIX-CONCURRENCY-HONESTA] La concurrencia real es mayor que el
+  // número de config: cada tarea de la fase 1 corre spotdl con N
+  // threads y yt-dlp usa sus propios fragmentos (-N 4 en yt_dlp_args).
+  // Se loguea el número real para no creer que "concurrency: 4" son
+  // 4 descargas. Ver README, sección "Concurrencia real".
+  logger.info(
+    `Concurrencia efectiva: ${concurrency} tareas × ${config.get("spotify.threads", 4)} threads spotdl (las fases yt-dlp usan colas de 2).`,
+  );
   // [#NEW-SPOTDL-SKIP] Leemos el flag una vez para reusarlo en el resumen
   // y el reporte final (evita lecturas repetidas del config).
   const useSpotdlDownload = config.get("spotify.use_spotdl_download", false);
@@ -933,8 +1033,8 @@ export async function run(inputs) {
 
   const lyricsMap = new Map();
 
-  // Fase 1: descarga principal
-  const results = await downloadPhase(inputs, {
+  // Fase 1: descarga principal (con las URLs ya validadas)
+  const results = await downloadPhase(validInputs, {
     downloader,
     metadata,
     destination,
@@ -1126,6 +1226,22 @@ export async function run(inputs) {
     })),
     perJob,
   });
+
+  // [#FIX-EXIT-CODE] Si la metadata falló en TODAS las entradas,
+  // allTracks queda vacío y totalFail es 0: antes el run reportaba
+  // éxito con "✔ Todas las pistas tienen archivo" y exit code 0,
+  // aunque no se descargó nada (spotdl save falló para todo). Ahora
+  // es un error explícito con exit code 1.
+  const metadataFailedEverywhere =
+    validInputs.length > 0 &&
+    totalPistas === 0 &&
+    perJob.every((j) => j.metadataOk === false);
+  if (metadataFailedEverywhere) {
+    logger.error(
+      "No se pudo leer la metadata de ninguna entrada (spotdl save falló para todas). Nada que descargar.",
+    );
+    return { exitCode: 1 };
+  }
 
   if (totalFail > 0) {
     logger.error(`Terminado con ${totalFail} pista(s) sin archivo.`);

@@ -55,9 +55,16 @@ export function splitArtistTitle(name) {
   return { artist: "", title: clean, clean };
 }
 
+// [#FIX-ARTIST-LIG] Ligaduras latinas (œ/æ/ø/ß) NO se descomponen con
+// NFD: "Mœnia" quedaba "mœnia" y nunca matcheaba "Moenia" de YouTube.
+// Se pliegan a mano antes de normalizar.
 export function normalizeForMatch(s) {
   return String(s || "")
     .toLowerCase()
+    .replace(/œ/g, "oe")
+    .replace(/æ/g, "ae")
+    .replace(/ø/g, "o")
+    .replace(/ß/g, "ss")
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/\(feat\.?[^)]*\)/gi, "")
@@ -67,6 +74,27 @@ export function normalizeForMatch(s) {
     .replace(/[^\p{L}\p{N}\s]/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+// [#FIX-ARTIST-SPLIT] Spotify junta varios artistas en un solo string
+// ("Enrique Guzmán & Teen Tops"). Comparar ese string completo contra el
+// título/uploader de YouTube casi nunca matchea: el canal suele ser
+// "ENRIQUE GUZMAN Y LOS TEEN TOPS - Topic". Se separa en artistas
+// individuales (normalizados, sin duplicados) antes de comparar, tanto
+// en el scoring como en la regla de rechazo del artista.
+const ARTIST_SPLIT_RE =
+  /\s*(?:&|,|;|\+|\by\b|\bcon\b|\bfeat\.?\b|\bft\.?\b|\bx\b|\bvs\.?\b)\s*/gi;
+
+export function splitArtistNames(meta) {
+  const raw = [...(meta.artists || []), meta.artist].filter(Boolean);
+  const out = [];
+  for (const a of raw) {
+    for (const part of String(a).split(ARTIST_SPLIT_RE)) {
+      const n = normalizeForMatch(part);
+      if (n.length > 2 && !out.includes(n)) out.push(n);
+    }
+  }
+  return out;
 }
 
 export function trackMatchesFile(track, filename) {
@@ -224,6 +252,20 @@ const EXTRACTOR_ARGS_SEQUENCE = [
 const BAD_TERMS_RE =
   /\b(remix|re-?mix|live|en vivo|cover|karaoke|instrumental|extended|sped\s*up|slowed|nightcore|8d|mashup|reaction|tutorial|how\s*to|behind\s*the|interview|podcast|acapella|full\s*album)\b/i;
 
+// [#FIX-MIX] Términos que delatan un MIX / compilación / álbum completo
+// en vez de la pista pedida. Un "1 Hour Mix" o un "Full Album" puede
+// tener el título exacto de la canción en el nombre y aun así NO ser
+// la pista correcta: es el bug principal del proyecto.
+const MIX_TERMS_RE =
+  /\b(mix|mega\s*mix|megamix|dj\s*mix|continuous\s*mix|compilation|full\s*album|1\s*hour|one\s*hour|playlist|nonstop|non-stop|greatest\s*hits|best\s*of|anthology|complete\s*collection)\b/i;
+
+// ¿El candidato es un mix/compilación aunque el usuario NO pidió uno?
+// Si el título pedido ya contiene términos de mix, no se veta.
+export function isMixCandidate(candidateTitle, targetTitle = "") {
+  if (MIX_TERMS_RE.test(String(targetTitle || ""))) return false;
+  return MIX_TERMS_RE.test(String(candidateTitle || ""));
+}
+
 const TOPIC_RE = /\s*-\s*Topic$/i;
 
 function wordSimilarity(a, b) {
@@ -233,6 +275,197 @@ function wordSimilarity(a, b) {
   let inter = 0;
   for (const w of wa) if (wb.has(w)) inter++;
   return inter / Math.max(wa.size, wb.size);
+}
+
+// [#FIX-MIX] Scoring exportado (función pura) para poder testearlo
+// sin instanciar la clase. La versión anterior era método privado.
+export function scoreCandidate(candidate, meta) {
+  let score = 0;
+  const normTitle = normalizeForMatch(meta.title);
+  const candTitle = normalizeForMatch(candidate.title);
+  const candUploader = normalizeForMatch(candidate.uploader || "");
+
+  // [#FIX-SCORE-DURATION] Tolerancia ESTRICTA. Antes el tramo diff>30s
+  // castigaba con -60 como máximo y era recuperable con buen match de
+  // título: un mix de 1 hora contra una pista de 3 min (diff 3420s)
+  // solo perdía -50 y podía ganar por título. Ahora diff>60s ya es
+  // -80 y la duración pesa de verdad: la pista correcta dura lo mismo
+  // que dice Spotify (±15 s de intro/outro como mucho).
+  if (meta.duration && candidate.duration) {
+    const diff = Math.abs(candidate.duration - meta.duration);
+    if (diff <= 2) score += 100;
+    else if (diff <= 5) score += 60;
+    else if (diff <= 10) score += 20;
+    else if (diff <= 15) score += 0;
+    else if (diff <= 30) score -= 40;
+    else if (diff <= 60) score -= 60;
+    else score -= 80;
+  }
+
+  // [#FIX-SCORE] Similaridad palabra-a-palabra (Jaccard) en AMBOS sentidos.
+  score += wordSimilarity(normTitle, candTitle) * 40;
+  score += wordSimilarity(candTitle, normTitle) * 20;
+
+  // [#FIX-SCORE-COVERAGE] Bonus por cobertura COMPLETA del título
+  // objetivo. El Jaccard divide por max(|A|,|B|), así que un candidato
+  // con el título completo + extras ("(Letra/Lyrics)", "(Official
+  // Video)", "(feat. X)") quedaba artificialmente penalizado. Este
+  // bonus premia cuando TODAS las palabras significativas del target
+  // están presentes en el candidato, sin importar extras.
+  //
+  // Reglas:
+  //   - coverage === 1  y >=2 palabras: +40 (match perfecto del título)
+  //   - coverage >= 0.75 y >=3 palabras: +20 (match parcial fuerte)
+  //   - títulos de 1 palabra quedan fuera (riesgo de falso positivo),
+  //     pero el Jaccard ya los cubre bien.
+  const targetWords = normTitle.split(" ").filter((w) => w.length > 2);
+  if (targetWords.length >= 2) {
+    const candWordsSet = new Set(
+      candTitle.split(" ").filter((w) => w.length > 2),
+    );
+    const hits = targetWords.filter((w) => candWordsSet.has(w)).length;
+    const coverage = hits / targetWords.length;
+    if (coverage === 1) score += 40;
+    else if (coverage >= 0.75 && targetWords.length >= 3) score += 20;
+  }
+
+  // [#FIX-SCORE] Artista: comprobar AMBOS sentidos, con cada artista
+  // por separado (ver splitArtistNames). El bonus se da una vez por
+  // dirección, no por artista, para no inflar temas multi-artista.
+  const artistNames = splitArtistNames(meta);
+  if (artistNames.length > 0) {
+    if (artistNames.some((a) => candTitle.includes(a))) score += 20;
+    if (artistNames.some((a) => candUploader.includes(a))) score += 15;
+    if (
+      artistNames.some(
+        (a) => a.includes(candUploader) && candUploader.length > 3,
+      )
+    )
+      score += 10;
+  }
+
+  if (TOPIC_RE.test(candidate.uploader || "")) score += 40;
+  if (/vevo/i.test(candidate.uploader || "")) score += 25;
+
+  // [#FIX-SCORE] BAD_TERMS: solo penalizar si el término NO está en
+  // el título del target.
+  if (BAD_TERMS_RE.test(candidate.title)) {
+    const badTermsInTarget = BAD_TERMS_RE.test(meta.title || "");
+    if (!badTermsInTarget) score -= 80;
+  }
+
+  // [#FIX-MIX] Un mix/compilación con el título completo también
+  // dispara el bonus de cobertura. Si el target NO es un mix, el
+  // candidato mix se penaliza fuerte (-100) para que nunca gane.
+  if (isMixCandidate(candidate.title, meta.title)) score -= 100;
+
+  return score;
+}
+
+// Umbral mínimo para aceptar un candidato. Un buen match (título
+// completo + artista + duración) ronda 150-200; un match débil
+// (solo artista, título parcial) no llega a 40.
+export const MIN_ACCEPT_SCORE = 40;
+
+// ¿Por qué se rechaza este candidato? null = aceptable. Se usa para
+// loguear el motivo y para testear cada regla por separado.
+export function candidateRejectionReason(candidate, meta, score) {
+  if (!candidate) return "sin candidato";
+  // 1) Nunca un mix/compilación salvo que el usuario lo pidiera.
+  if (isMixCandidate(candidate.title, meta.title)) return "es un mix/compilación";
+  // 2) El artista debe aparecer en el título o en el uploader.
+  const artistNames = splitArtistNames(meta);
+  if (artistNames.length > 0) {
+    const candTitle = normalizeForMatch(candidate.title);
+    const candUploader = normalizeForMatch(candidate.uploader || "");
+    const artistOk = artistNames.some(
+      (a) =>
+        candTitle.includes(a) ||
+        candUploader.includes(a) ||
+        (a.includes(candUploader) && candUploader.length > 3),
+    );
+    // [#FIX-ARTIST-WORDS] Fallback por palabras: canales oficiales
+    // "Topic" a veces recortan el nombre ("LOS APSON - Topic" para
+    // "Los Apson Boys"). Se acepta si >=2 palabras del artista (una de
+    // ellas de >=4 letras) aparecen en título+uploader. Exigir 2
+    // palabras evita aceptar por un artículo común ("Los Bukis" vs un
+    // video de "Los Tigres": solo "los" coincide -> se rechaza).
+    let wordOk = false;
+    if (!artistOk) {
+      const haystack = `${candTitle} ${candUploader}`;
+      wordOk = artistNames.some((a) => {
+        const words = a.split(" ").filter((w) => w.length > 2);
+        const hits = words.filter((w) => haystack.includes(w));
+        return (
+          hits.length >= 2 &&
+          hits.length / words.length >= 0.5 &&
+          hits.some((w) => w.length >= 4)
+        );
+      });
+    }
+    if (!artistOk && !wordOk) return "el artista no coincide";
+  }
+  // 3) Cobertura mínima del título: al menos la mitad de las palabras
+  // significativas del target deben estar en el candidato.
+  const targetWords = normalizeForMatch(meta.title)
+    .split(" ")
+    .filter((w) => w.length > 2);
+  if (targetWords.length > 0) {
+    const candWords = new Set(
+      normalizeForMatch(candidate.title)
+        .split(" ")
+        .filter((w) => w.length > 2),
+    );
+    const hits = targetWords.filter((w) => candWords.has(w)).length;
+    const coverage = hits / targetWords.length;
+    const sim = wordSimilarity(
+      normalizeForMatch(meta.title),
+      normalizeForMatch(candidate.title),
+    );
+    if (coverage < 0.5 && sim < 0.5)
+      return "el título no coincide lo suficiente";
+  }
+  // 4) Duración: una diferencia > 90 s es otra versión (mix, live,
+  // extendido), no la pista pedida.
+  if (meta.duration && candidate.duration) {
+    if (Math.abs(candidate.duration - meta.duration) > 90)
+      return "la duración no coincide";
+  }
+  // 5) Umbral mínimo de score.
+  if (score < MIN_ACCEPT_SCORE)
+    return `score ${Math.round(score)} < ${MIN_ACCEPT_SCORE}`;
+  return null;
+}
+
+export function isAcceptableCandidate(candidate, meta, score) {
+  return candidateRejectionReason(candidate, meta, score) === null;
+}
+
+// [#FIX-RACE-STRICT] ¿Este nombre de archivo corresponde a esta pista?
+// Antes #findMostRecentAudio aceptaba el archivo con que UNA sola
+// palabra del título apareciera en el nombre: con 2 tareas concurrentes
+// y palabras comunes ("love", "noche") agarraba el archivo de la otra
+// pista. Ahora exige cobertura del título >= 60% Y al menos una palabra
+// del artista (si se conoce). Sin título ni artista, no se adivina.
+export function recentAudioMatches(filename, title, artist) {
+  const normName = normalizeForMatch(
+    String(filename || "").replace(/\.[a-z0-9]+$/i, ""),
+  );
+  const titleWords = normalizeForMatch(title || "")
+    .split(" ")
+    .filter((w) => w.length > 2);
+  const artistWords = normalizeForMatch(artist || "")
+    .split(" ")
+    .filter((w) => w.length > 2);
+  if (titleWords.length === 0 && artistWords.length === 0) return false;
+  if (titleWords.length > 0) {
+    const hits = titleWords.filter((w) => normName.includes(w)).length;
+    if (hits / titleWords.length < 0.6) return false;
+  }
+  if (artistWords.length > 0) {
+    if (!artistWords.some((w) => normName.includes(w))) return false;
+  }
+  return true;
 }
 
 export default class YtDlpFallback {
@@ -275,10 +508,7 @@ export default class YtDlpFallback {
       }
     }
 
-    const ytArgs = String(this.#config.get("spotify.yt_dlp_args", ""));
-    const match = ytArgs.match(/--cookies-from-browser[\s=]+(\S+)/);
-    const browserRaw = match ? match[1].replace(/["']/g, "") : "firefox";
-    const browser = browserRaw.split(":")[0];
+    const browser = this.#cookiesBrowser();
 
     const pyScript = [
       "import sys",
@@ -325,6 +555,17 @@ export default class YtDlpFallback {
       }
       return null;
     }
+  }
+
+  // [#FIX-COOKIES-BROWSER] El navegador sale de yt_dlp_args
+  // (--cookies-from-browser chrome|firefox|...), no hardcodeado.
+  // Antes #ensureCookiesFile sí lo leía, pero #buildArgs caía a
+  // "firefox" cuando no había cookies cacheadas.
+  #cookiesBrowser() {
+    const ytArgs = String(this.#config.get("spotify.yt_dlp_args", ""));
+    const match = ytArgs.match(/--cookies-from-browser[\s=]+(\S+)/);
+    if (!match) return "firefox";
+    return match[1].replace(/["']/g, "").split(":")[0];
   }
 
   #getCookiesPath() {
@@ -445,7 +686,10 @@ export default class YtDlpFallback {
       bitrate === undefined ||
       bitrate === "";
     if (!isDisable) {
-      args.push("--audio-quality", "0");
+      // [#FIX-BITRATE] Pasar el bitrate CONFIGURADO (ej. "192k") en vez
+      // de "0" hardcodeado: "0" pedía VBR máximo e ignoraba por completo
+      // el valor de config.json.
+      args.push("--audio-quality", String(bitrate));
     }
 
     // [#FIX-MULTIARTIST] Usamos el label multi-artista también para el
@@ -515,7 +759,7 @@ export default class YtDlpFallback {
       if (cookiesPath) {
         args.push("--cookies", cookiesPath);
       } else {
-        args.push("--cookies-from-browser", "firefox");
+        args.push("--cookies-from-browser", this.#cookiesBrowser());
       }
     }
 
@@ -530,7 +774,15 @@ export default class YtDlpFallback {
     return args;
   }
 
-  async #runOnce(input, destination, label, meta, extractorArgs, attempt) {
+  async #runOnce(
+    input,
+    destination,
+    label,
+    meta,
+    extractorArgs,
+    attempt,
+    signal = null,
+  ) {
     const startMs = Date.now() - 1000;
     const args = this.#buildArgs(input, destination, meta, extractorArgs);
     this.#logger.debug(
@@ -566,7 +818,9 @@ export default class YtDlpFallback {
 
     // [#FIX-C] Timeout configurable (antes fijo a 15 min por intento).
     const timeoutMs = this.#config.get("spotify.ytdlp_timeout_ms", 5 * 60_000);
-    const result = await proc.run({ timeoutMs });
+    // [#FIX-ABORT] La señal viene de DownloadQueue: si el timeout de
+    // la tarea gana, el hijo muere en vez de seguir en background.
+    const result = await proc.run({ timeoutMs, signal });
 
     // [#FIX-RACE] Resolución robusta del path de salida:
     //   1) Si RE_DEST capturó un path, intentar resolverlo tal cual
@@ -584,11 +838,10 @@ export default class YtDlpFallback {
         `  🔧 No se pudo resolver path de yt-dlp; cayendo a fallback heurístico (hint="${hint}")`,
       );
 
-      const tokens = [meta?.title, meta?.artist]
-        .filter(Boolean)
-        .flatMap((s) => String(s).split(/\s+/))
-        .filter((w) => w.length > 2);
-      resolved = this.#findMostRecentAudio(destination, startMs, { tokens });
+      resolved = this.#findMostRecentAudio(destination, startMs, {
+        title: meta?.title ?? null,
+        artist: meta?.artist ?? null,
+      });
       resolvedBy = "tokens";
     }
 
@@ -635,7 +888,7 @@ export default class YtDlpFallback {
     };
   }
 
-  async #run(input, destination, label, meta = {}) {
+  async #run(input, destination, label, meta = {}, signal = null) {
     this.#logger.info(`  ↻ Fallback yt-dlp (${label}): ${input}`);
 
     const cfg = this.#config.get("spotify");
@@ -657,6 +910,7 @@ export default class YtDlpFallback {
           meta,
           attempts[i],
           i + 1,
+          signal,
         );
       } catch (err) {
         errors.push({ extractorArgs: attempts[i], error: err });
@@ -694,13 +948,17 @@ export default class YtDlpFallback {
     throw wrapped;
   }
 
-  // [#FIX-RACE] Acepta `tokens` opcionales para filtrar candidatos por
-  // nombre. Antes devolvía siempre el archivo más reciente del dir → en
-  // concurrencia agarraba el de OTRA pista. Ahora, si pasás tokens, solo
-  // considera archivos cuyo nombre (normalizado) contenga al menos uno.
-  // Si no encuentra ninguno que matchee, retorna null (mejor fallar que
-  // pisar el archivo ajeno).
-  #findMostRecentAudio(dir, sinceMs = 0, { tokens = null } = {}) {
+  // [#FIX-RACE-STRICT] Filtro por título + artista con cobertura
+  // (ver recentAudioMatches). El filtro anterior aceptaba el archivo
+  // con que UNA palabra del título apareciera en el nombre: en
+  // concurrencia agarraba el archivo de OTRA pista. Se mantiene el
+  // parámetro legacy `tokens` por compatibilidad, pero el camino
+  // principal usa title/artist.
+  #findMostRecentAudio(
+    dir,
+    sinceMs = 0,
+    { tokens = null, title = null, artist = null } = {},
+  ) {
     const exts = new Set(AUDIO_EXTENSIONS);
     const tokenList = (tokens ?? [])
       .map((t) => normalizeForMatch(t))
@@ -712,9 +970,15 @@ export default class YtDlpFallback {
       const ext = path.extname(f).toLowerCase();
       if (!exts.has(ext)) continue;
 
-      if (tokenList.length > 0) {
+      if (title || artist) {
+        if (!recentAudioMatches(f, title, artist)) continue;
+      } else if (tokenList.length > 0) {
         const normName = normalizeForMatch(f.replace(/\.[a-z0-9]+$/i, ""));
         if (!tokenList.some((t) => normName.includes(t))) continue;
+      } else {
+        // Sin ninguna pista de identidad, mejor fallar que agarrar
+        // el archivo de otra tarea concurrente.
+        continue;
       }
 
       const full = path.join(dir, f);
@@ -730,8 +994,8 @@ export default class YtDlpFallback {
     return best;
   }
 
-  async download(youtubeUrl, destination) {
-    return this.#run(youtubeUrl, destination, "url");
+  async download(youtubeUrl, destination, signal = null) {
+    return this.#run(youtubeUrl, destination, "url", {}, signal);
   }
 
   /**
@@ -744,7 +1008,7 @@ export default class YtDlpFallback {
    * buscó en los últimos N días, se devuelve el resultado cacheado sin
    * invocar yt-dlp.
    */
-  async #searchCandidates(query, count = 5) {
+  async #searchCandidates(query, count = 5, signal = null) {
     // [#MEJORA-CACHE] Chequear disco-caché primero.
     const cacheKey = `search::${count}::${query}`;
     if (this.#diskCache) {
@@ -758,7 +1022,9 @@ export default class YtDlpFallback {
     const args = [
       "--flat-playlist",
       "--no-warnings",
-      "--no-call-home",
+      // [#FIX-YTDLP-NCH] Se quitó "--no-call-home": yt-dlp lo marca como
+      // deprecado desde 2026.10.26 (ver yt-dlp#14198) y en el futuro será
+      // error. Además ensuciaba stderr y tapaba el error real.
       "--print",
       "%(id)s|||%(title)s|||%(duration)s|||%(uploader)s",
       `ytsearch${count}:${query}`,
@@ -770,11 +1036,20 @@ export default class YtDlpFallback {
     let stdout;
     try {
       const proc = new Process("python", ["-m", "yt_dlp", ...args]);
-      const result = await proc.run({ timeoutMs: 60_000 });
+      const result = await proc.run({ timeoutMs: 60_000, signal });
       stdout = result.stdout;
     } catch (err) {
+      // [#FIX-YTDLP-ERR] yt-dlp escribe avisos (p. ej. "Deprecated Feature")
+      // en stderr ANTES del error real; tomar la primera línea haría creer
+      // que el aviso es la causa. Se filtran esas líneas y se muestra la
+      // primera línea útil.
+      const msg = String(err.message || err)
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith("Deprecated Feature"))
+        .join(" | ");
       this.#logger.warn(
-        `  ⚠️ Búsqueda de candidatos falló: ${err.message?.split("\n")[0] || err}`,
+        `  ⚠️ Búsqueda de candidatos falló: ${msg || err}`,
       );
       return [];
     }
@@ -804,83 +1079,10 @@ export default class YtDlpFallback {
   }
 
   #scoreCandidate(candidate, meta) {
-    let score = 0;
-    const normTitle = normalizeForMatch(meta.title);
-    const normArtist = normalizeForMatch(meta.artist || "");
-    const candTitle = normalizeForMatch(candidate.title);
-    const candUploader = normalizeForMatch(candidate.uploader || "");
-
-    // [#FIX-SCORE-DURATION] Escala de penalización suavizada. Antes el
-    // tramo diff>30s castigaba con -60, lo que aplastaba el match de
-    // título cuando el video oficial es más largo que el track de
-    // Spotify (60s de intro/outro es típico en singles vs videos).
-    // Ahora el castigo máximo (-50) es recuperable con un buen match
-    // de título, y la duración pasa a ser un desempate efectivo en vez
-    // de un veto.
-    if (meta.duration && candidate.duration) {
-      const diff = Math.abs(candidate.duration - meta.duration);
-      if (diff <= 2) score += 100;
-      else if (diff <= 5) score += 70;
-      else if (diff <= 10) score += 40;
-      else if (diff <= 20) score += 10;
-      else if (diff <= 30) score -= 10;
-      else if (diff <= 60) score -= 30;
-      else score -= 50;
-    }
-
-    // [#FIX-SCORE] Similaridad palabra-a-palabra (Jaccard) en AMBOS sentidos.
-    score += wordSimilarity(normTitle, candTitle) * 40;
-    score += wordSimilarity(candTitle, normTitle) * 20;
-
-    // [#FIX-SCORE-COVERAGE] Bonus por cobertura COMPLETA del título
-    // objetivo. El Jaccard divide por max(|A|,|B|), así que un candidato
-    // con el título completo + extras ("(Letra/Lyrics)", "(Official
-    // Video)", "(feat. X)") quedaba artificialmente penalizado. Este
-    // bonus premia cuando TODAS las palabras significativas del target
-    // están presentes en el candidato, sin importar extras.
-    //
-    // Reglas:
-    //   - coverage === 1  y >=2 palabras: +40 (match perfecto del título)
-    //   - coverage >= 0.75 y >=3 palabras: +20 (match parcial fuerte)
-    //   - títulos de 1 palabra quedan fuera (riesgo de falso positivo),
-    //     pero el Jaccard ya los cubre bien.
-    //
-    // Trade-off: un remix con el título completo también dispararía el
-    // bonus... excepto que BAD_TERMS_RE (abajo) le aplica -80 si el
-    // término no estaba en el target original. Esa guardia sigue activa.
-    const targetWords = normTitle.split(" ").filter((w) => w.length > 2);
-    if (targetWords.length >= 2) {
-      const candWordsSet = new Set(
-        candTitle.split(" ").filter((w) => w.length > 2),
-      );
-      const hits = targetWords.filter((w) => candWordsSet.has(w)).length;
-      const coverage = hits / targetWords.length;
-      if (coverage === 1) score += 40;
-      else if (coverage >= 0.75 && targetWords.length >= 3) score += 20;
-    }
-
-    // [#FIX-SCORE] Artista: comprobar AMBOS sentidos.
-    if (normArtist) {
-      if (candTitle.includes(normArtist)) score += 20;
-      if (candUploader.includes(normArtist)) score += 15;
-      if (normArtist.includes(candUploader) && candUploader.length > 3)
-        score += 10;
-    }
-
-    if (TOPIC_RE.test(candidate.uploader || "")) score += 40;
-    if (/vevo/i.test(candidate.uploader || "")) score += 25;
-
-    // [#FIX-SCORE] BAD_TERMS: solo penalizar si el término NO está en
-    // el título del target.
-    if (BAD_TERMS_RE.test(candidate.title)) {
-      const badTermsInTarget = BAD_TERMS_RE.test(meta.title || "");
-      if (!badTermsInTarget) score -= 80;
-    }
-
-    return score;
+    return scoreCandidate(candidate, meta);
   }
 
-  async searchAndDownload(trackName, destination, meta = {}) {
+  async searchAndDownload(trackName, destination, meta = {}, signal = null) {
     const { artist, title, clean } = splitArtistTitle(trackName);
     const effectiveMeta = {
       artist: meta.artist || artist,
@@ -900,7 +1102,7 @@ export default class YtDlpFallback {
 
     for (const query of queries) {
       this.#logger.info(`  🔎 Buscando: "${query}"`);
-      const candidates = await this.#searchCandidates(query, 5);
+      const candidates = await this.#searchCandidates(query, 5, signal);
 
       if (candidates.length === 0) {
         this.#logger.warn(`     ⚠️ 0 candidatos. Probando siguiente query.`);
@@ -925,15 +1127,27 @@ export default class YtDlpFallback {
 
       this.#logger.info(`     📋 ${uniqueCandidates.length} candidatos:`);
       for (const { candidate, score } of scored.slice(0, 3)) {
+        const reason = candidateRejectionReason(
+          candidate,
+          effectiveMeta,
+          score,
+        );
         this.#logger.info(
-          `       [${score.toFixed(0).padStart(4)}] ${candidate.title} — ${candidate.uploader || "?"} (${candidate.duration ?? "?"}s)`,
+          `       [${score.toFixed(0).padStart(4)}] ${candidate.title} — ${candidate.uploader || "?"} (${candidate.duration ?? "?"}s)${reason ? ` ✖ ${reason}` : ""}`,
         );
       }
 
-      const best = scored[0];
-      if (!best || best.score < 0) {
+      // [#FIX-MIX] Solo se descarga si el mejor candidato pasa TODAS
+      // las reglas (no-mix, artista, título, duración, score mínimo).
+      // Antes bastaba con score >= 0: un mix con el título completo
+      // ganaba y se descargaba música que nadie pidió.
+      const best = scored.find(({ candidate, score }) =>
+        isAcceptableCandidate(candidate, effectiveMeta, score),
+      );
+      if (!best) {
+        const top = scored[0];
         this.#logger.warn(
-          `     ⏭ Mejor candidato con score negativo (${best?.score.toFixed(0)}).`,
+          `     ⏭ Ningún candidato aceptable (mejor: "${top?.candidate.title}" — ${top ? candidateRejectionReason(top.candidate, effectiveMeta, top.score) : "sin candidatos"}). Probando siguiente query.`,
         );
         continue;
       }
@@ -949,6 +1163,7 @@ export default class YtDlpFallback {
           destination,
           `search "${clean}" → ${best.candidate.id}`,
           effectiveMeta,
+          signal,
         );
       } catch (err) {
         this.#logger.warn(
@@ -962,12 +1177,44 @@ export default class YtDlpFallback {
       }
     }
 
-    this.#logger.warn(`  ⚠️ Fallback clásico para "${clean}" (sin scoring)`);
-    const search = `ytsearch1:${clean} official audio`;
-    return this.#run(search, destination, `search "${clean}" [clásico]`, {
-      artist: effectiveMeta.artist,
-      artists: effectiveMeta.artists,
-      title: effectiveMeta.title,
-    });
+    // [#FIX-MIX] El fallback clásico descargaba el primer resultado
+    // de ytsearch1 SIN scoring: así entraban mixes y compilaciones.
+    // Ahora buscamos 1 candidato, lo puntuamos con las mismas reglas y
+    // solo descargamos si pasa. Si no pasa, la pista queda como no
+    // encontrada: mejor no descargar que descargar la pista equivocada.
+    this.#logger.warn(
+      `  ⚠️ Último intento para "${clean}" (con scoring, 1 candidato)`,
+    );
+    const lastCandidates = await this.#searchCandidates(
+      `${clean} official audio`,
+      1,
+      signal,
+    );
+    if (lastCandidates.length === 0) {
+      throw new AppError(
+        `Sin candidatos para "${clean}"`,
+        "YTDLP_NO_MATCH",
+      );
+    }
+    const lastScore = this.#scoreCandidate(lastCandidates[0], effectiveMeta);
+    const lastReason = candidateRejectionReason(
+      lastCandidates[0],
+      effectiveMeta,
+      lastScore,
+    );
+    if (lastReason) {
+      throw new AppError(
+        `Sin match aceptable para "${clean}": ${lastReason}`,
+        "YTDLP_NO_MATCH",
+      );
+    }
+    const videoUrl = `https://www.youtube.com/watch?v=${lastCandidates[0].id}`;
+    return this.#run(
+      videoUrl,
+      destination,
+      `search "${clean}" [scoring]`,
+      effectiveMeta,
+      signal,
+    );
   }
 }
