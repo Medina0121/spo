@@ -1,0 +1,973 @@
+// src/spotify/YtDlpFallback.js
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import AppError from "../errors/AppError.js";
+import Process from "../utils/Process.js";
+// [#11] Importamos el sanitizador central
+import { sanitizeFileName } from "../utils/files.js";
+
+const YTDLP_OUTPUT_TEMPLATE = "%(artist,uploader)s - %(title)s.%(ext)s";
+const AUDIO_EXTENSIONS = [".mp3", ".m4a", ".opus", ".ogg", ".flac", ".webm"];
+
+// ── Utilidades exportadas ───────────────────────────────────
+export function tokenizeArgs(str) {
+  const tokens = [];
+  let cur = "";
+  let quote = null;
+  for (let i = 0; i < str.length; i++) {
+    const c = str[i];
+    if (quote) {
+      if (c === quote) quote = null;
+      else if (c === "\\" && i + 1 < str.length) cur += str[++i];
+      else cur += c;
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (/\s/.test(c)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += c;
+    }
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function shlexQuote(str) {
+  return `"${String(str).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+export function sanitizeQuery(name) {
+  return String(name)
+    .replace(/\s*[([][^)\]]*[)\]]?/g, "")
+    .replace(/[!?,;:.]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function splitArtistTitle(name) {
+  const clean = sanitizeQuery(name);
+  const dash = clean.match(/^(.+?)\s*[-–—]\s*(.+)$/);
+  if (dash) return { artist: dash[1].trim(), title: dash[2].trim(), clean };
+  return { artist: "", title: clean, clean };
+}
+
+export function normalizeForMatch(s) {
+  return String(s || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\(feat\.?[^)]*\)/gi, "")
+    .replace(/\(with[^)]*\)/gi, "")
+    .replace(/\(remaster[^)]*\)/gi, "")
+    .replace(/\[[^\]]*\]/g, "")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function trackMatchesFile(track, filename) {
+  const fname = normalizeForMatch(filename.replace(/\.[a-z0-9]+$/i, ""));
+  const title = normalizeForMatch(track.name);
+  const artists = (track.artists || (track.artist ? [track.artist] : []))
+    .map(normalizeForMatch)
+    .filter(Boolean);
+
+  if (!title) return false;
+
+  const titleWords = title.split(" ").filter((w) => w.length > 2);
+
+  // [#16] Fallback para títulos cortos. Antes, "Ai" o "Yeah!" no generaban
+  // palabras útiles (length > 2), titleWords quedaba vacío y titleScore=0
+  // → nunca matcheaba. Ahora exigimos match literal del título completo.
+  let titleScore;
+  if (titleWords.length === 0) {
+    titleScore = fname.includes(title) ? 1 : 0;
+  } else {
+    const titleHits = titleWords.filter((w) => fname.includes(w)).length;
+    titleScore = titleHits / titleWords.length;
+  }
+
+  const artistMatch =
+    artists.length === 0 || artists.some((a) => fname.includes(a));
+
+  return titleScore >= 0.7 && artistMatch;
+}
+
+// [#FIX-RACE] Helpers de matching "loose" para paths de yt-dlp.
+//
+// Contexto: yt-dlp en Windows hace 2 cosas que rompen la comparación
+// directa contra el filesystem:
+//   1) Escribe los nombres con sustituciones fullwidth (/, :, ?, *, ", <,
+//      >, |) para evitar chars ilegales en Windows, y loguea el nombre
+//      con esas sustituciones ya aplicadas... o a veces SIN el char.
+//   2) Loguea paths con U+FFFD (replacement char) cuando el nombre real
+//      tiene acentos (ej. "Desnúdate" → "Desn\xEF\xBF\xBDdate").
+//
+// Antes, cuando fs.existsSync(path_del_log) daba false, la tarea caía a
+// #findMostRecentAudio y agarraba el archivo MÁS RECIENTE del directorio
+// — que en concurrencia suele ser el de OTRA pista. Eso provocaba
+// renames cruzados y ENOENT.
+//
+// Ahora resolvemos con 3 capas: (1) exacto, (2) regex con wildcards para
+// U+FFFD y alternativas para fullwidth, (3) comparación normalizada
+// (stripping de specials + lowercase) que cubre el caso "yt-dlp quitó
+// el char del log pero lo escribió en disco".
+const LOOSE_SUBSTITUTIONS = new Map([
+  // ASCII ilegal en Windows → sustituto fullwidth que yt-dlp escribe
+  ["/", ["/", "\u29F8", "\uFF0F", ""]], // slash / BIG SOLIDUS / fullwidth
+  [":", [":", "\uFF1A", ""]],
+  ["|", ["|", "\uFF5C", ""]],
+  ["*", ["*", "\uFF0A", ""]],
+  ["?", ["?", "\uFF1F", ""]],
+  ['"', ['"', "\uFF02", ""]],
+  ["<", ["<", "\uFF1C", ""]],
+  [">", [">", "\uFF1E", ""]],
+  ["\\", ["\\", "\uFF3C", ""]],
+]);
+
+function escapeRegex(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// [#FIX-RACE] Regex donde U+FFFD matchea cualquier char (para acentos
+// perdidos) y los specials ASCII matchean sus variantes fullwidth o
+// vacío (por si yt-dlp quitó el char del log).
+function buildLooseNameRegex(base) {
+  let re = "";
+  for (const ch of String(base)) {
+    if (ch === "\uFFFD") {
+      re += ".";
+      continue;
+    }
+    const variants = LOOSE_SUBSTITUTIONS.get(ch);
+    if (variants) {
+      const alts = variants
+        .map((v) => (v === "" ? "" : escapeRegex(v)))
+        .join("|");
+      re += `(?:${alts})`;
+      continue;
+    }
+    re += escapeRegex(ch);
+  }
+  return new RegExp(`^${re}$`);
+}
+
+// [#FIX-RACE] Normalización agresiva usada como 3ª capa: quita todos los
+// chars que yt-dlp puede sustituir o eliminar, para comparar "log" contra
+// "disco" cuando hay discrepancias de separador (ej. "Letra/Lyrics" en el
+// log vs "Letra⧸Lyrics" en disco).
+function normalizeForLooseComparison(s) {
+  return String(s)
+    .replace(/[/:?*"<>\\|]/g, "")
+    .replace(
+      /[\u29F8\uFF0F\uFF1A\uFF5C\uFF0A\uFF1F\uFF02\uFF1C\uFF1E\uFF3C]/g,
+      "",
+    )
+    .toLowerCase();
+}
+
+function resolveLoosePath(candidate) {
+  if (!candidate) return null;
+  if (fs.existsSync(candidate)) return candidate;
+
+  const dir = path.dirname(candidate);
+  const base = path.basename(candidate);
+  let entries;
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return null;
+  }
+
+  // 1) Match exacto (basename tal cual).
+  for (const f of entries) {
+    if (f === base) return path.join(dir, f);
+  }
+
+  // 2) Regex tolerante a U+FFFD + fullwidth. Solo vale la pena si hay
+  //    algún char relevante en el path del log.
+  const needsRegex =
+    base.includes("\uFFFD") ||
+    [...base].some((ch) => LOOSE_SUBSTITUTIONS.has(ch));
+  if (needsRegex) {
+    const re = buildLooseNameRegex(base);
+    for (const f of entries) {
+      if (re.test(f)) return path.join(dir, f);
+    }
+  }
+
+  // 3) Comparación normalizada. Cubre el caso "yt-dlp eliminó chars del
+  //    log que sí están en disco" (ej. Calle 13 → "LetraLyrics" vs
+  //    "Letra⧸Lyrics"). Es la última red antes del fallback heurístico.
+  const normBase = normalizeForLooseComparison(base);
+  for (const f of entries) {
+    if (normalizeForLooseComparison(f) === normBase) {
+      return path.join(dir, f);
+    }
+  }
+
+  return null;
+}
+
+// ────────────────────────────────────────────────────────────
+
+const EXTRACTOR_ARGS_SEQUENCE = [
+  "youtube:player_client=web_safari,ios,mweb,tv",
+  "youtube:player_client=default,android,web_creator,tv_embedded",
+  "youtube:player_client=web,ios,mweb",
+];
+
+const BAD_TERMS_RE =
+  /\b(remix|re-?mix|live|en vivo|cover|karaoke|instrumental|extended|sped\s*up|slowed|nightcore|8d|mashup|reaction|tutorial|how\s*to|behind\s*the|interview|podcast|acapella|full\s*album)\b/i;
+
+const TOPIC_RE = /\s*-\s*Topic$/i;
+
+function wordSimilarity(a, b) {
+  const wa = new Set(a.split(" ").filter(Boolean));
+  const wb = new Set(b.split(" ").filter(Boolean));
+  if (wa.size === 0 || wb.size === 0) return 0;
+  let inter = 0;
+  for (const w of wa) if (wb.has(w)) inter++;
+  return inter / Math.max(wa.size, wb.size);
+}
+
+export default class YtDlpFallback {
+  #config;
+  #logger;
+  #cookiesCache = undefined;
+  #aria2Available = undefined;
+  // [#MEJORA-CACHE] Caché de búsquedas (inyectado por orchestrator).
+  // Persiste entre runs para evitar repetir `ytsearch` + scoring sobre
+  // la misma query (que suele dar el mismo resultado).
+  #diskCache;
+
+  constructor({ config, logger, diskCache = null }) {
+    this.#config = config;
+    this.#logger = logger;
+    this.#diskCache = diskCache;
+  }
+
+  // [#FIX-D] Antes usaba execSync (sin timeout) → si Firefox estaba
+  // abierto/bloqueado, congelaba el event loop entero y toda la app
+  // quedaba "colgada" sin logs. Ahora spawnSync con timeout de 60s.
+  #ensureCookiesFile() {
+    const ttlMs = this.#config.get(
+      "spotify.cookies_cache_ttl_ms",
+      6 * 3600 * 1000,
+    );
+    if (!ttlMs || ttlMs <= 0) return null;
+
+    const logDir = this.#config.get("paths.log");
+    const cookiesPath = path.join(logDir, "cookies.txt");
+
+    if (fs.existsSync(cookiesPath)) {
+      try {
+        const stat = fs.statSync(cookiesPath);
+        if (Date.now() - stat.mtimeMs < ttlMs) {
+          return cookiesPath;
+        }
+      } catch {
+        /* ignorar */
+      }
+    }
+
+    const ytArgs = String(this.#config.get("spotify.yt_dlp_args", ""));
+    const match = ytArgs.match(/--cookies-from-browser[\s=]+(\S+)/);
+    const browserRaw = match ? match[1].replace(/["']/g, "") : "firefox";
+    const browser = browserRaw.split(":")[0];
+
+    const pyScript = [
+      "import sys",
+      "from yt_dlp.cookies import extract_cookies_from_browser",
+      `jar = extract_cookies_from_browser(${JSON.stringify(browser)})`,
+      "jar.save(sys.argv[1], ignore_discard=True, ignore_expires=True)",
+    ].join("\n");
+
+    const extractTimeoutMs = this.#config.get(
+      "spotify.cookies_extract_timeout_ms",
+      60_000,
+    );
+
+    try {
+      const result = spawnSync("python", ["-c", pyScript, cookiesPath], {
+        stdio: "pipe",
+        timeout: extractTimeoutMs,
+      });
+
+      if (result.error) {
+        throw result.error;
+      }
+      if (result.status !== 0) {
+        const stderr = result.stderr?.toString().trim() || "";
+        throw new Error(
+          `python exited with code ${result.status}${stderr ? `: ${stderr.slice(0, 200)}` : ""}`,
+        );
+      }
+
+      this.#logger.info(
+        `  🍪 Cookies de ${browser} cacheadas en ${cookiesPath}`,
+      );
+      return cookiesPath;
+    } catch (err) {
+      const isTimeout = /ETIMEDOUT|timeout/i.test(String(err.message));
+      if (isTimeout) {
+        this.#logger.warn(
+          `  ⚠️ Extracción de cookies excedió ${Math.round(extractTimeoutMs / 1000)}s. Usando --cookies-from-browser directamente.`,
+        );
+      } else {
+        this.#logger.debug(
+          `  ⚠️ No se pudieron cachear cookies: ${err.message}. Usando --cookies-from-browser`,
+        );
+      }
+      return null;
+    }
+  }
+
+  #getCookiesPath() {
+    if (this.#cookiesCache !== undefined) return this.#cookiesCache;
+    this.#cookiesCache = this.#ensureCookiesFile();
+    return this.#cookiesCache;
+  }
+
+  // [#MEJORA-3] Antes usaba execSync (sin timeout) → si "where aria2c" se
+  // colgaba (antivirus, PATH enorme en Windows), bloqueaba el event loop.
+  // Ahora spawnSync con timeout de 5s (suficiente para detectar binario).
+  #hasAria2() {
+    if (this.#aria2Available !== undefined) return this.#aria2Available;
+    const cmd = process.platform === "win32" ? "where" : "which";
+    const result = spawnSync(cmd, ["aria2c"], {
+      stdio: "ignore",
+      timeout: 5_000,
+    });
+    this.#aria2Available = !result.error && result.status === 0;
+    if (this.#aria2Available) {
+      this.#logger.info(
+        "  ⚡ aria2c detectado — descargas multi-conexión habilitadas",
+      );
+    } else {
+      this.#logger.debug(
+        "  ℹ️ aria2c no disponible — usando descargador nativo de yt-dlp",
+      );
+    }
+    return this.#aria2Available;
+  }
+
+  #buildArgs(input, destination, meta = {}, extractorArgs = null) {
+    const cfg = this.#config.get("spotify");
+
+    // [#FIX-THUMB-DUP] Output template adaptativo. Problema anterior:
+    // el template "%(artist,uploader)s - %(title)s" combinaba el
+    // UPLOADER del video + el TÍTULO del video, y muchos candidatos de
+    // YouTube ya traen el artista embebido en el título. Resultado:
+    //   "Big Metra - Big Metra - Desnudate (Video Oficial).mp4"
+    //   "Reggae Music - Pato Banton - Go Pato.mp4"
+    //   "The Vibe Guide - HUGEL, SOLTO - Jamaican (Bam Bam) (Lyrics).mp4"
+    // Esos nombres intermedios se corregían después con renames, pero
+    // generaban thumbnails huérfanos y ruido en el log.
+    //
+    // [#FIX-MULTIARTIST] Ahora además, si `meta.artists` (array) está
+    // presente, lo usamos para armar el label "A, B, C" que matchea el
+    // canónico que searchFallbackPhase espera. Antes, sólo existía
+    // `meta.artist` (primer artista) → tracks multi-artista nacían con
+    // nombre corto y requerían rename posterior. Con `artists`, el
+    // archivo nace ya con el nombre final y el rename es no-op.
+    //
+    // Notas:
+    //  - `sanitizeFileName` es el sanitizador centralizado del proyecto.
+    //  - Escapamos `%` → `%%` porque yt-dlp interpreta `%` como inicio de
+    //    placeholder en el template de salida.
+    //  - Si NO hay meta completa, caemos al template genérico de siempre.
+    const artistsLabel =
+      meta.artists && meta.artists.length > 0
+        ? meta.artists.join(", ")
+        : meta.artist || "";
+
+    let output;
+    if (artistsLabel && meta.title) {
+      const base = sanitizeFileName(`${artistsLabel} - ${meta.title}`).replace(
+        /%/g,
+        "%%",
+      );
+      output = path.join(destination, `${base}.%(ext)s`);
+    } else {
+      output = path.join(destination, YTDLP_OUTPUT_TEMPLATE);
+    }
+
+    const args = [
+      "-x",
+      // [#FIX-BITRATE-DISABLE] --audio-quality controla cómo yt-dlp
+      // re-encodea cuando NO puede hacer pass-through. Cuando el usuario
+      // pide `bitrate: "disable"` (pass-through puro), NO queremos forzar
+      // ninguna calidad de re-encode: queremos que yt-dlp copie el stream
+      // de origen tal cual. Con format=opus y format-sort que prioriza
+      // opus, el caso normal es pass-through y este flag no aplica; el
+      // caso degenerado (solo hay streams M4A) hace re-encode con el
+      // default de yt-dlp (~160k opus VBR), que es mejor que forzar 0.
+      "--format-sort",
+      "codec:opus,abr,res,br",
+      "--embed-metadata",
+      "--embed-thumbnail",
+      "--convert-thumbnails",
+      "jpg",
+      "--no-playlist",
+      "--no-overwrites",
+      "--no-progress",
+      "--retries",
+      "10",
+      "--fragment-retries",
+      "10",
+      "--extractor-retries",
+      "3",
+      "--sleep-requests",
+      "1",
+      "--force-ipv4",
+      "--user-agent",
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+      "-o",
+      output,
+    ];
+
+    if (cfg.format && cfg.format !== "best") {
+      args.push("--audio-format", cfg.format);
+    }
+
+    // [#FIX-BITRATE-DISABLE] Solo forzamos --audio-quality cuando el
+    // usuario pidió un bitrate concreto. En pass-through (disable),
+    // dejamos el default de yt-dlp para no re-encodear de más.
+    const bitrate = cfg.bitrate;
+    const isDisable =
+      bitrate === "disable" ||
+      bitrate === null ||
+      bitrate === undefined ||
+      bitrate === "";
+    if (!isDisable) {
+      args.push("--audio-quality", "0");
+    }
+
+    // [#FIX-MULTIARTIST] Usamos el label multi-artista también para el
+    // tag ID3/Vorbis embebido. Sin esto, "Robin Thicke - Blurred Lines"
+    // quedaba con artist="Robin Thicke" aunque el filename tuviera los
+    // 3 artistas. Con esto, filename y tag dicen lo mismo.
+    if (artistsLabel && meta.title) {
+      args.push(
+        "--postprocessor-args",
+        `ffmpeg:-metadata artist=${shlexQuote(artistsLabel)} -metadata title=${shlexQuote(meta.title)}`,
+      );
+    }
+
+    const extraTokens = tokenizeArgs(String(cfg.yt_dlp_args ?? ""));
+    const usesAria2 = extraTokens.some(
+      (t) =>
+        t === "--external-downloader" ||
+        t.startsWith("--external-downloader=") ||
+        t === "--downloader" ||
+        t.startsWith("--downloader="),
+    );
+    const hasAria2 = usesAria2 ? this.#hasAria2() : true;
+
+    const filteredTokens = [];
+    let browserCookiesDetected = false;
+
+    for (let i = 0; i < extraTokens.length; i++) {
+      const t = extraTokens[i];
+
+      if (t === "--cookies-from-browser") {
+        browserCookiesDetected = true;
+        i++;
+        continue;
+      }
+      if (t.startsWith("--cookies-from-browser=")) {
+        browserCookiesDetected = true;
+        continue;
+      }
+
+      if (!hasAria2) {
+        if (t === "--external-downloader" || t === "--downloader") {
+          i++;
+          continue;
+        }
+        if (t === "--external-downloader-args" || t === "--downloader-args") {
+          i++;
+          continue;
+        }
+        if (
+          t.startsWith("--external-downloader=") ||
+          t.startsWith("--downloader=")
+        )
+          continue;
+        if (
+          t.startsWith("--external-downloader-args=") ||
+          t.startsWith("--downloader-args=")
+        )
+          continue;
+      }
+
+      filteredTokens.push(t);
+    }
+    args.push(...filteredTokens);
+
+    if (browserCookiesDetected) {
+      const cookiesPath = this.#getCookiesPath();
+      if (cookiesPath) {
+        args.push("--cookies", cookiesPath);
+      } else {
+        args.push("--cookies-from-browser", "firefox");
+      }
+    }
+
+    const userHasExtractorArgs = extraTokens.some(
+      (t) => t === "--extractor-args" || t.startsWith("--extractor-args="),
+    );
+    if (!userHasExtractorArgs && extractorArgs) {
+      args.push("--extractor-args", extractorArgs);
+    }
+
+    args.push(input);
+    return args;
+  }
+
+  async #runOnce(input, destination, label, meta, extractorArgs, attempt) {
+    const startMs = Date.now() - 1000;
+    const args = this.#buildArgs(input, destination, meta, extractorArgs);
+    this.#logger.debug(
+      `  ↻ yt-dlp attempt ${attempt}: ${extractorArgs || "(user args)"}`,
+    );
+
+    const proc = new Process("python", ["-m", "yt_dlp", ...args], {
+      cwd: destination,
+    });
+
+    const tail = [];
+    let lastDest = null;
+    let sawDownloadActivity = false;
+    let sawEmptyQuery = false;
+    const RE_DEST =
+      /\[(?:ExtractAudio|download|Merger)\]\s+Destination:\s+(.+?)\s*$/;
+    const RE_DOWNLOADING_ITEM = /\[download\] Downloading item \d+ of \d+/i;
+    const RE_EMPTY_PLAYLIST =
+      /\[youtube:search\] Playlist .+: Downloading 0 items/i;
+
+    proc.on("line", (line) => {
+      tail.push(line);
+      if (tail.length > 40) tail.shift();
+      const m = line.match(RE_DEST);
+      if (m) {
+        lastDest = m[1].trim();
+        sawDownloadActivity = true;
+      }
+      if (RE_DOWNLOADING_ITEM.test(line)) sawDownloadActivity = true;
+      if (RE_EMPTY_PLAYLIST.test(line)) sawEmptyQuery = true;
+      this.#logger.debug(`[yt-dlp] ${line}`);
+    });
+
+    // [#FIX-C] Timeout configurable (antes fijo a 15 min por intento).
+    const timeoutMs = this.#config.get("spotify.ytdlp_timeout_ms", 5 * 60_000);
+    const result = await proc.run({ timeoutMs });
+
+    // [#FIX-RACE] Resolución robusta del path de salida:
+    //   1) Si RE_DEST capturó un path, intentar resolverlo tal cual
+    //      (fs.existsSync + loose matching con U+FFFD/fullwidth).
+    //   2) Solo si eso falla, caer al fallback heurístico — y filtrar
+    //      por tokens del meta para NO agarrar el archivo de otra tarea
+    //      concurrente (causa raíz del rename cruzado + ENOENT).
+    let resolved = resolveLoosePath(lastDest);
+    let resolvedBy = "loose";
+
+    if (!resolved) {
+      const hint =
+        meta?.title || meta?.artist || "(sin meta, solo hint de label)";
+      this.#logger.debug(
+        `  🔧 No se pudo resolver path de yt-dlp; cayendo a fallback heurístico (hint="${hint}")`,
+      );
+
+      const tokens = [meta?.title, meta?.artist]
+        .filter(Boolean)
+        .flatMap((s) => String(s).split(/\s+/))
+        .filter((w) => w.length > 2);
+      resolved = this.#findMostRecentAudio(destination, startMs, { tokens });
+      resolvedBy = "tokens";
+    }
+
+    if (!resolved) {
+      if (sawEmptyQuery) {
+        const err = new AppError(
+          `Sin coincidencias para "${label}" (query sin resultados)`,
+          "YTDLP_EMPTY_QUERY",
+        );
+        err.tail = tail.join("\n");
+        err.input = input;
+        err.noRetryExtractors = true;
+        throw err;
+      }
+
+      const reason = sawDownloadActivity
+        ? "yt-dlp reportó actividad pero no creó archivo reconocible"
+        : "yt-dlp no encontró resultados";
+      const err = new AppError(
+        `yt-dlp sin salida para "${label}": ${reason}`,
+        "YTDLP_NO_OUTPUT_FILE",
+      );
+      err.tail = tail.join("\n");
+      err.input = input;
+      throw err;
+    }
+
+    // [#FIX-RACE] Log de qué método resolvió el path. Antes decía
+    // siempre "matching loose" aunque hubiera sido el heurístico.
+    if (lastDest && resolved !== lastDest) {
+      const via =
+        resolvedBy === "loose" ? "matching loose" : "fallback por tokens";
+      this.#logger.debug(
+        `  🔧 path resuelto por ${via}: ${path.basename(resolved)}`,
+      );
+    }
+
+    return {
+      success: true,
+      input,
+      file: resolved,
+      tail: tail.join("\n"),
+      ...result,
+    };
+  }
+
+  async #run(input, destination, label, meta = {}) {
+    this.#logger.info(`  ↻ Fallback yt-dlp (${label}): ${input}`);
+
+    const cfg = this.#config.get("spotify");
+    const userHasExtractorArgs = tokenizeArgs(
+      String(cfg.yt_dlp_args ?? ""),
+    ).some(
+      (t) => t === "--extractor-args" || t.startsWith("--extractor-args="),
+    );
+
+    const attempts = userHasExtractorArgs ? [null] : EXTRACTOR_ARGS_SEQUENCE;
+
+    const errors = [];
+    for (let i = 0; i < attempts.length; i++) {
+      try {
+        return await this.#runOnce(
+          input,
+          destination,
+          label,
+          meta,
+          attempts[i],
+          i + 1,
+        );
+      } catch (err) {
+        errors.push({ extractorArgs: attempts[i], error: err });
+        if (err.code === "PROCESS_TIMEOUT") {
+          this.#logger.warn(
+            `  ⏱ yt-dlp attempt ${i + 1}/${attempts.length} excedió el timeout configurado`,
+          );
+        }
+        if (err.noRetryExtractors) {
+          this.#logger.debug(
+            `  ⏭ Query sin resultados, saltando extractores restantes`,
+          );
+          break;
+        }
+        this.#logger.debug(
+          `  ↻ attempt ${i + 1}/${attempts.length} falló: ${err.message}`,
+        );
+      }
+    }
+
+    const lastErr = errors[errors.length - 1].error;
+    const tail = lastErr.tail || lastErr.stderr || "";
+    this.#logger.error(`  ✖ yt-dlp falló (${label}) para ${input}:\n${tail}`);
+
+    const wrapped = new AppError(
+      `yt-dlp fallback falló tras ${errors.length} intento(s): ${lastErr.message}`,
+      "YTDLP_FALLBACK_ERROR",
+    );
+    wrapped.tail = tail;
+    wrapped.input = input;
+    wrapped.attempts = errors.map((e) => ({
+      extractorArgs: e.extractorArgs,
+      message: e.error.message,
+    }));
+    throw wrapped;
+  }
+
+  // [#FIX-RACE] Acepta `tokens` opcionales para filtrar candidatos por
+  // nombre. Antes devolvía siempre el archivo más reciente del dir → en
+  // concurrencia agarraba el de OTRA pista. Ahora, si pasás tokens, solo
+  // considera archivos cuyo nombre (normalizado) contenga al menos uno.
+  // Si no encuentra ninguno que matchee, retorna null (mejor fallar que
+  // pisar el archivo ajeno).
+  #findMostRecentAudio(dir, sinceMs = 0, { tokens = null } = {}) {
+    const exts = new Set(AUDIO_EXTENSIONS);
+    const tokenList = (tokens ?? [])
+      .map((t) => normalizeForMatch(t))
+      .filter((t) => t && t.length > 2);
+
+    let best = null;
+    let bestTime = 0;
+    for (const f of fs.readdirSync(dir)) {
+      const ext = path.extname(f).toLowerCase();
+      if (!exts.has(ext)) continue;
+
+      if (tokenList.length > 0) {
+        const normName = normalizeForMatch(f.replace(/\.[a-z0-9]+$/i, ""));
+        if (!tokenList.some((t) => normName.includes(t))) continue;
+      }
+
+      const full = path.join(dir, f);
+      try {
+        const stat = fs.statSync(full);
+        if (stat.mtimeMs < sinceMs) continue;
+        if (stat.mtimeMs > bestTime) {
+          bestTime = stat.mtimeMs;
+          best = full;
+        }
+      } catch {}
+    }
+    return best;
+  }
+
+  async download(youtubeUrl, destination) {
+    return this.#run(youtubeUrl, destination, "url");
+  }
+
+  /**
+   * [#5] Búsqueda de candidatos — AHORA ASYNC.
+   * Antes usaba execFileSync, que bloquea el event loop entero mientras
+   * corre (hasta 60s), impidiendo que el segundo worker de la cola
+   * arranque y congelando logs/timers. Ahora usa Process async.
+   *
+   * [#MEJORA-CACHE] Envuelto con disco-caché: si la misma query ya se
+   * buscó en los últimos N días, se devuelve el resultado cacheado sin
+   * invocar yt-dlp.
+   */
+  async #searchCandidates(query, count = 5) {
+    // [#MEJORA-CACHE] Chequear disco-caché primero.
+    const cacheKey = `search::${count}::${query}`;
+    if (this.#diskCache) {
+      const hit = this.#diskCache.get(cacheKey);
+      if (hit) {
+        this.#logger.debug(`  💾 Búsqueda en disco-caché: "${query}"`);
+        return hit;
+      }
+    }
+
+    const args = [
+      "--flat-playlist",
+      "--no-warnings",
+      "--no-call-home",
+      "--print",
+      "%(id)s|||%(title)s|||%(duration)s|||%(uploader)s",
+      `ytsearch${count}:${query}`,
+    ];
+
+    const cookiesPath = this.#getCookiesPath();
+    if (cookiesPath) args.push("--cookies", cookiesPath);
+
+    let stdout;
+    try {
+      const proc = new Process("python", ["-m", "yt_dlp", ...args]);
+      const result = await proc.run({ timeoutMs: 60_000 });
+      stdout = result.stdout;
+    } catch (err) {
+      this.#logger.warn(
+        `  ⚠️ Búsqueda de candidatos falló: ${err.message?.split("\n")[0] || err}`,
+      );
+      return [];
+    }
+
+    const candidates = [];
+    for (const line of stdout.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || !trimmed.includes("|||")) continue;
+      const parts = trimmed.split("|||");
+      if (parts.length < 4) continue;
+      const [id, title, duration, uploader] = parts;
+      candidates.push({
+        id: id?.trim() || "",
+        title: title?.trim() || "",
+        duration: duration === "NA" ? null : parseFloat(duration) || null,
+        uploader: uploader?.trim() || "",
+      });
+    }
+
+    // [#MEJORA-CACHE] Guardar en disco-caché (solo resultados no vacíos,
+    // para no envenenar el caché con fallos transitorios).
+    if (this.#diskCache && candidates.length > 0) {
+      this.#diskCache.set(cacheKey, candidates);
+    }
+
+    return candidates;
+  }
+
+  #scoreCandidate(candidate, meta) {
+    let score = 0;
+    const normTitle = normalizeForMatch(meta.title);
+    const normArtist = normalizeForMatch(meta.artist || "");
+    const candTitle = normalizeForMatch(candidate.title);
+    const candUploader = normalizeForMatch(candidate.uploader || "");
+
+    // [#FIX-SCORE-DURATION] Escala de penalización suavizada. Antes el
+    // tramo diff>30s castigaba con -60, lo que aplastaba el match de
+    // título cuando el video oficial es más largo que el track de
+    // Spotify (60s de intro/outro es típico en singles vs videos).
+    // Ahora el castigo máximo (-50) es recuperable con un buen match
+    // de título, y la duración pasa a ser un desempate efectivo en vez
+    // de un veto.
+    if (meta.duration && candidate.duration) {
+      const diff = Math.abs(candidate.duration - meta.duration);
+      if (diff <= 2) score += 100;
+      else if (diff <= 5) score += 70;
+      else if (diff <= 10) score += 40;
+      else if (diff <= 20) score += 10;
+      else if (diff <= 30) score -= 10;
+      else if (diff <= 60) score -= 30;
+      else score -= 50;
+    }
+
+    // [#FIX-SCORE] Similaridad palabra-a-palabra (Jaccard) en AMBOS sentidos.
+    score += wordSimilarity(normTitle, candTitle) * 40;
+    score += wordSimilarity(candTitle, normTitle) * 20;
+
+    // [#FIX-SCORE-COVERAGE] Bonus por cobertura COMPLETA del título
+    // objetivo. El Jaccard divide por max(|A|,|B|), así que un candidato
+    // con el título completo + extras ("(Letra/Lyrics)", "(Official
+    // Video)", "(feat. X)") quedaba artificialmente penalizado. Este
+    // bonus premia cuando TODAS las palabras significativas del target
+    // están presentes en el candidato, sin importar extras.
+    //
+    // Reglas:
+    //   - coverage === 1  y >=2 palabras: +40 (match perfecto del título)
+    //   - coverage >= 0.75 y >=3 palabras: +20 (match parcial fuerte)
+    //   - títulos de 1 palabra quedan fuera (riesgo de falso positivo),
+    //     pero el Jaccard ya los cubre bien.
+    //
+    // Trade-off: un remix con el título completo también dispararía el
+    // bonus... excepto que BAD_TERMS_RE (abajo) le aplica -80 si el
+    // término no estaba en el target original. Esa guardia sigue activa.
+    const targetWords = normTitle.split(" ").filter((w) => w.length > 2);
+    if (targetWords.length >= 2) {
+      const candWordsSet = new Set(
+        candTitle.split(" ").filter((w) => w.length > 2),
+      );
+      const hits = targetWords.filter((w) => candWordsSet.has(w)).length;
+      const coverage = hits / targetWords.length;
+      if (coverage === 1) score += 40;
+      else if (coverage >= 0.75 && targetWords.length >= 3) score += 20;
+    }
+
+    // [#FIX-SCORE] Artista: comprobar AMBOS sentidos.
+    if (normArtist) {
+      if (candTitle.includes(normArtist)) score += 20;
+      if (candUploader.includes(normArtist)) score += 15;
+      if (normArtist.includes(candUploader) && candUploader.length > 3)
+        score += 10;
+    }
+
+    if (TOPIC_RE.test(candidate.uploader || "")) score += 40;
+    if (/vevo/i.test(candidate.uploader || "")) score += 25;
+
+    // [#FIX-SCORE] BAD_TERMS: solo penalizar si el término NO está en
+    // el título del target.
+    if (BAD_TERMS_RE.test(candidate.title)) {
+      const badTermsInTarget = BAD_TERMS_RE.test(meta.title || "");
+      if (!badTermsInTarget) score -= 80;
+    }
+
+    return score;
+  }
+
+  async searchAndDownload(trackName, destination, meta = {}) {
+    const { artist, title, clean } = splitArtistTitle(trackName);
+    const effectiveMeta = {
+      artist: meta.artist || artist,
+      title: meta.title || title,
+      duration: meta.duration || null,
+      // [#FIX-MULTIARTIST] Propagamos el array de artists para que
+      // #buildArgs arme el nombre de archivo con todos los artistas
+      // ("A, B, C - Title") y no solo con el primero.
+      artists: meta.artists || null,
+    };
+
+    const queries = [
+      `${clean} official audio`,
+      `${effectiveMeta.artist || ""} ${effectiveMeta.title || clean}`.trim(),
+      clean,
+    ];
+
+    for (const query of queries) {
+      this.#logger.info(`  🔎 Buscando: "${query}"`);
+      const candidates = await this.#searchCandidates(query, 5);
+
+      if (candidates.length === 0) {
+        this.#logger.warn(`     ⚠️ 0 candidatos. Probando siguiente query.`);
+        continue;
+      }
+
+      // [#FIX-SCORE] Dedup: yt-dlp puede devolver el mismo videoId en
+      // dos formatos distintos.
+      const seenIds = new Set();
+      const uniqueCandidates = candidates.filter((c) => {
+        if (seenIds.has(c.id)) return false;
+        seenIds.add(c.id);
+        return true;
+      });
+
+      const scored = uniqueCandidates
+        .map((c) => ({
+          candidate: c,
+          score: this.#scoreCandidate(c, effectiveMeta),
+        }))
+        .sort((a, b) => b.score - a.score);
+
+      this.#logger.info(`     📋 ${uniqueCandidates.length} candidatos:`);
+      for (const { candidate, score } of scored.slice(0, 3)) {
+        this.#logger.info(
+          `       [${score.toFixed(0).padStart(4)}] ${candidate.title} — ${candidate.uploader || "?"} (${candidate.duration ?? "?"}s)`,
+        );
+      }
+
+      const best = scored[0];
+      if (!best || best.score < 0) {
+        this.#logger.warn(
+          `     ⏭ Mejor candidato con score negativo (${best?.score.toFixed(0)}).`,
+        );
+        continue;
+      }
+
+      this.#logger.info(
+        `     ✔ Elegido: "${best.candidate.title}" (score ${best.score.toFixed(0)})`,
+      );
+
+      const videoUrl = `https://www.youtube.com/watch?v=${best.candidate.id}`;
+      try {
+        return await this.#run(
+          videoUrl,
+          destination,
+          `search "${clean}" → ${best.candidate.id}`,
+          effectiveMeta,
+        );
+      } catch (err) {
+        this.#logger.warn(
+          `     ⚠️ Descarga del elegido falló: ${err.message.split("\n")[0]}. Probando siguiente query.`,
+        );
+        // [#MEJORA-CACHE] Invalidar caché de esta query: el video elegido
+        // ya no sirve, próximo run queremos re-elegir sin usar el caché.
+        if (this.#diskCache) {
+          this.#diskCache.delete(`search::5::${query}`);
+        }
+      }
+    }
+
+    this.#logger.warn(`  ⚠️ Fallback clásico para "${clean}" (sin scoring)`);
+    const search = `ytsearch1:${clean} official audio`;
+    return this.#run(search, destination, `search "${clean}" [clásico]`, {
+      artist: effectiveMeta.artist,
+      artists: effectiveMeta.artists,
+      title: effectiveMeta.title,
+    });
+  }
+}

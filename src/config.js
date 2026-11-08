@@ -1,0 +1,277 @@
+// src/config.js
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import AppError from "./errors/AppError.js";
+import "dotenv/config";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CONFIG_PATH = path.join(__dirname, "..", "config.json");
+
+const DEFAULTS = {
+  concurrency: 2,
+  spotify: {
+    threads: 4,
+    format: "mp3",
+    // [#FIX-BITRATE-DISABLE] "disable" es un valor especial que spotdl
+    // interpreta como "no re-codificar": guarda el stream de origen tal
+    // cual. Con format=opus (recomendado por el proyecto), esto evita la
+    // doble compresión (YouTube Music → re-encode → archivo final) y
+    // preserva exactamente la calidad del stream fuente. Un valor
+    // numérico como "192k" fuerza re-encode con pérdida.
+    bitrate: "192k",
+    output: "{artists} - {title}.{output-ext}",
+    overwrite: "skip",
+    log_level: "INFO",
+    audio_providers: ["youtube-music"],
+    lyrics_providers: ["qqmusic", "lrclib", "netease"],
+    lyrics_timeout_ms: 10000,
+    lyrics_timeout_by_provider: {},
+    lyrics_circuit_breaker: {
+      hard_threshold: 3,
+      soft_threshold: 15,
+      cooldown_ms: 5 * 60_000,
+    },
+    yt_dlp_args: "",
+    python_executable: "python",
+    cookies_cache_ttl_ms: 6 * 3600 * 1000,
+    known_unavailable_urls: [],
+    // [#NEW-OPT3] Auto-blacklist persistente de URLs irreparables
+    known_failed_urls_ttl_ms: 30 * 24 * 3600 * 1000,
+    known_failed_urls_max: 500,
+    // [#FIX] Timeouts configurables (evita cuelgues eternos)
+    spotdl_timeout_ms: 10 * 60_000,
+    ytdlp_timeout_ms: 5 * 60_000,
+    cookies_extract_timeout_ms: 60_000,
+    proxy: { enabled: false, url: "", providers: [] },
+    client_id: "",
+    client_secret: "",
+    use_official_api: false,
+    sync_metadata: false, // [#FIX] default OFF: spotdl meta se cuelga en muchos entornos
+    // [#NEW-SPOTDL-SKIP] Flag para saltar la fase de spotdl download.
+    // Cuando false (default), no invocamos `spotdl download` y dejamos
+    // que la fase 4 (fallback por búsqueda con yt-dlp) se encargue de
+    // TODAS las pistas. Ahorro medido: ~1:30-2 min por run cuando spotdl
+    // no aporta nada (cae siempre a fallback interno de YouTube Music).
+    use_spotdl_download: false,
+  },
+  deezer: {
+    enabled: false,
+    arl: "",
+    quality: 1,
+  },
+  logging: { level: "info", file: "spotify-dl.log" },
+  paths: { music: "~/Music/Spotify", log: "~/Music/Spotify/logs" },
+};
+
+function deepMerge(base, overrides) {
+  const out = { ...base };
+  for (const [key, value] of Object.entries(overrides ?? {})) {
+    if (
+      value &&
+      typeof value === "object" &&
+      !Array.isArray(value) &&
+      typeof out[key] === "object" &&
+      out[key] !== null &&
+      !Array.isArray(out[key])
+    ) {
+      out[key] = deepMerge(out[key], value);
+    } else if (value !== undefined) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+function expandPath(p) {
+  if (!p) return p;
+  if (p.startsWith("~")) return path.join(os.homedir(), p.slice(1));
+  return path.resolve(p);
+}
+
+export class Config {
+  #config;
+
+  constructor({ configPath = CONFIG_PATH, env = process.env } = {}) {
+    this.#load(configPath);
+    this.#applyEnvOverrides(env);
+    this.#normalizeTypes();
+    this.#validate();
+    this.#normalizePaths();
+  }
+
+  #load(configPath) {
+    if (!fs.existsSync(configPath)) {
+      throw new AppError("No se encontró config.json", "CONFIG_NOT_FOUND");
+    }
+    const user = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    this.#config = deepMerge(DEFAULTS, user);
+  }
+
+  #applyEnvOverrides(env) {
+    if (env.SPOTIFY_CLIENT_ID)
+      this.#config.spotify.client_id = env.SPOTIFY_CLIENT_ID;
+    if (env.SPOTIFY_CLIENT_SECRET)
+      this.#config.spotify.client_secret = env.SPOTIFY_CLIENT_SECRET;
+    if (env.SPOTIFY_PROXY_URL) {
+      this.#config.spotify.proxy.enabled = true;
+      this.#config.spotify.proxy.url = env.SPOTIFY_PROXY_URL;
+    }
+    if (env.LOG_LEVEL) this.#config.logging.level = env.LOG_LEVEL;
+    if (env.CLAVE_ARL) this.#config.deezer.arl = env.CLAVE_ARL;
+  }
+
+  #validate() {
+    for (const key of ["spotify", "paths", "logging", "deezer"]) {
+      if (!this.#config[key]) {
+        throw new AppError(`Falta la sección "${key}"`, "INVALID_CONFIG");
+      }
+    }
+
+    const errors = [];
+    if (!Array.isArray(this.#config.spotify.audio_providers))
+      errors.push("spotify.audio_providers debe ser array");
+    if (!Array.isArray(this.#config.spotify.lyrics_providers))
+      errors.push("spotify.lyrics_providers debe ser array");
+    if (!Array.isArray(this.#config.spotify.known_unavailable_urls))
+      errors.push("spotify.known_unavailable_urls debe ser array");
+    if (!Array.isArray(this.#config.spotify.proxy?.providers))
+      errors.push("spotify.proxy.providers debe ser array");
+
+    if (
+      !["mp3", "m4a", "opus", "ogg", "flac"].includes(
+        this.#config.spotify.format,
+      )
+    )
+      errors.push(`spotify.format inválido: ${this.#config.spotify.format}`);
+
+    // [#FIX-BITRATE-DISABLE] Validación de spotify.bitrate. Aceptamos:
+    //   - "disable" (pass-through, sin re-encode)
+    //   - cualquier string terminado en "k" (ej. "128k", "192k", "320k")
+    //   - vacío / null (equivalente a "disable" en la práctica)
+    // Cualquier otro valor dispara error de config para no caer en
+    // comportamientos silenciosos que rompan la calidad del audio.
+    const bitrate = this.#config.spotify.bitrate;
+    if (bitrate !== undefined && bitrate !== null && bitrate !== "") {
+      const isDisable = bitrate === "disable";
+      const isKbps = typeof bitrate === "string" && /^\d+k$/.test(bitrate);
+      if (!isDisable && !isKbps) {
+        errors.push(
+          `spotify.bitrate inválido: ${bitrate} (usa "disable" o "NNNk", ej. "192k")`,
+        );
+      }
+    }
+
+    if (this.#config.spotify.proxy.enabled && !this.#config.spotify.proxy.url)
+      errors.push("proxy habilitado pero url vacía");
+
+    if (this.#config.deezer.enabled && !this.#config.deezer.arl) {
+      errors.push(
+        "deezer.enabled=true pero falta el ARL (config.json → deezer.arl o env CLAVE_ARL)",
+      );
+    }
+    if (![1, 3, 9].includes(Number(this.#config.deezer.quality))) {
+      errors.push(
+        `deezer.quality inválido: ${this.#config.deezer.quality} (usa 1, 3, o 9)`,
+      );
+    }
+
+    if (errors.length) {
+      throw new AppError(
+        `Config inválido:\n  - ${errors.join("\n  - ")}`,
+        "INVALID_CONFIG",
+      );
+    }
+  }
+
+  #normalizePaths() {
+    for (const key of Object.keys(this.#config.paths)) {
+      const resolved = expandPath(this.#config.paths[key]);
+      fs.mkdirSync(resolved, { recursive: true });
+      this.#config.paths[key] = resolved;
+    }
+  }
+
+  #normalizeTypes() {
+    const c = Number(this.#config.concurrency);
+    this.#config.concurrency = Number.isFinite(c) && c >= 1 ? Math.floor(c) : 2;
+
+    const t = Number(this.#config.spotify.threads);
+    this.#config.spotify.threads =
+      Number.isFinite(t) && t >= 1 ? Math.floor(t) : 4;
+
+    const q = Number(this.#config.deezer.quality);
+    this.#config.deezer.quality = [1, 3, 9].includes(q) ? q : 1;
+
+    const ltm = Number(this.#config.spotify.lyrics_timeout_ms);
+    this.#config.spotify.lyrics_timeout_ms =
+      Number.isFinite(ltm) && ltm > 0 ? ltm : 10000;
+
+    const byProv = this.#config.spotify.lyrics_timeout_by_provider;
+    if (!byProv || typeof byProv !== "object" || Array.isArray(byProv)) {
+      this.#config.spotify.lyrics_timeout_by_provider = {};
+    } else {
+      const norm = {};
+      for (const [k, v] of Object.entries(byProv)) {
+        const n = Number(v);
+        if (Number.isFinite(n) && n > 0) norm[k] = n;
+      }
+      this.#config.spotify.lyrics_timeout_by_provider = norm;
+    }
+
+    // [#FIX] Normalizar los 3 nuevos timeouts
+    const spotdlT = Number(this.#config.spotify.spotdl_timeout_ms);
+    this.#config.spotify.spotdl_timeout_ms =
+      Number.isFinite(spotdlT) && spotdlT > 0 ? spotdlT : 10 * 60_000;
+
+    const ytdlpT = Number(this.#config.spotify.ytdlp_timeout_ms);
+    this.#config.spotify.ytdlp_timeout_ms =
+      Number.isFinite(ytdlpT) && ytdlpT > 0 ? ytdlpT : 5 * 60_000;
+
+    const cookiesT = Number(this.#config.spotify.cookies_extract_timeout_ms);
+    this.#config.spotify.cookies_extract_timeout_ms =
+      Number.isFinite(cookiesT) && cookiesT > 0 ? cookiesT : 60_000;
+
+    const cb = this.#config.spotify.lyrics_circuit_breaker ?? {};
+    this.#config.spotify.lyrics_circuit_breaker = {
+      hard_threshold:
+        Number.isFinite(Number(cb.hard_threshold)) &&
+        Number(cb.hard_threshold) > 0
+          ? Number(cb.hard_threshold)
+          : 3,
+      soft_threshold:
+        Number.isFinite(Number(cb.soft_threshold)) &&
+        Number(cb.soft_threshold) > 0
+          ? Number(cb.soft_threshold)
+          : 15,
+      cooldown_ms:
+        Number.isFinite(Number(cb.cooldown_ms)) && Number(cb.cooldown_ms) >= 0
+          ? Number(cb.cooldown_ms)
+          : 5 * 60_000,
+    };
+
+    // [#NEW-OPT3] Normalizar TTL y max de known-failed-urls
+    const kfuTtl = Number(this.#config.spotify.known_failed_urls_ttl_ms);
+    this.#config.spotify.known_failed_urls_ttl_ms =
+      Number.isFinite(kfuTtl) && kfuTtl > 0 ? kfuTtl : 30 * 24 * 3600 * 1000;
+
+    const kfuMax = Number(this.#config.spotify.known_failed_urls_max);
+    this.#config.spotify.known_failed_urls_max =
+      Number.isFinite(kfuMax) && kfuMax >= 1 ? Math.floor(kfuMax) : 500;
+
+    // [#NEW-SPOTDL-SKIP] Normalizar flag booleano. Aceptamos true/false,
+    // "true"/"false", 1/0 y "1"/"0" para tolerar config.json escrito a
+    // mano. Cualquier otro valor cae a false (default seguro: usar spotdl).
+    const rawUsd = this.#config.spotify.use_spotdl_download;
+    this.#config.spotify.use_spotdl_download =
+      rawUsd === true || rawUsd === "true" || rawUsd === 1 || rawUsd === "1";
+  }
+
+  get(key, fallback) {
+    const value = key.split(".").reduce((o, p) => o?.[p], this.#config);
+    return value ?? fallback;
+  }
+}
+
+export default new Config();
