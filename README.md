@@ -86,6 +86,26 @@ Si ningún candidato pasa, la pista queda como **no encontrada** en vez de desca
 
 Además, cuando yt-dlp no devuelve el path del archivo, el fallback heurístico exige cobertura del título ≥ 60% **y** al menos una palabra del artista: antes bastaba una sola palabra del título y con 2 tareas concurrentes se agarraba el archivo de la otra pista.
 
+### La fuente más oficial, no solo el mejor título
+
+El título y la duración ya no bastan: un canal de letras puede clavar el título y la duración y aun así no ser la fuente correcta. Por eso cada candidato lleva un nivel de **autoridad del uploader** (ver `uploaderAuthority` en `YtDlpFallback.js`):
+
+- **3 — canal propio del artista** (exacto, o con sufijo conocido: `Official`, `TV`, `VEVO`…). Gana +80 puntos.
+- **2 — Topic / Vevo DEL artista** (`Shakira - Topic`, `ShakiraVEVO`): +40 / +25. Un Vevo de terceros (`EVRgreenhitsVEVO`) no recibe bonus: el nombre tiene que coincidir con el artista.
+- **1 — el uploader menciona a un artista** (canal conjunto, p. ej. `Cachirulaa and Loojansito`): +25.
+- **0 — tercero sin relación** (canales de letras, re-uploads): +0.
+
+Y dos reglas que evitan que un re-upload gane por el título:
+
+- **Penalización de letras (−80)**: si el título o el uploader contiene `(Letra)` / `(Lyrics)` y la autoridad es < 2, el candidato pierde 80 puntos. El lyric video **oficial** del artista no se penaliza.
+- **Exención de BAD_TERMS para oficiales**: términos como `cover`, `audio` o `remix` ya no penalizan cuando la autoridad es ≥ 2. Antes el `El Perdedor (Cover Audio)` oficial de Maluma (49) perdía contra el `(Letra)` de LatinHype (160).
+
+Además la búsqueda ya no se queda con la primera query que devuelve algo aceptable: los candidatos de **todas** las queries se juntan en un pool (sin duplicados) y la búsqueda solo para cuando el mejor aceptable es oficial (autoridad ≥ 2). Si la descarga del elegido falla, se prueba el siguiente aceptable del pool en vez de rendirse. Y hay una cuarta query (solo el título) para casos como `Fanática Sensual`, que no devolvía nada con las 3 queries anteriores.
+
+Ejemplo real (corrida del 2026-11-09, antes → después): `Shakira, Maluma - Clandestino`: GOD LYRICS 135 → 55; audio oficial de Shakira 120 → 210; video oficial 117 → 207. El audio ahora viene del canal oficial.
+
+Los mixes no se descargan por diseño: si de una pista solo existen versiones mix (p. ej. Alu Mix / Ñero Sessions), queda como no encontrada y se reintenta en la próxima corrida.
+
 ## Letras y el proxy local
 
 Las letras se buscan en qqmusic → lrclib → netease, con circuit breaker por proveedor (3 fallos duros o 15 vacíos = circuito abierto 5 min).
@@ -95,6 +115,31 @@ Las letras se buscan en qqmusic → lrclib → netease, con circuit breaker por 
 ## Credenciales de Spotify (el bug de spotdl)
 
 Las credenciales `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` **hoy no se usan**: spotdl tiene un bug interno y no las pasa a su librería al invocar `spotdl meta`, así que `spotdl meta` corre sin ellas. Antes se pasaban por argv (`--client-id ... --client-secret ...`), lo cual era inútil **y** peligroso: el secret quedaba visible con `ps` para cualquier proceso local. Se mantienen en config/`.env` por si la librería lo corrige en el futuro.
+
+## Metadatos (siempre de Spotify)
+
+El artista, título, álbum, año, número de pista y portada del archivo **siempre vienen de Spotify**, nunca del video de YouTube. Antes los tags del video se colaban: la descripción del canal de letras quedaba en `comment`, los keywords en `genre`, la fecha de subida del video en `date` y la URL de YouTube en `purl`.
+
+Cómo funciona ahora:
+
+- yt-dlp sigue incrustando los metadatos del video (`--embed-metadata`), pero el artista y el título se sobreescriben con los de Spotify (`--postprocessor-args ffmpeg:-metadata`).
+- Después de descargar, `YtDlpFallback` re-etiqueta el archivo con **mutagen** (`src/utils/retag.py`, Python): borra TODOS los tags salvo la portada y escribe artista/título/álbum/fecha/número de pista desde Spotify. Si `cover_url` está disponible, descarga la portada de Spotify y la incrusta; si falla, conserva la portada que ya tenía el archivo. El re-etiquetado nunca tumba una descarga: si algo falla, avisa una sola vez y sigue.
+- El fallback por URL (`urlFallbackPhase`) también re-etiqueta cuando identifica la pista de Spotify por el nombre del archivo.
+- Requisito: `mutagen` instalado (`pip install mutagen`). Si no está, el programa avisa y descarga igual, pero sin el re-etiquetado.
+
+### Por qué `sync_metadata` está apagado
+
+`spotify.sync_metadata` sigue en `false`: el sync con `spotdl meta` se colgaba y no aportaba nada que el re-etiquetado no haga ya. El log ahora lo dice en nivel `info` (antes era `debug`, invisible). Y `meta-sync-failures.json` con `{"version": 1, "failures": 0, ...}` es simplemente el archivo base que se crea al arrancar: con el sync apagado no hay fallos que registrar, no es un error silencioso.
+
+## Rate-limit de YouTube
+
+YouTube rate-limitea las descargas por IP cuando se le pega muy seguido. En la corrida del 2026-11-09 eso tumbó 31 de 41 pistas sin archivo. El código ahora:
+
+- Detecta el rate-limit en la salida de yt-dlp (`rate-limited`, `HTTP Error 429`, `Too Many Requests`).
+- Al detectarlo, espera **90 s** (`spotify.rate_limit_sleep_ms`) y reintenta **una sola vez** ese vídeo. Si sigue, aborta la descarga de esa pista sin quemar más intentos ni queries: la pista reintenta en la próxima corrida (la caché de búsqueda dura 7 días).
+- `yt_dlp_args` incluye `--sleep-interval 5`: 5 s de pausa entre descargas, que es lo que el propio yt-dlp recomienda cuando aparece el rate-limit.
+
+Si te rate-limitean mucho, baja `concurrency` y `threads` (ver "Concurrencia real") y vuelve a correr más tarde. No hay forma gratuita de evitarlo del todo: es un límite de YouTube, no un bug del código.
 
 ## Deezer (deshabilitado)
 
@@ -113,7 +158,7 @@ Para activarlo: `deezer.enabled=true` en `config.json` y `CLAVE_ARL` en el `.env
 pnpm test   # node:test + node:assert, sin dependencias nuevas
 ```
 
-Hay 61 tests de las funciones puras: scoring de candidatos (anti-mix), `SpotifyUrl`, `classifyYtDlpFailure` y TTL de la blacklist, `deepMerge`, `sanitizeFileName`, scoring y verificación de Deezer, y la cola con `AbortSignal` (el timeout mata al hijo de verdad). El script manual de Deezer sigue en `pnpm test-deezer` (requiere `CLAVE_ARL` real y descarga de verdad).
+Hay 97 tests: scoring de candidatos (anti-mix **y autoridad del uploader**, con los casos reales de la corrida del 2026-11-09: Clandestino, La Temperatura, El Perdedor…), re-etiquetado de metadatos con mutagen (opus/mp3), `SpotifyUrl`, `classifyYtDlpFailure` y TTL de la blacklist, `deepMerge`, `sanitizeFileName`, scoring y verificación de Deezer, y la cola con `AbortSignal` (el timeout mata al hijo de verdad). El script manual de Deezer sigue en `pnpm test-deezer` (requiere `CLAVE_ARL` real y descarga de verdad).
 
 Para que los tests existan, la config ya no se instancia al importar: `Config` se crea en `src/index.js` y se inyecta en `run()`. Los módulos puros no arrastran `config.json`.
 
@@ -122,7 +167,7 @@ Para que los tests existan, la config ya no se instancia al importar: `Config` s
 - `last-run.json`: reporte del último run.
 - `metadata-cache.json` / `search-cache.json`: cachés persistentes (24 h / 7 días).
 - `known-failed-urls.json`: URLs irreparables. Los fallos permanentes bloquean 30 días; los transitorios (p. ej. `age-restricted` por cookies expiradas) solo 1 día.
-- `meta-sync-failures.json`: salud de `spotdl meta`.
+- `meta-sync-failures.json`: salud de `spotdl meta`. Con el sync apagado queda en `{"failures": 0}` (archivo base al arrancar, no un error).
 - `lyrics-providers.json`: qué proveedor dio cada `.lrc`.
 - `cookies.txt`: cookies de Firefox cacheadas (6 h). Son cookies de sesión: no las compartas ni las subas a ningún lado.
 
@@ -139,7 +184,7 @@ src/
   spotify/            SpotifyMetadata, SpotifyDownloader, SpotifyUrl, YtDlpFallback
   deezer/             DeezerDownloader, scoring.js, verifyReplacement.js
   queue/              DownloadQueue (con AbortSignal real)
-  utils/              Process, PersistentCache, LyricsFetcher, KnownFailedUrls, ...
+  utils/              Process, PersistentCache, LyricsFetcher, KnownFailedUrls, retag.py, ...
   errors/AppError.js
 test/                 Tests con node:test
 ```

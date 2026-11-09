@@ -272,11 +272,11 @@ function summarizeResults(results) {
 // Helper: renombrado consistente para fallback por URL
 // ─────────────────────────────────────────────
 async function renameForUrlFallback(file, allTracks, destination) {
-  if (!file || !fs.existsSync(file)) return file;
+  if (!file || !fs.existsSync(file)) return { file, track: null };
 
   const filename = path.basename(file);
   const match = allTracks.find((t) => trackMatchesFile(t, filename));
-  if (!match) return file;
+  if (!match) return { file, track: null };
 
   const artists = match.artists?.length
     ? match.artists.join(", ")
@@ -285,8 +285,9 @@ async function renameForUrlFallback(file, allTracks, destination) {
   const ext = path.extname(file);
   const expectedPath = path.join(destination, expectedBase + ext);
 
-  if (path.basename(file) === expectedBase + ext) return file;
-  if (fs.existsSync(expectedPath)) return file;
+  if (path.basename(file) === expectedBase + ext)
+    return { file, track: match };
+  if (fs.existsSync(expectedPath)) return { file, track: match };
 
   try {
     await renameWithRetry(file, expectedPath);
@@ -302,10 +303,10 @@ async function renameForUrlFallback(file, allTracks, destination) {
     }
 
     logger.info(`  📁 Renombrado → ${expectedBase}${ext}`);
-    return expectedPath;
+    return { file: expectedPath, track: match };
   } catch (err) {
     logger.warn(`  ⚠️ No se pudo renombrar: ${err.message}`);
-    return file;
+    return { file, track: match };
   }
 }
 
@@ -404,12 +405,28 @@ async function urlFallbackPhase(
       logger.info(`  ✔ Recuperada por URL: ${r.value.url}`);
 
       if (r.value.file && fs.existsSync(r.value.file)) {
-        const finalFile = await renameForUrlFallback(
-          r.value.file,
-          allTracks,
-          destination,
-        );
+        const { file: finalFile, track: matchedTrack } =
+          await renameForUrlFallback(r.value.file, allTracks, destination);
         recoveredFiles.add(finalFile);
+        // [#FIX2-METADATA] El fallback por URL descarga sin meta
+        // (nombre y tags del video). Si se identificó la pista de
+        // Spotify, re-etiquetar con sus datos.
+        if (matchedTrack) {
+          fallback.retagAudio(finalFile, {
+            artist:
+              matchedTrack.artist ||
+              matchedTrack.artists?.join(", ") ||
+              "",
+            artists:
+              matchedTrack.artists ||
+              (matchedTrack.artist ? [matchedTrack.artist] : []),
+            title: matchedTrack.name,
+            album: matchedTrack.album_name || null,
+            date: matchedTrack.date || null,
+            trackNumber: matchedTrack.track_number || null,
+            coverUrl: matchedTrack.cover_url || null,
+          });
+        }
 
         const attachResult = await attachLyrics({
           filePath: finalFile,
@@ -491,6 +508,12 @@ async function searchFallbackPhase(
             artists: track.artists || (track.artist ? [track.artist] : []),
             title: track.name,
             duration: track.duration || null,
+            // [#FIX2-METADATA] Álbum/fecha/track/portada de Spotify:
+            // viajan hasta el re-etiquetado (YtDlpFallback#runOnce).
+            album: track.album_name || null,
+            date: track.date || null,
+            trackNumber: track.track_number || null,
+            coverUrl: track.cover_url || null,
           },
           signal,
         );
@@ -761,8 +784,8 @@ async function syncMetadataPhase(recoveredFiles, { processFactory, health }) {
   if (recoveredFiles.size === 0) return;
 
   if (!syncEnabled) {
-    logger.debug(
-      `  ⏭ Sync de metadata deshabilitado (spotify.sync_metadata=false).`,
+    logger.info(
+      `  ⏭ Sync de metadata deshabilitado (spotify.sync_metadata=false). Los tags se escriben desde Spotify en la descarga (re-etiquetado); ver README, sección "Metadatos".`,
     );
     return;
   }

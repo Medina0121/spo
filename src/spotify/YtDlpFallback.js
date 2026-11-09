@@ -1,11 +1,15 @@
 // src/spotify/YtDlpFallback.js
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import AppError from "../errors/AppError.js";
 import Process from "../utils/Process.js";
 // [#11] Importamos el sanitizador central
 import { sanitizeFileName } from "../utils/files.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const RETAG_SCRIPT = path.join(__dirname, "..", "utils", "retag.py");
 
 const YTDLP_OUTPUT_TEMPLATE = "%(artist,uploader)s - %(title)s.%(ext)s";
 const AUDIO_EXTENSIONS = [".mp3", ".m4a", ".opus", ".ogg", ".flac", ".webm"];
@@ -250,7 +254,7 @@ const EXTRACTOR_ARGS_SEQUENCE = [
 ];
 
 const BAD_TERMS_RE =
-  /\b(remix|re-?mix|live|en vivo|cover|karaoke|instrumental|extended|sped\s*up|slowed|nightcore|8d|mashup|reaction|tutorial|how\s*to|behind\s*the|interview|podcast|acapella|full\s*album)\b/i;
+  /\b(remix|re-?mix|live|en vivo|cover|karaoke|instrumental|extended|sped\s*up|slowed|nightcore|8d|mashup|reaction|tutorial|how\s*to|behind\s*the|interview|podcast|acapella|full\s*album|bass\s*boosted|reverb)\b/i;
 
 // [#FIX-MIX] Términos que delatan un MIX / compilación / álbum completo
 // en vez de la pista pedida. Un "1 Hour Mix" o un "Full Album" puede
@@ -279,6 +283,180 @@ function wordSimilarity(a, b) {
 
 // [#FIX-MIX] Scoring exportado (función pura) para poder testearlo
 // sin instanciar la clase. La versión anterior era método privado.
+// [#FIX2-AUTHORITY] Términos que delatan un vídeo de LETRAS (re-upload)
+// en vez del audio oficial. Solo se penalizan cuando el uploader NO es
+// oficial: el canal del artista puede publicar su propio lyric video y
+// ese audio sí es el correcto.
+const LYRICS_TERMS_RE = /\b(letra|letras|lyrics|lyric)\b/i;
+
+// [#FIX2-AUTHORITY] Autoridad del uploader (0-3). El canal oficial del
+// artista debe ganar a un re-upload aunque el título coincida un poco
+// menos: antes un "(Letra)" de GOD LYRICS (135) ganaba al audio oficial
+// de Shakira (120) porque título+duración pesaban más que el canal.
+//   3 = canal propio del artista ("Shakira", "KevinRoldanOfficial")
+//   2 = Topic o Vevo DEL artista ("Shakira - Topic", "ShakiraVEVO")
+//   1 = el nombre del artista aparece en el canal (canal conjunto, sello)
+//   0 = tercero sin relación (re-upload, canal de letras)
+export function uploaderAuthority(candidate, meta) {
+  const rawUploader = String(candidate.uploader || "");
+  if (!rawUploader) return 0;
+  const artistNames = splitArtistNames(meta);
+  if (artistNames.length === 0) return 0;
+  const uploader = normalizeForMatch(rawUploader);
+  const squashed = uploader.replace(/\s+/g, "");
+  const artistSquashed = artistNames.map((a) => a.replace(/\s+/g, ""));
+
+  // Topic / Vevo: solo cuentan si son DEL artista. Un "Boy Boy - Topic"
+  // no es Big Boy, y un "EVRgreenhitsVEVO" no es Don Omar.
+  if (TOPIC_RE.test(rawUploader) || /vevo/i.test(rawUploader)) {
+    const base = uploader
+      .replace(/\s*-\s*topic$/i, "")
+      .replace(/vevo$/i, "")
+      .trim();
+    const baseSquashed = base.replace(/\s+/g, "");
+    const matchesArtist =
+      artistSquashed.some(
+        (a) =>
+          baseSquashed === a ||
+          baseSquashed.includes(a) ||
+          a.includes(baseSquashed),
+      ) ||
+      artistNames.some((a) => {
+        const words = a.split(" ").filter((w) => w.length > 2);
+        const hits = words.filter((w) => base.includes(w));
+        return hits.length >= 2 && hits.some((w) => w.length >= 4);
+      });
+    return matchesArtist ? 2 : 0;
+  }
+
+  // Canal propio: nombre exacto o con sufijo conocido (Official, TV...).
+  // El sufijo debe ser corto y conocido: "ShakiraFans" NO es Shakira.
+  const KNOWN_CHANNEL_SUFFIX_RE =
+    /^(official|oficial|tv|music|channel|canal|videos|live|enespanol|espanol|latino|latina)?$/i;
+  if (
+    artistSquashed.some((a) => {
+      if (squashed === a) return true;
+      if (!squashed.startsWith(a)) return false;
+      const rest = squashed.slice(a.length);
+      return rest.length <= 10 && KNOWN_CHANNEL_SUFFIX_RE.test(rest);
+    })
+  )
+    return 3;
+
+  if (artistSquashed.some((a) => squashed.includes(a))) return 1;
+  return 0;
+}
+
+// [#FIX2-POOL] Elige el mejor candidato ACEPTABLE de una lista ya
+// puntuada (ordenada por score desc). Devuelve { candidate, score,
+// authority } o null si ninguno pasa las reglas. Función pura para
+// poder testear la selección sin instanciar la clase ni tocar la red.
+export function selectBestCandidate(scored, meta) {
+  const best = (scored || []).find(({ candidate, score }) =>
+    isAcceptableCandidate(candidate, meta, score),
+  );
+  if (!best) return null;
+  return { ...best, authority: uploaderAuthority(best.candidate, meta) };
+}
+
+// [#FIX2-RATELIMIT] ¿Este error es un rate-limit de YouTube? Si lo es,
+// reintentar de inmediato solo quema intentos: hay que esperar y, si
+// persiste, abandonar la pista en este run (el próximo run la retoma
+// con el caché de búsqueda).
+export function isRateLimitError(message) {
+  return /rate-limited|too many requests|http error 429/i.test(
+    String(message || ""),
+  );
+}
+
+// Espera `ms` milisegundos, o hasta que la señal de cancelación se dispare.
+async function sleepWithSignal(ms, signal) {
+  if (!ms) return;
+  if (signal?.aborted) return;
+  await new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    if (signal) {
+      signal.addEventListener(
+        "abort",
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        { once: true },
+      );
+    }
+  });
+}
+
+// [#FIX2-COOKIES] ¿Este cookies.txt es un archivo Netscape válido? El
+// run lo genera desde Firefox y lo reutiliza 6 h; si quedó corrupto o
+// en otro formato, yt-dlp lo rechaza ("does not look like a Netscape
+// format cookies file") en algunos intentos.
+export function isValidNetscapeCookiesFile(filePath) {
+  try {
+    const content = fs.readFileSync(filePath, "utf8");
+    const lines = content
+      .split(/\r?\n/)
+      .filter((l) => l.trim() && !l.trim().startsWith("#"));
+    if (lines.length === 0) return false;
+    return lines.every((l) => l.split("\t").length >= 7);
+  } catch {
+    return false;
+  }
+}
+
+// [#FIX2-METADATA] Re-etiqueta un archivo con los metadatos de Spotify
+// (artist/title/album/date/track + portada) usando src/utils/retag.py
+// (mutagen). Borra los tags del video de YouTube (descripción, género,
+// fecha del video...) y conserva la portada. Si falla (p. ej. sin
+// mutagen), devuelve { ok: false } y el archivo sigue válido: nunca
+// rompe una descarga por el etiquetado.
+export function retagAudioFile(filePath, meta, logger = null) {
+  const artistsLabel =
+    meta?.artists?.length > 0
+      ? meta.artists.join(", ")
+      : meta?.artist || "";
+  if (!artistsLabel || !meta?.title)
+    return { ok: false, reason: "sin meta de Spotify (artista/título)" };
+  if (!fs.existsSync(filePath))
+    return { ok: false, reason: "archivo no existe" };
+  const args = [
+    RETAG_SCRIPT,
+    filePath,
+    "--artist",
+    artistsLabel,
+    "--title",
+    meta.title,
+  ];
+  if (meta.album) args.push("--album", String(meta.album));
+  if (meta.date) args.push("--date", String(meta.date));
+  if (meta.trackNumber) args.push("--track", String(meta.trackNumber));
+  if (meta.coverUrl) args.push("--cover-url", String(meta.coverUrl));
+  try {
+    const result = spawnSync("python", args, {
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    if (result.error)
+      return { ok: false, reason: `python: ${result.error.message}` };
+    if (result.status !== 0) {
+      const msg = (result.stderr || "")
+        .trim()
+        .split("\n")
+        .pop()
+        .slice(0, 200);
+      return { ok: false, reason: msg || `exit ${result.status}` };
+    }
+    try {
+      return { ok: true, ...JSON.parse(result.stdout) };
+    } catch {
+      return { ok: true };
+    }
+  } catch (err) {
+    return { ok: false, reason: err.message };
+  }
+}
+
 export function scoreCandidate(candidate, meta) {
   let score = 0;
   const normTitle = normalizeForMatch(meta.title);
@@ -344,14 +522,34 @@ export function scoreCandidate(candidate, meta) {
       score += 10;
   }
 
-  if (TOPIC_RE.test(candidate.uploader || "")) score += 40;
-  if (/vevo/i.test(candidate.uploader || "")) score += 25;
+  // [#FIX2-AUTHORITY] Bonus por autoridad del uploader. El canal propio
+  // del artista (+90) y su Topic/Vevo (+40/+25) pesan más que un buen
+  // título de un re-upload. Un canal que contiene el nombre del artista
+  // (+25) sigue por encima de un tercero sin relación.
+  const authority = uploaderAuthority(candidate, meta);
+  if (authority === 3) score += 90;
+  else if (authority === 2) {
+    if (TOPIC_RE.test(candidate.uploader || "")) score += 40;
+    else score += 25; // Vevo del artista
+  } else if (authority === 1) score += 25;
 
-  // [#FIX-SCORE] BAD_TERMS: solo penalizar si el término NO está en
-  // el título del target.
+  // [#FIX2-LYRICS] Un vídeo de letras de un canal NO oficial es un
+  // re-upload: -80. El lyric video DEL ARTISTA no se penaliza (su audio
+  // es el correcto).
+  if (
+    LYRICS_TERMS_RE.test(candidate.title || "") ||
+    LYRICS_TERMS_RE.test(candidate.uploader || "")
+  ) {
+    if (authority < 2) score -= 80;
+  }
+
+  // [#FIX-SCORE] BAD_TERMS: solo penalizar si el término NO está en el
+  // título del target Y el uploader NO es oficial. El canal del artista
+  // publica "Cover Audio" o remixes oficiales: son lanzamientos
+  // legítimos, no versiones incorrectas de terceros.
   if (BAD_TERMS_RE.test(candidate.title)) {
     const badTermsInTarget = BAD_TERMS_RE.test(meta.title || "");
-    if (!badTermsInTarget) score -= 80;
+    if (!badTermsInTarget && authority < 2) score -= 80;
   }
 
   // [#FIX-MIX] Un mix/compilación con el título completo también
@@ -477,11 +675,30 @@ export default class YtDlpFallback {
   // Persiste entre runs para evitar repetir `ytsearch` + scoring sobre
   // la misma query (que suele dar el mismo resultado).
   #diskCache;
+  #retagWarned = false;
 
   constructor({ config, logger, diskCache = null }) {
     this.#config = config;
     this.#logger = logger;
     this.#diskCache = diskCache;
+  }
+
+  // [#FIX2-METADATA] Re-etiqueta un archivo con los metadatos de Spotify
+  // (ver retagAudioFile). Avisa solo la primera vez por instancia para
+  // no llenar el log si mutagen falta en el entorno.
+  retagAudio(filePath, meta) {
+    const result = retagAudioFile(filePath, meta, this.#logger);
+    if (!result.ok && !this.#retagWarned) {
+      this.#retagWarned = true;
+      this.#logger.warn(
+        `  ⚠️ No se pudo re-etiquetar con datos de Spotify: ${result.reason}. Los tags quedarán con los del video de YouTube.`,
+      );
+    } else if (!result.ok) {
+      this.#logger.debug(
+        `  ⚠️ No se pudo re-etiquetar ${path.basename(filePath)}: ${result.reason}`,
+      );
+    }
+    return result;
   }
 
   // [#FIX-D] Antes usaba execSync (sin timeout) → si Firefox estaba
@@ -501,7 +718,17 @@ export default class YtDlpFallback {
       try {
         const stat = fs.statSync(cookiesPath);
         if (Date.now() - stat.mtimeMs < ttlMs) {
-          return cookiesPath;
+          if (isValidNetscapeCookiesFile(cookiesPath)) {
+            return cookiesPath;
+          }
+          this.#logger.warn(
+            `  ⚠️ cookies.txt cacheado con formato inválido; se regenera desde el navegador.`,
+          );
+          try {
+            fs.rmSync(cookiesPath, { force: true });
+          } catch {
+            /* ignorar */
+          }
         }
       } catch {
         /* ignorar */
@@ -879,6 +1106,13 @@ export default class YtDlpFallback {
       );
     }
 
+    // [#FIX2-METADATA] Re-etiquetar con datos de Spotify (artist/title/
+    // album/date/track + portada). Si falla, el archivo sigue válido
+    // (con los tags de --embed-metadata) y solo queda un aviso.
+    if (meta?.title && (meta?.artist || meta?.artists?.length)) {
+      this.retagAudio(resolved, meta);
+    }
+
     return {
       success: true,
       input,
@@ -901,6 +1135,9 @@ export default class YtDlpFallback {
     const attempts = userHasExtractorArgs ? [null] : EXTRACTOR_ARGS_SEQUENCE;
 
     const errors = [];
+    // [#FIX2-RATELIMIT] Estado del backoff por rate-limit.
+    let rateLimitSleeps = 0;
+    let abortedByRateLimit = false;
     for (let i = 0; i < attempts.length; i++) {
       try {
         return await this.#runOnce(
@@ -925,6 +1162,29 @@ export default class YtDlpFallback {
           );
           break;
         }
+        // [#FIX2-RATELIMIT] Reintentar de inmediato un vídeo
+        // rate-limitado solo quema intentos: esperar una vez y, si
+        // persiste, abandonar este vídeo en este run (el próximo run
+        // lo retoma con el caché de búsqueda).
+        if (isRateLimitError(err.tail || err.message || "")) {
+          if (rateLimitSleeps === 0 && i < attempts.length - 1) {
+            rateLimitSleeps++;
+            const sleepMs = this.#config.get(
+              "spotify.rate_limit_sleep_ms",
+              90_000,
+            );
+            this.#logger.warn(
+              `  ⏳ YouTube rate-limit: esperando ${Math.round(sleepMs / 1000)} s antes del siguiente intento.`,
+            );
+            await sleepWithSignal(sleepMs, signal);
+            continue;
+          }
+          abortedByRateLimit = true;
+          this.#logger.warn(
+            `  ⏳ YouTube sigue rate-limitando: se abandona este vídeo en este run.`,
+          );
+          break;
+        }
         this.#logger.debug(
           `  ↻ attempt ${i + 1}/${attempts.length} falló: ${err.message}`,
         );
@@ -941,6 +1201,7 @@ export default class YtDlpFallback {
     );
     wrapped.tail = tail;
     wrapped.input = input;
+    wrapped.rateLimited = abortedByRateLimit;
     wrapped.attempts = errors.map((e) => ({
       extractorArgs: e.extractorArgs,
       message: e.error.message,
@@ -1092,6 +1353,12 @@ export default class YtDlpFallback {
       // #buildArgs arme el nombre de archivo con todos los artistas
       // ("A, B, C - Title") y no solo con el primero.
       artists: meta.artists || null,
+      // [#FIX2-METADATA] El resto de campos de Spotify viajan hasta el
+      // re-etiquetado (#runOnce -> retagAudio).
+      album: meta.album || null,
+      date: meta.date || null,
+      trackNumber: meta.trackNumber || null,
+      coverUrl: meta.coverUrl || null,
     };
 
     const queries = [
@@ -1099,6 +1366,18 @@ export default class YtDlpFallback {
       `${effectiveMeta.artist || ""} ${effectiveMeta.title || clean}`.trim(),
       clean,
     ];
+    // [#FIX2-SEARCH] Query extra solo con el título: hay pistas
+    // ("Fanática Sensual") cuyas 3 queries devuelven 0 candidatos.
+    const titleOnly = (effectiveMeta.title || "").trim();
+    if (titleOnly && titleOnly !== clean) queries.push(titleOnly);
+
+    // [#FIX2-POOL] Pool de candidatos entre queries. Antes, la primera
+    // query con un candidato aceptable ganaba aunque fuera un re-upload
+    // y la query 2 trajera el vídeo oficial (el oficial ni se llegaba
+    // a ver). Ahora se acumulan los candidatos de todas las queries y
+    // solo se para antes de tiempo si el mejor aceptable es oficial.
+    const pooled = new Map(); // videoId -> candidate
+    let best = null; // { candidate, score, authority }
 
     for (const query of queries) {
       this.#logger.info(`  🔎 Buscando: "${query}"`);
@@ -1111,29 +1390,35 @@ export default class YtDlpFallback {
 
       // [#FIX-SCORE] Dedup: yt-dlp puede devolver el mismo videoId en
       // dos formatos distintos.
-      const seenIds = new Set();
-      const uniqueCandidates = candidates.filter((c) => {
-        if (seenIds.has(c.id)) return false;
-        seenIds.add(c.id);
-        return true;
-      });
+      for (const c of candidates) {
+        if (c.id && !pooled.has(c.id)) pooled.set(c.id, c);
+      }
 
-      const scored = uniqueCandidates
+      const scored = [...pooled.values()]
         .map((c) => ({
           candidate: c,
           score: this.#scoreCandidate(c, effectiveMeta),
         }))
         .sort((a, b) => b.score - a.score);
 
-      this.#logger.info(`     📋 ${uniqueCandidates.length} candidatos:`);
+      this.#logger.info(`     📋 ${pooled.size} candidatos acumulados:`);
       for (const { candidate, score } of scored.slice(0, 3)) {
         const reason = candidateRejectionReason(
           candidate,
           effectiveMeta,
           score,
         );
+        const auth = uploaderAuthority(candidate, effectiveMeta);
+        const tag =
+          auth === 3
+            ? "oficial"
+            : auth === 2
+              ? "topic/vevo"
+              : auth === 1
+                ? "artista?"
+                : "";
         this.#logger.info(
-          `       [${score.toFixed(0).padStart(4)}] ${candidate.title} — ${candidate.uploader || "?"} (${candidate.duration ?? "?"}s)${reason ? ` ✖ ${reason}` : ""}`,
+          `       [${score.toFixed(0).padStart(4)}] ${candidate.title} — ${candidate.uploader || "?"} (${candidate.duration ?? "?"}s)${tag ? ` [${tag}]` : ""}${reason ? ` ✖ ${reason}` : ""}`,
         );
       }
 
@@ -1141,9 +1426,7 @@ export default class YtDlpFallback {
       // las reglas (no-mix, artista, título, duración, score mínimo).
       // Antes bastaba con score >= 0: un mix con el título completo
       // ganaba y se descargaba música que nadie pidió.
-      const best = scored.find(({ candidate, score }) =>
-        isAcceptableCandidate(candidate, effectiveMeta, score),
-      );
+      best = selectBestCandidate(scored, effectiveMeta);
       if (!best) {
         const top = scored[0];
         this.#logger.warn(
@@ -1152,10 +1435,23 @@ export default class YtDlpFallback {
         continue;
       }
 
+      // Fuente oficial: no hace falta seguir buscando.
+      if (best.authority >= 2) break;
+
+      // Mejor aceptable no oficial: seguir buscando el oficial en la
+      // siguiente query antes de conformarse con este.
+      this.#logger.info(
+        `     … mejor aceptable no oficial (${best.candidate.uploader}), buscando oficial en siguiente query.`,
+      );
+    }
+
+    // Descargar el mejor del pool; si su descarga falla, probar el
+    // siguiente aceptable del pool antes de rendirse.
+    let cacheInvalidated = false;
+    while (best) {
       this.#logger.info(
         `     ✔ Elegido: "${best.candidate.title}" (score ${best.score.toFixed(0)})`,
       );
-
       const videoUrl = `https://www.youtube.com/watch?v=${best.candidate.id}`;
       try {
         return await this.#run(
@@ -1166,14 +1462,28 @@ export default class YtDlpFallback {
           signal,
         );
       } catch (err) {
+        // [#FIX2-RATELIMIT] Con rate-limit no tiene sentido probar el
+        // siguiente candidato ni el último intento: todos chocan con
+        // el mismo muro. La pista queda para el próximo run.
+        if (err.rateLimited) throw err;
         this.#logger.warn(
-          `     ⚠️ Descarga del elegido falló: ${err.message.split("\n")[0]}. Probando siguiente query.`,
+          `     ⚠️ Descarga del elegido falló: ${err.message.split("\n")[0]}. Probando siguiente aceptable del pool.`,
         );
-        // [#MEJORA-CACHE] Invalidar caché de esta query: el video elegido
-        // ya no sirve, próximo run queremos re-elegir sin usar el caché.
-        if (this.#diskCache) {
-          this.#diskCache.delete(`search::5::${query}`);
+        // [#MEJORA-CACHE] Invalidar el caché de estas queries: el
+        // video elegido ya no sirve, próximo run queremos re-elegir
+        // sin usar el caché.
+        if (this.#diskCache && !cacheInvalidated) {
+          cacheInvalidated = true;
+          for (const q of queries) this.#diskCache.delete(`search::5::${q}`);
         }
+        pooled.delete(best.candidate.id);
+        const rescored = [...pooled.values()]
+          .map((c) => ({
+            candidate: c,
+            score: this.#scoreCandidate(c, effectiveMeta),
+          }))
+          .sort((a, b) => b.score - a.score);
+        best = selectBestCandidate(rescored, effectiveMeta);
       }
     }
 

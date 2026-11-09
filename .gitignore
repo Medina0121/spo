@@ -23,3 +23,7 @@ test-deezer.mp3
 .DS_Store
 # Entorno virtual local de Python (pruebas)
 .venv/
+
+# Bytecode de Python (retag.py)
+__pycache__/
+*.pyc

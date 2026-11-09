@@ -51,6 +51,9 @@ const DEFAULTS = {
     // en DEFAULTS, así que no estaban documentadas en ningún lado.
     spotdl_token_retries: 3,
     spotdl_token_retry_delay_ms: 5000,
+    // [#FIX2-RATELIMIT] Espera tras un rate-limit de YouTube antes de
+    // reintentar el mismo vídeo (una sola vez por descarga).
+    rate_limit_sleep_ms: 90_000,
     // [#FIX-CREDS] client_id/client_secret se mantienen por compatibilidad
     // pero HOY NO SE USAN: spotdl tiene un bug interno y los ignora al
     // llamar a `spotdl meta`. El proyecto no los pasa por argv (antes el

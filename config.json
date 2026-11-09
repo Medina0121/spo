@@ -18,7 +18,7 @@
     "spotdl_timeout_ms": 600000,
     "ytdlp_timeout_ms": 300000,
     "cookies_extract_timeout_ms": 60000,
-    "yt_dlp_args": "--cookies-from-browser firefox --socket-timeout 20 --retries 3 --fragment-retries 3 --no-continue -S \"abr,acodec:opus\" -N 4 --buffer-size 16M --http-chunk-size 10M",
+    "yt_dlp_args": "--cookies-from-browser firefox --socket-timeout 20 --retries 3 --fragment-retries 3 --no-continue -S \"abr,acodec:opus\" -N 4 --buffer-size 16M --http-chunk-size 10M --sleep-interval 5",
     "cookies_cache_ttl_ms": 21600000,
     "known_unavailable_urls": ["https://www.youtube.com/watch?v=gLRFV_Fs1Lw"],
     "known_failed_urls_ttl_ms": 2592000000,
