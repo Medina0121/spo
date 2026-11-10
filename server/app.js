@@ -19,6 +19,44 @@ import { createJobsRouter } from "./routes/jobs.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, "..");
 
+// CSP final (verificada contra el build de Vite en web/dist):
+// - `script-src 'self'`: el build solo carga /assets/*.js; el
+//   <script type="application/ld+json"> del index.html es un bloque
+//   de datos, no se ejecuta, y CSP no lo bloquea.
+// - `style-src 'self' 'unsafe-inline'`: el frontend usa atributos
+//   `style` inline de React (JobRunner.jsx, TrackList.jsx) y no hay
+//   bloques <style> inline; los scripts siguen estrictos.
+// - `img-src 'self' data:`: favicon local; `connect-src 'self'`:
+//   fetch + SSE al mismo origen. Sin fuentes ni imágenes externas.
+// - Hosts de AdSense (`pagead2.googlesyndication.com`,
+//   `*.googlesyndication.com`, `googleads.g.doubleclick.net`,
+//   `tpc.googlesyndication.com`): solo se usan cuando los anuncios
+//   están activados en `web/src/config/ads.js`. Con los anuncios
+//   desactivados (valor por defecto) nada los pide, así que no
+//   relajan nada en la práctica; si un día se quitan los anuncios,
+//   estas entradas sobran y se pueden borrar.
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self' https://pagead2.googlesyndication.com",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: https://*.googlesyndication.com https://googleads.g.doubleclick.net",
+  "font-src 'self'",
+  "connect-src 'self' https://pagead2.googlesyndication.com https://googleads.g.doubleclick.net",
+  "frame-src https://googleads.g.doubleclick.net https://tpc.googlesyndication.com",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join("; ");
+
+function securityHeaders(req, res, next) {
+  res.setHeader("Content-Security-Policy", CONTENT_SECURITY_POLICY);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("X-Frame-Options", "DENY");
+  next();
+}
+
 export function createApp({ dataDir, engine } = {}) {
   const resolvedDataDir = dataDir ?? path.join(__dirname, "data");
   fs.mkdirSync(resolvedDataDir, { recursive: true });
@@ -27,7 +65,10 @@ export function createApp({ dataDir, engine } = {}) {
   const runner = createRunner({ jobStore, engine });
 
   const app = express();
-  app.use(express.json({ limit: "64kb" }));
+  app.use(securityHeaders);
+  // 10kb basta de sobra para { url }: un JSON mayor es abuso o un
+  // cliente roto, no una playlist.
+  app.use(express.json({ limit: "10kb" }));
 
   app.use("/api/jobs", createJobsRouter({ jobStore, runner }));
 
@@ -52,10 +93,14 @@ export function createApp({ dataDir, engine } = {}) {
   app.use((req, res) => res.status(404).json({ error: "Ruta no encontrada." }));
 
   // Middleware de errores real: sin stack traces en las respuestas.
+  // El detalle va solo al log del servidor.
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, next) => {
     if (err?.type === "entity.parse.failed") {
       return res.status(400).json({ error: "JSON inválido." });
+    }
+    if (err?.type === "entity.too.large") {
+      return res.status(413).json({ error: "Cuerpo demasiado grande (máx. 10kb)." });
     }
     console.error(err);
     res.status(500).json({ error: "Error interno del servidor." });

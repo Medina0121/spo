@@ -12,7 +12,7 @@ export default function Hero() {
           <strong>canal oficial</strong>, la descarga con los{' '}
           <strong>metadatos reales de Spotify</strong> y le añade la{' '}
           <strong>letra sincronizada</strong> en formato .lrc. Todo desde el
-          navegador, sin pagar nada y sin instalar nada.
+          navegador, sin pagar nada.
         </p>
         <div className="hero-cta">
           <a className="btn" href="#app">Descargar una playlist</a>

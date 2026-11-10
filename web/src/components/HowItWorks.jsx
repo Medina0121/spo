@@ -23,9 +23,8 @@ export default function HowItWorks() {
         <p className="section-kicker">Cómo funciona</p>
         <h2>Tres pasos. Nada más.</h2>
         <p className="section-lead">
-          No hay cuentas, no hay extensiones y no hay que instalar nada. La
-          descarga corre en el servidor donde está instalado spo y tú solo ves
-          el resultado en vivo.
+          No hay cuentas ni extensiones. Todo ocurre aquí, en el sitio: pegas
+          la URL y ves el resultado en vivo.
         </p>
         <div className="steps">
           {STEPS.map((s) => (

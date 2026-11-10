@@ -7,9 +7,7 @@ export default function Footer() {
           con letra sincronizada y metadatos reales. Gratis y sin premium.
         </p>
         <p>
-          Hecho por <strong>Arturo Medina</strong> · Pensado para
-          auto-hospedaje ·{' '}
-          <a href="https://github.com/Medina0121/spo">Código en GitHub</a>
+          Hecho por <strong>Arturo Medina</strong>
         </p>
       </div>
     </footer>

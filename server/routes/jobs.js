@@ -10,21 +10,38 @@
 //
 // Decisiones:
 // - Solo se aceptan URLs de playlist o track de Spotify (album/artist
-//   → 400): son los dos tipos que el motor descarga.
+//   → 400): son los dos tipos que el motor descarga. La URL pasa por
+//   el allowlist estricto de server/lib/spotifyAllowlist.js (hosts y
+//   charset de ID acotados), no por el parser permisivo del CLI.
+// - El `:id` de las rutas es un UUID v4 (lo que genera jobStore con
+//   crypto.randomUUID()): cualquier otra forma → 400 antes de tocar
+//   el store o el filesystem.
+// - POST /api/jobs con rate-limit por IP (10 creaciones/hora; 429 con
+//   Retry-After) y SSE con tope de 5 conexiones simultáneas por IP
+//   (50 global). Ver server/lib/rateLimit.js.
 // - download/files con el job en queued/running → 409. Con el job en
 //   done/failed/error se sirve lo que haya en disco (parcial si el job
 //   falló a medias); el ZIP siempre incluye report.json con el estado.
 // - files/ solo sirve audio y .lrc. state.json, config.json y el resto
 //   de archivos internos nunca se exponen (404). El nombre debe
 //   resolver dentro del dir del job (sin path traversal).
+// - Los nombres de entrada del ZIP se sanean (sin separadores de ruta
+//   ni caracteres de control) con sanitizeFileName.
 
 import express from "express";
 import fs from "node:fs";
 import path from "node:path";
 import { ZipArchive } from "archiver";
-import SpotifyUrl from "../../src/spotify/SpotifyUrl.js";
+import { parseAllowedSpotifyUrl } from "../lib/spotifyAllowlist.js";
+import { createRateLimiter, createSseLimiter } from "../lib/rateLimit.js";
+import { sanitizeFileName } from "../../src/utils/files.js";
 import { attachJobStream } from "../lib/sse.js";
 import { isTerminal } from "../lib/jobStore.js";
+
+// Formato real de los ids que genera jobStore.create():
+// crypto.randomUUID() → 8-4-4-4-12 hex con guiones, 36 caracteres.
+const JOB_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const AUDIO_EXTS = new Set([".opus", ".mp3", ".m4a", ".ogg", ".flac"]);
 const SERVABLE_EXTS = new Set([...AUDIO_EXTS, ".lrc"]);
@@ -65,6 +82,25 @@ function jobDetailView(job) {
 export function createJobsRouter({ jobStore, runner }) {
   const router = express.Router();
 
+  // 10 creaciones de job por hora y por IP: un job tarda minutos y
+  // la cola es de 1 en 1, así que 10/hora ya es generoso; por encima
+  // es abuso o un bucle roto del cliente.
+  const jobCreationLimiter = createRateLimiter({
+    windowMs: 60 * 60 * 1000,
+    max: 10,
+    message: "Demasiados jobs creados. Espera una hora o reintenta más tarde.",
+  });
+  const sseLimiter = createSseLimiter({ maxPerIp: 5, maxTotal: 50 });
+
+  // El id nunca llega al store ni al filesystem si no es un UUID
+  // con el formato exacto que genera jobStore.
+  router.param("id", (req, res, next, id) => {
+    if (!JOB_ID_RE.test(id)) {
+      return res.status(400).json({ error: "ID de job inválido." });
+    }
+    next();
+  });
+
   function loadJob(req, res) {
     const job = jobStore.get(req.params.id);
     if (!job) {
@@ -74,20 +110,20 @@ export function createJobsRouter({ jobStore, runner }) {
     return job;
   }
 
-  router.post("/", (req, res) => {
+  router.post("/", jobCreationLimiter.middleware, (req, res) => {
     const url = req.body?.url;
     if (typeof url !== "string" || !url.trim()) {
       return res.status(400).json({ error: "Falta 'url' (string)." });
     }
     let canonical;
     try {
-      const parsed = new SpotifyUrl(url.trim());
+      const parsed = parseAllowedSpotifyUrl(url.trim());
       if (parsed.type !== "playlist" && parsed.type !== "track") {
         return res.status(400).json({
           error: `Solo se aceptan playlists y tracks de Spotify (recibido: ${parsed.type}).`,
         });
       }
-      canonical = parsed.canonical();
+      canonical = parsed.canonical;
     } catch (err) {
       return res.status(400).json({ error: err?.message ?? "URL de Spotify inválida." });
     }
@@ -116,6 +152,16 @@ export function createJobsRouter({ jobStore, runner }) {
   router.get("/:id/events", (req, res) => {
     const job = loadJob(req, res);
     if (!job) return;
+    const release = sseLimiter.tryAcquire(req.ip ?? "unknown");
+    if (!release) {
+      res.setHeader("Retry-After", "30");
+      return res.status(429).json({
+        error: "Demasiadas conexiones en vivo simultáneas. Cierra una pestaña y reintenta.",
+      });
+    }
+    // Se libera al cerrar la conexión (también cuando el job termina
+    // y el stream se cierra solo).
+    res.on("close", release);
     attachJobStream(req, res, jobStore, job);
   });
 
@@ -145,8 +191,11 @@ export function createJobsRouter({ jobStore, runner }) {
     // la clase del formato.
     const archive = new ZipArchive({ zlib: { level: 9 } });
     archive.on("error", (err) => {
+      // Sin detalle interno en la respuesta: el error va al log del
+      // servidor y el cliente recibe un mensaje genérico.
+      console.error("Error creando el ZIP:", err);
       if (!res.headersSent) {
-        res.status(500).json({ error: `No se pudo crear el ZIP: ${err.message}` });
+        res.status(500).json({ error: "No se pudo crear el ZIP." });
       } else {
         res.end();
       }
@@ -155,7 +204,12 @@ export function createJobsRouter({ jobStore, runner }) {
     for (const entry of entries) {
       if (!entry.isFile()) continue;
       if (!SERVABLE_EXTS.has(path.extname(entry.name).toLowerCase())) continue;
-      archive.file(path.join(jobDir, entry.name), { name: entry.name });
+      // El nombre en disco viene del motor, pero una entrada del ZIP
+      // con separadores o caracteres de control sería un vector de
+      // path traversal al descomprimir: se sanea el nombre visible.
+      archive.file(path.join(jobDir, entry.name), {
+        name: sanitizeFileName(entry.name),
+      });
     }
     const report = {
       id: job.id,

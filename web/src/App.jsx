@@ -2,6 +2,7 @@ import Hero from './components/Hero.jsx'
 import HowItWorks from './components/HowItWorks.jsx'
 import JobRunner from './components/JobRunner.jsx'
 import Footer from './components/Footer.jsx'
+import Logo from './components/Logo.jsx'
 
 const LIMITS = [
   {
@@ -18,7 +19,7 @@ const LIMITS = [
   },
   {
     title: 'Sin Deezer y sin premium',
-    body: 'spo no usa Deezer ni ninguna cuenta premium de Spotify. Todo el audio viene de YouTube y todos los metadatos de Spotify, con herramientas gratuitas. Por eso está pensado para que lo instales en tu propio servidor.'
+    body: 'spo no usa Deezer ni ninguna cuenta premium de Spotify. Todo el audio viene de YouTube y todos los metadatos de Spotify, con herramientas gratuitas.'
   }
 ]
 
@@ -28,7 +29,7 @@ export default function App() {
       <header className="site-header">
         <div className="wrap">
           <a className="brand" href="#">
-            <span className="brand-mark" aria-hidden="true">s</span>
+            <Logo size={30} className="brand-logo" />
             <span className="brand-name">spo</span>
             <span className="brand-tag">descargador de playlists</span>
           </a>

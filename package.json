@@ -8,7 +8,6 @@
     "dev": "node --watch src/index.js",
     "test": "node --test \"test/*.test.js\"",
     "test-deezer": "node src/test/test-deezer.js",
-    "server": "node server/index.js",
     "start:web": "node server/index.js",
     "web:build": "pnpm --dir web build"
   },

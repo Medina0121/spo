@@ -4,7 +4,7 @@ import fs from "node:fs";
 // [#MEJORA-3] importamos spawnSync para reemplazar execSync sin timeout.
 import { spawnSync } from "node:child_process";
 
-import net from "node:net";
+import { checkProxyHealth } from "./utils/proxyHealth.js";
 import { getConfig } from "./config.js";
 import logger from "./logger.js";
 import AppError from "./errors/AppError.js";
@@ -89,36 +89,8 @@ function ensureSpotdl() {
   );
 }
 
-// [#FIX-PROXY-HEALTH] Health-check TCP del proxy local de letras.
-// El proxy (por defecto http://127.0.0.1:20808) lo levanta el usuario
-// para que QQMusic no se caiga en cada petición. Si no responde, las
-// letras de QQMusic fallan con ECONNREFUSED y el circuit breaker solo
-// dice "circuito abierto", sin explicar por qué. Devuelve { ok, reason }.
-async function checkProxyHealth(proxyUrl) {
-  try {
-    const u = new URL(proxyUrl);
-    const port = Number(u.port) || (u.protocol === "https:" ? 443 : 80);
-    await new Promise((resolve, reject) => {
-      const socket = net.connect({ host: u.hostname, port });
-      const timer = setTimeout(() => {
-        socket.destroy();
-        reject(new Error("timeout 3s"));
-      }, 3000);
-      socket.once("connect", () => {
-        clearTimeout(timer);
-        socket.destroy();
-        resolve();
-      });
-      socket.once("error", (err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-    });
-    return { ok: true };
-  } catch (err) {
-    return { ok: false, reason: String(err.message || err).split("\n")[0] };
-  }
-}
+// El health-check TCP del proxy vive en src/utils/proxyHealth.js
+// (lo comparte el servidor web, que lo usa al arrancar cada job).
 
 function extractVideoId(url) {
   try {

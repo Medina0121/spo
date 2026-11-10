@@ -1,3 +1,5 @@
+import AdSlot from './AdSlot.jsx'
+
 export default function Report({ summary, tracks, jobId, error }) {
   if (error) {
     return (
@@ -84,6 +86,8 @@ export default function Report({ summary, tracks, jobId, error }) {
           El ZIP trae el audio, los .lrc y el report.json de esta descarga.
         </span>
       </div>
+
+      <AdSlot placement="report" />
     </section>
   )
 }

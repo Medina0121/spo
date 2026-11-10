@@ -1,10 +1,10 @@
 import { useEffect, useRef } from 'react'
+import { classifyTerminalLine, isTerminalLevel } from '../lib/terminalLines.js'
 
-const LEVEL_CLASS = {
-  info: 'info',
-  ok: 'ok',
-  warn: 'warn',
-  error: 'error'
+// El servidor envía `level` por SSE; si una línea llega sin él (o con un
+// valor desconocido), se clasifica por su texto para seguir coloreándola.
+function lineLevel(line) {
+  return isTerminalLevel(line.level) ? line.level : classifyTerminalLine(line.text)
 }
 
 export default function Terminal({ lines, running }) {
@@ -31,7 +31,7 @@ export default function Terminal({ lines, running }) {
           </span>
         ) : (
           lines.map((line, i) => (
-            <span key={i} className={`line ${LEVEL_CLASS[line.level] || 'info'}`}>
+            <span key={i} className={`line ${lineLevel(line)}`}>
               {line.text}
             </span>
           ))

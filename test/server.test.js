@@ -287,8 +287,11 @@ describe("ciclo crear → SSE → reporte → ZIP", () => {
   });
 
   it("404 para job desconocido en detalle, eventos, download y files", async () => {
+    // UUID con formato válido pero sin job: 404. Un id con formato
+    // inválido ("no-existe") es 400, ver test/server-security.test.js.
+    const unknown = "22222222-2222-2222-2222-222222222222";
     for (const p of ["", "/events", "/download", "/files/x.opus"]) {
-      const res = await fetch(`${srv.base}/api/jobs/no-existe${p}`);
+      const res = await fetch(`${srv.base}/api/jobs/${unknown}${p}`);
       assert.equal(res.status, 404, p);
     }
   });

@@ -112,6 +112,8 @@ Las letras se buscan en qqmusic → lrclib → netease, con circuit breaker por 
 
 **El proxy:** QQMusic se caía en cada petición sin él. El proxy es un servicio **local que tú levantas** (por defecto `http://127.0.0.1:20808`, configurado en `spotify.proxy`) y solo se usa para qqmusic. Al arrancar, el programa hace un health-check TCP al proxy: si no responde, avisa con un mensaje claro y sigue (las letras intentan lrclib/netease). Si no tienes proxy, desactívalo en `config.json` (`spotify.proxy.enabled=false`) y quita `SPOTIFY_PROXY_URL` del `.env`.
 
+En la web el proxy lo usa el servidor (ver "Proxy del servidor" en la sección Web): el mismo proxy de Arturo beneficia a todos los usuarios del despliegue, y el visitante no configura nada.
+
 ## Credenciales de Spotify (el bug de spotdl)
 
 Las credenciales `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` **hoy no se usan**: spotdl tiene un bug interno y no las pasa a su librería al invocar `spotdl meta`, así que `spotdl meta` corre sin ellas. Antes se pasaban por argv (`--client-id ... --client-secret ...`), lo cual era inútil **y** peligroso: el secret quedaba visible con `ps` para cualquier proceso local. Se mantienen en config/`.env` por si la librería lo corrige en el futuro.
@@ -158,7 +160,7 @@ Para activarlo: `deezer.enabled=true` en `config.json` y `CLAVE_ARL` en el `.env
 pnpm test   # node:test + node:assert, sin dependencias nuevas
 ```
 
-Hay 97 tests: scoring de candidatos (anti-mix **y autoridad del uploader**, con los casos reales de la corrida del 2026-11-09: Clandestino, La Temperatura, El Perdedor…), re-etiquetado de metadatos con mutagen (opus/mp3), `SpotifyUrl`, `classifyYtDlpFailure` y TTL de la blacklist, `deepMerge`, `sanitizeFileName`, scoring y verificación de Deezer, y la cola con `AbortSignal` (el timeout mata al hijo de verdad). El script manual de Deezer sigue en `pnpm test-deezer` (requiere `CLAVE_ARL` real y descarga de verdad).
+Hay 152 tests: scoring de candidatos (anti-mix **y autoridad del uploader**, con los casos reales de la corrida del 2026-11-09: Clandestino, La Temperatura, El Perdedor…), re-etiquetado de metadatos con mutagen (opus/mp3), `SpotifyUrl`, `classifyYtDlpFailure` y TTL de la blacklist, `deepMerge`, `sanitizeFileName`, scoring y verificación de Deezer, y la cola con `AbortSignal` (el timeout mata al hijo de verdad). La API web suma: ciclo crear → SSE → ZIP, `stripEmojis` (terminal cero emojis), seguridad (rate-limit, allowlist de URLs, validación de job id, headers, traversal, ZIP saneado) y proxy del servidor (resolución env/config, health-check, línea emitida por job). El script manual de Deezer sigue en `pnpm test-deezer` (requiere `CLAVE_ARL` real y descarga de verdad).
 
 Para que los tests existan, la config ya no se instancia al importar: `Config` se crea en `src/index.js` y se inyecta en `run()`. Los módulos puros no arrastran `config.json`.
 
@@ -170,8 +172,8 @@ Interfaz web (React + Vite en `web/`, API Express en `server/`): pega la URL de 
 pnpm install            # raíz: express + archiver para el servidor
 pnpm --dir web install  # frontend (solo la primera vez)
 pnpm web:build          # construye web/dist (lo sirve el servidor en prod)
-pnpm server             # o: pnpm start:web — http://localhost:3000
-PORT=3001 pnpm server   # otro puerto
+pnpm start:web          # http://localhost:3000
+PORT=3001 pnpm start:web # otro puerto
 ```
 
 Desarrollo del frontend (con hot reload, API por proxy — ver `web/vite.config.js`):
@@ -196,16 +198,42 @@ pnpm --dir web dev      # http://localhost:5173
 ### Cómo funciona por dentro
 
 - **Cola de 1 en 1**: solo un job del motor corre a la vez; los demás esperan en `queued` con su `position`. Cada job tiene su carpeta en `server/data/jobs/<id>/` (salida + logs + `state.json` + `config.json` propio).
-- **Config por job**: el `config.json` del repo fusionado con `paths.music` y `paths.log` apuntando a la carpeta del job, proxy deshabilitado y Deezer deshabilitado. El motor (`src/orchestrator.js`) no se reescribe: se llama a `run([url], { config, onProgress })`.
-- **Progreso**: `run()` acepta un `onProgress` opcional que emite `{ type: 'line'|'track'|'phase'|'summary' }`. Sin él, el CLI se comporta exactamente igual. Las líneas usan los mismos textos que el CLI loguea; la fuente por pista (`official`/`reupload`) sale de la autoridad del uploader que ya calcula el scoring.
+- **Config por job**: el `config.json` del repo fusionado con `paths.music` y `paths.log` apuntando a la carpeta del job, Deezer deshabilitado y el proxy del servidor cuando responde (ver "Proxy del servidor"). El motor (`src/orchestrator.js`) no se reescribe: se llama a `run([url], { config, onProgress })`.
+- **Progreso**: `run()` acepta un `onProgress` opcional que emite `{ type: 'line'|'track'|'phase'|'summary' }`. Sin él, el CLI se comporta exactamente igual. Las líneas usan los mismos textos que el CLI loguea (sin emojis: la terminal web pasa por `stripEmojis` en `jobStore`); la fuente por pista (`official`/`reupload`) sale de la autoridad del uploader que ya calcula el scoring.
 - **Reporte**: al terminar, el reporte se reconstruye desde el `last-run.json` del job (fuente de verdad en disco) mezclado con las pistas de progreso.
 - **Limpieza**: al arrancar y tras cada job se conservan como máximo 20 jobs / 7 días; nunca se borra un job en curso. Si el servidor se reinicia a mitad de run, esos jobs quedan como `error` (el motor no tiene checkpoint para reanudar).
 - **Estado en disco**: `server/data/` está en `.gitignore`. El estado sobrevive a reinicios.
 
+### Seguridad
+
+La web es el **despliegue propio de Arturo** (su Fedora / su VPS), no un servicio público para cualquiera. Aun así, la API lleva:
+
+- **Rate-limit**: 10 creaciones de job por hora y por IP en `POST /api/jobs` (429 con header `Retry-After`); las conexiones SSE en vivo están topadas a 5 por IP (50 en total, 429 con `Retry-After: 30`). Límites en memoria, por proceso: un reinicio los resetea.
+- **Allowlist de URLs**: solo `https` con host `open.spotify.com`, `www.spotify.com` o `spotify.com`, path exacto `/playlist|track|album/<id>` e ID `[A-Za-z0-9]` de 8–64 caracteres. El parser del CLI es más permisivo (acepta `play.spotify.com` y URIs `spotify:`); la API no.
+- **Job id validado**: las rutas `:id` solo aceptan el UUID que genera el store; cualquier otra forma → 400 antes de tocar disco.
+- **Body JSON de 10kb** como máximo (413 si se excede).
+- **Headers**: `Content-Security-Policy` (`default-src 'self'`, `script-src 'self'` + hosts de AdSense solo cuando los anuncios están activados, `frame-ancestors 'none'`…), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`. La CSP se verificó contra el build de Vite: los scripts y estilos son del mismo origen; `style-src` lleva `'unsafe-inline'` porque React usa atributos `style` inline (no hay `<style>` inline ni scripts inline salvo el bloque JSON-LD, que es datos y CSP no lo bloquea).
+- **Sin stack traces**: los errores 500 devuelven un mensaje genérico; el detalle va solo al log del servidor. Los nombres de entrada del ZIP se sanean (sin separadores de ruta ni caracteres de control).
+- **Sin auth en v1**: no expongas el puerto a internet tal cual. Para uso público, ponlo detrás de un reverse proxy con auth (nginx/Caddy con basic auth o similar) y, si lo sirves a más gente, considera `trust proxy` para que `req.ip` (y con él el rate-limit) vea la IP real del cliente. Previsto a futuro: token por variable de entorno.
+
+### Proxy del servidor
+
+El proxy de letras es **del servidor, no del visitante**: nadie que usa la web configura nada. Al arrancar cada job, el servidor resuelve el proxy con la misma precedencia que el CLI (`SPOTIFY_PROXY_URL` del entorno gana a `spotify.proxy` del `config.json` del repo) y le hace el mismo health-check TCP del motor (3 s). Si responde, el job lo usa y la terminal muestra `Proxy activo: las letras usan qqmusic y lrclib`; si no responde o no hay proxy configurado, el job sigue sin él y muestra `Sin proxy: las letras usan lrclib`.
+
+En el despliegue de Arturo (Fedora con v2rayN escuchando en `127.0.0.1:20808`) todos los usuarios se benefician del proxy del servidor: con él, las letras intentan qqmusic además de lrclib/netease; sin él, dependen solo de lrclib/netease y las de qqmusic fallan. Si el proxy se cae a mitad de un job, el circuit breaker por proveedor ya se encarga de no atascarse (ver "Letras y el proxy local").
+
+### Anuncios
+
+El sitio se monetiza con anuncios en el momento de la descarga, sin cobrar al usuario. El placement existe; la red publicitaria aún no está elegida:
+
+- **Dónde**: slot `zip-ready` en `JobRunner.jsx` (cuando el ZIP está listo) y `report` en `Report.jsx` (debajo del botón de descarga). Ambos renderizan `web/src/components/AdSlot.jsx`, etiquetado "Anuncio".
+- **Configuración**: `web/src/config/ads.js` (`ADS_CONFIG`): `enabled` (false por defecto), `provider` (null; soportado: `'adsense'`), `clientId` (null; en AdSense empieza por `ca-pub-`), `slotId` (null). Para activarlos: crear la cuenta en la red, poner `enabled: true` y rellenar los tres campos; `AdSlot.jsx` monta el snippet del proveedor en el punto marcado "PUNTO DE MONTAJE". Sin IDs inventados.
+- **Sin anuncios falsos**: con `enabled: false` (o config incompleta) el slot muestra solo el hueco reservado ("Espacio publicitario"). La descarga sigue siendo un clic: el anuncio nunca bloquea ni sustituye el botón "Descargar todo (.zip)".
+- **CSP**: los hosts de AdSense ya están permitidos en la CSP de `server/app.js` (script/img/frame/connect); con los anuncios desactivados nada los pide.
+
 ### Límites conocidos
 
-- **Sin auth en v1**: pensado para auto-hospedaje en red de confianza (tu casa / tu VPS). No lo expongas a internet sin un reverse proxy con auth delante. Previsto a futuro: token por variable de entorno.
-- **Proxy deferido**: el proxy local de letras está deshabilitado en los jobs web (cada job lleva `spotify.proxy.enabled=false`); las letras caen a lrclib/netease. El proxy se añadirá después.
+- **Sin auth en v1**: ver "Seguridad" — despliegue propio de Arturo, detrás de reverse proxy con auth si se expone.
 - **Deezer deshabilitado** en los jobs web, como en el CLI.
 - **Apagado**: SIGINT/SIGTERM aborta el job en curso matando los hijos spotdl/yt-dlp (SIGTERM, SIGKILL a los 5 s si se atasca). El motor no acepta un `AbortSignal` externo: el `signal` que recibe el engine es informativo; lo que realmente para el trabajo son los hijos muertos.
 - El log de pino sigue atado a la primera config cargada: la terminal en vivo del SSE no sale del archivo de log, sale del callback `onProgress`.

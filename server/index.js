@@ -23,7 +23,7 @@ jobStore.prune(); // limpieza al arrancar (máx. 20 jobs / 7 días)
 const server = http.createServer(app);
 server.on("error", (err) => {
   if (err.code === "EADDRINUSE") {
-    console.error(`El puerto ${PORT} ya está en uso. Prueba con PORT=3001 pnpm server.`);
+    console.error(`El puerto ${PORT} ya está en uso. Prueba con PORT=3001 pnpm start:web.`);
   } else {
     console.error(err);
   }

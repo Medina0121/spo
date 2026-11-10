@@ -6,9 +6,12 @@
 //
 // Por job se crea `server/data/jobs/<id>/` (salida + logs + estado) y se
 // escribe un `config.json` propio: el `config.json` del repo fusionado
-// con `paths.music` y `paths.log` apuntando al dir del job, proxy
-// deshabilitado (deferido en v1) y Deezer deshabilitado. El motor NO se
-// reescribe: se llama a `run([url], { config, onProgress })` tal cual.
+// con `paths.music` y `paths.log` apuntando al dir del job, Deezer
+// deshabilitado y el proxy DEL SERVIDOR cuando responde (ver
+// resolveServerProxy): el proxy es el de Arturo (Fedora + v2rayN en
+// 20808) y beneficia a todos los usuarios del despliegue; sin proxy,
+// las letras dependen de lrclib/netease. El motor NO se reescribe: se
+// llama a `run([url], { config, onProgress })` tal cual.
 //
 // El engine es inyectable (`createRunner({ engine })`): los tests usan
 // un fake engine que emite eventos y escribe archivos falsos, sin
@@ -32,6 +35,42 @@ import { Config, deepMerge } from "../../src/config.js";
 import { listAudioFiles } from "../../src/utils/files.js";
 import { trackMatchesFile } from "../../src/spotify/YtDlpFallback.js";
 import { killAllChildren } from "../../src/utils/Process.js";
+import { checkProxyHealth } from "../../src/utils/proxyHealth.js";
+
+// Timeout del health-check TCP del proxy al arrancar cada job: el
+// mismo que usa el motor en el CLI (3 s). Un proxy caído no debe
+// retrasar el job más que eso.
+export const PROXY_HEALTH_TIMEOUT_MS = 3000;
+
+// Resuelve el proxy del servidor para los jobs web.
+// Precedencia (la misma que Config.#applyEnvOverrides en el CLI):
+//   1. SPOTIFY_PROXY_URL del entorno.
+//   2. spotify.proxy del config.json del repo (enabled + url).
+// Devuelve { url, source } o null si no hay proxy configurado.
+export function resolveServerProxy({ env = process.env, repoConfig = {} } = {}) {
+  const envUrl =
+    typeof env.SPOTIFY_PROXY_URL === "string" ? env.SPOTIFY_PROXY_URL.trim() : "";
+  if (envUrl) return { url: envUrl, source: "env" };
+  const cfg = repoConfig.spotify?.proxy;
+  if (cfg?.enabled && typeof cfg.url === "string" && cfg.url.trim()) {
+    return { url: cfg.url.trim(), source: "config" };
+  }
+  return null;
+}
+
+// Config de proxy que lleva el config.json del job. `providers` sale
+// del config.json del repo o, si no lo define, ["qqmusic"] (el único
+// proveedor que usa proxy hoy; ver LyricsFetcher). Si el proxy no está
+// activo, enabled=false y url vacía: el motor ni lo intenta.
+export function buildJobProxyConfig({ repoConfig = {}, proxyUrl, proxyActive }) {
+  const configured = repoConfig.spotify?.proxy?.providers;
+  const providers =
+    Array.isArray(configured) && configured.length > 0 ? configured : ["qqmusic"];
+  if (proxyActive && proxyUrl) {
+    return { enabled: true, url: proxyUrl, providers };
+  }
+  return { enabled: false, url: "", providers: [] };
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -142,11 +181,33 @@ export function buildJobReport(jobDir, progressTracks = []) {
 // Engine real: prepara la config del job y llama al orquestador.
 // El import de orchestrator es dinámico para que importar el runner
 // no instancie la config global del CLI ni toque ~/Music.
-export async function realEngine({ url, jobDir, onProgress }) {
+// `_run` es solo para tests: sustituye a `run()` del orchestrator.
+//
+// Proxy del servidor: al arrancar cada job se hace el mismo
+// health-check TCP que hace el motor en el CLI. Si el proxy responde,
+// el job lo usa (las letras intentan qqmusic además de lrclib) y se
+// emite una línea en la terminal; si no responde o no hay proxy
+// configurado, el job sigue sin proxy y también se avisa. Sin UI de
+// proxy: el visitante no configura nada.
+export async function realEngine({ url, jobDir, onProgress, _run } = {}) {
   const repoConfig = readJsonIfExists(path.join(REPO_ROOT, "config.json")) ?? {};
+  const proxy = resolveServerProxy({ env: process.env, repoConfig });
+  let proxyActive = false;
+  if (proxy) {
+    const health = await checkProxyHealth(proxy.url, {
+      timeoutMs: PROXY_HEALTH_TIMEOUT_MS,
+    });
+    proxyActive = health.ok;
+  }
   const jobConfig = deepMerge(repoConfig, {
     paths: { music: jobDir, log: jobDir },
-    spotify: { proxy: { enabled: false, url: "", providers: [] } },
+    spotify: {
+      proxy: buildJobProxyConfig({
+        repoConfig,
+        proxyUrl: proxy?.url,
+        proxyActive,
+      }),
+    },
     deezer: { enabled: false },
   });
   fs.mkdirSync(jobDir, { recursive: true });
@@ -154,12 +215,22 @@ export async function realEngine({ url, jobDir, onProgress }) {
   fs.writeFileSync(jobConfigPath, JSON.stringify(jobConfig, null, 2));
 
   // SPOTIFY_PROXY_URL en el entorno re-habilitaría el proxy dentro de
-  // Config (#applyEnvOverrides): se quita para este job. El proxy está
-  // deferido en v1.
+  // Config (#applyEnvOverrides) aunque el job lo lleve apagado: solo
+  // se conserva cuando el health-check dijo que responde.
   const env = { ...process.env };
-  delete env.SPOTIFY_PROXY_URL;
+  if (!proxyActive) delete env.SPOTIFY_PROXY_URL;
 
-  const { run } = await import("../../src/orchestrator.js");
+  // Sin emoji: la línea pasa por el sanitizador de jobStore igual que
+  // todas, pero se escribe limpia desde aquí.
+  onProgress?.({
+    type: "line",
+    text: proxyActive
+      ? "Proxy activo: las letras usan qqmusic y lrclib"
+      : "Sin proxy: las letras usan lrclib",
+    level: "info",
+  });
+
+  const run = _run ?? (await import("../../src/orchestrator.js")).run;
   const config = new Config({ configPath: jobConfigPath, env });
   return run([url], { config, onProgress });
 }

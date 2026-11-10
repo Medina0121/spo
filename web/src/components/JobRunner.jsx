@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import Terminal from './Terminal.jsx'
 import TrackList from './TrackList.jsx'
 import Report from './Report.jsx'
+import AdSlot from './AdSlot.jsx'
 
 const SPOTIFY_URL_RE =
   /^https?:\/\/open\.spotify\.com\/(playlist|track|album)\/[A-Za-z0-9]+(\?.*)?$/
@@ -286,12 +287,15 @@ export default function JobRunner() {
           {job && <TrackList tracks={job.tracks} jobId={job.id} />}
 
           {finished && (
-            <Report
-              summary={job.summary}
-              tracks={job.tracks}
-              jobId={job.id}
-              error={job.error}
-            />
+            <>
+              <Report
+                summary={job.summary}
+                tracks={job.tracks}
+                jobId={job.id}
+                error={job.error}
+              />
+              <AdSlot placement="zip-ready" />
+            </>
           )}
         </div>
       </div>

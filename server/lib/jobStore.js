@@ -11,10 +11,15 @@
 //
 // El store también es el bus de eventos en vivo: el runner emite
 // eventos (`line`, `track`, `status`, `done`) y el SSE los reenvía.
+//
+// Terminal cero emojis: `appendLine` y `normalizeTrack` pasan sus
+// strings por `stripEmojis` (server/lib/sanitize.js). Es el único
+// lugar donde se limpia: todo lo que sale por SSE pasa por aquí.
 
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { stripEmojis } from "./sanitize.js";
 
 export const TERMINAL_LINE_LIMIT = 2000;
 export const MAX_JOBS = 20;
@@ -32,6 +37,9 @@ function trackKey(track) {
   return `${String(artists).toLowerCase()}::${String(track.title ?? "").toLowerCase()}`;
 }
 
+// Los strings visibles de una pista pasan por el sanitizador de
+// emojis: la terminal web es cero emojis (ver server/lib/sanitize.js).
+// El log en disco del CLI no se toca.
 function normalizeTrack(track) {
   const artists = Array.isArray(track.artists)
     ? track.artists
@@ -39,13 +47,13 @@ function normalizeTrack(track) {
       ? [track.artists]
       : [];
   return {
-    title: track.title ?? "",
-    artists,
+    title: stripEmojis(track.title ?? ""),
+    artists: artists.map((a) => stripEmojis(a)),
     status: track.status ?? "pending",
     source: track.source ?? "unknown",
     lyrics: Boolean(track.lyrics),
     file: track.file ?? null,
-    reason: track.reason ?? null,
+    reason: track.reason ? stripEmojis(track.reason) : null,
   };
 }
 
@@ -181,12 +189,16 @@ export function createJobStore(dataDir) {
     appendLine(id, text, level = "info") {
       const job = jobs.get(id);
       if (!job) return;
-      job.terminalLines.push({ text: String(text), level, at: new Date().toISOString() });
+      // ÚNICO punto por el que sale una línea de terminal hacia el
+      // SSE (y hacia terminalLines del replay): aquí se quitan los
+      // emojis del motor. El log en disco del CLI queda intacto.
+      const clean = stripEmojis(text);
+      job.terminalLines.push({ text: clean, level, at: new Date().toISOString() });
       if (job.terminalLines.length > TERMINAL_LINE_LIMIT) {
         job.terminalLines = job.terminalLines.slice(-TERMINAL_LINE_LIMIT);
       }
       persist(job);
-      emit(id, { type: "line", data: { text: String(text), level } });
+      emit(id, { type: "line", data: { text: clean, level } });
     },
 
     upsertTrack(id, track) {

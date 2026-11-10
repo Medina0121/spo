@@ -65,4 +65,28 @@ describe("SpotifyUrl", () => {
     assert.throws(() => new SpotifyUrl("no-es-una-url"), /URL inválida/);
     assert.throws(() => new SpotifyUrl(""), /URL inválida/);
   });
+
+  // El parser del CLI es deliberadamente MÁS permisivo que el
+  // allowlist de la API (server/lib/spotifyAllowlist.js): acepta
+  // play.spotify.com y URIs spotify:, que la API rechaza; y NO acepta
+  // www.spotify.com ni spotify.com, que la API sí acepta. Estos tests
+  // fijan esa divergencia para que un cambio sea deliberado.
+  it("CLI: acepta play.spotify.com y URIs spotify: (la API no)", () => {
+    assert.equal(
+      new SpotifyUrl("https://play.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC").type,
+      "track",
+    );
+    assert.equal(new SpotifyUrl("spotify:track:4uLU6hMCjMI75M1A2tKUQC").type, "track");
+  });
+
+  it("CLI: rechaza www.spotify.com y spotify.com (la API los acepta)", () => {
+    assert.throws(
+      () => new SpotifyUrl("https://www.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"),
+      /No es una URL de Spotify/,
+    );
+    assert.throws(
+      () => new SpotifyUrl("https://spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"),
+      /No es una URL de Spotify/,
+    );
+  });
 });
