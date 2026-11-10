@@ -162,6 +162,63 @@ Hay 97 tests: scoring de candidatos (anti-mix **y autoridad del uploader**, con 
 
 Para que los tests existan, la config ya no se instancia al importar: `Config` se crea en `src/index.js` y se inyecta en `run()`. Los módulos puros no arrastran `config.json`.
 
+## Web
+
+Interfaz web (React + Vite en `web/`, API Express en `server/`): pega la URL de una playlist o un track de Spotify, ve el progreso en vivo por SSE (terminal + estado por pista) y descarga un ZIP con el audio, los `.lrc` y `report.json`.
+
+```bash
+pnpm install            # raíz: express + archiver para el servidor
+pnpm --dir web install  # frontend (solo la primera vez)
+pnpm web:build          # construye web/dist (lo sirve el servidor en prod)
+pnpm server             # o: pnpm start:web — http://localhost:3000
+PORT=3001 pnpm server   # otro puerto
+```
+
+Desarrollo del frontend (con hot reload, API por proxy — ver `web/vite.config.js`):
+
+```bash
+pnpm --dir web dev      # http://localhost:5173
+```
+
+### Endpoints
+
+| Método | Ruta | Notas |
+|---|---|---|
+| POST | `/api/jobs` `{ url }` | 201 `{ id, status: 'queued', url, createdAt, position }`. 400 si la URL no es playlist/track de Spotify. |
+| GET | `/api/jobs` | `[{ id, url, status, createdAt, summary\|null }]`, más recientes primero. |
+| GET | `/api/jobs/:id` | Detalle: `tracks[]` (`title`, `artists`, `status` ok/failed/skipped/pending/downloading, `source` official/reupload/unknown, `lyrics`, `file`, `reason`), `summary` (`total`, `ok`, `failed`, `withLyrics`, `official`, `reuploads`), `error`. |
+| GET | `/api/jobs/:id/events` | SSE (`line`/`track`/`status`/`done`/`error`). Al conectar reenvía lo ya ocurrido (replay) y luego sigue en vivo; heartbeat cada 15 s; al terminar el job envía `done` y cierra. |
+| GET | `/api/jobs/:id/download` | ZIP `spo-<id>.zip` con audio + `.lrc` + `report.json`. 409 si el job no terminó; con el job en `failed`/`error` sirve lo parcial que haya en disco. |
+| GET | `/api/jobs/:id/files/:name` | Archivo individual (`.opus` audio/ogg, `.mp3` audio/mpeg, `.m4a` audio/mp4, `.lrc` text/plain utf-8). 409 si el job no terminó; 404 para internos (`state.json`, `config.json`…) y path traversal. |
+
+404 para job desconocido en todos los endpoints.
+
+### Cómo funciona por dentro
+
+- **Cola de 1 en 1**: solo un job del motor corre a la vez; los demás esperan en `queued` con su `position`. Cada job tiene su carpeta en `server/data/jobs/<id>/` (salida + logs + `state.json` + `config.json` propio).
+- **Config por job**: el `config.json` del repo fusionado con `paths.music` y `paths.log` apuntando a la carpeta del job, proxy deshabilitado y Deezer deshabilitado. El motor (`src/orchestrator.js`) no se reescribe: se llama a `run([url], { config, onProgress })`.
+- **Progreso**: `run()` acepta un `onProgress` opcional que emite `{ type: 'line'|'track'|'phase'|'summary' }`. Sin él, el CLI se comporta exactamente igual. Las líneas usan los mismos textos que el CLI loguea; la fuente por pista (`official`/`reupload`) sale de la autoridad del uploader que ya calcula el scoring.
+- **Reporte**: al terminar, el reporte se reconstruye desde el `last-run.json` del job (fuente de verdad en disco) mezclado con las pistas de progreso.
+- **Limpieza**: al arrancar y tras cada job se conservan como máximo 20 jobs / 7 días; nunca se borra un job en curso. Si el servidor se reinicia a mitad de run, esos jobs quedan como `error` (el motor no tiene checkpoint para reanudar).
+- **Estado en disco**: `server/data/` está en `.gitignore`. El estado sobrevive a reinicios.
+
+### Límites conocidos
+
+- **Sin auth en v1**: pensado para auto-hospedaje en red de confianza (tu casa / tu VPS). No lo expongas a internet sin un reverse proxy con auth delante. Previsto a futuro: token por variable de entorno.
+- **Proxy deferido**: el proxy local de letras está deshabilitado en los jobs web (cada job lleva `spotify.proxy.enabled=false`); las letras caen a lrclib/netease. El proxy se añadirá después.
+- **Deezer deshabilitado** en los jobs web, como en el CLI.
+- **Apagado**: SIGINT/SIGTERM aborta el job en curso matando los hijos spotdl/yt-dlp (SIGTERM, SIGKILL a los 5 s si se atasca). El motor no acepta un `AbortSignal` externo: el `signal` que recibe el engine es informativo; lo que realmente para el trabajo son los hijos muertos.
+- El log de pino sigue atado a la primera config cargada: la terminal en vivo del SSE no sale del archivo de log, sale del callback `onProgress`.
+
+### Tests
+
+```bash
+pnpm test                # suite completa (incluye API web con engine falso)
+SPO_TEST_LIVE=1 pnpm test  # + 1 track real por el pipeline completo (~1 min, necesita red)
+```
+
+Los tests de API levantan el servidor en un puerto efímero con un `dataDir` temporal y un engine falso que emite eventos y escribe archivos falsos: cubren crear → SSE (vivo + replay) → reporte → ZIP, 400/404/409, cola y limpieza.
+
 ## Archivos de estado (en `paths.log`)
 
 - `last-run.json`: reporte del último run.

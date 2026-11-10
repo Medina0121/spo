@@ -1,0 +1,55 @@
+// server/index.js
+//
+// Entry del servidor web de spo. Puerto `PORT` (default 3000).
+// Datos en `server/data` (o `SPO_DATA_DIR`).
+//
+// Apagado limpio: deja de aceptar conexiones, aborta el job en curso
+// (mata los hijos spotdl/yt-dlp con SIGTERM) y sale. Si algo se
+// atasca, SIGKILL a los hijos y salida forzada a los 5 s.
+
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { createApp } from "./app.js";
+import { killAllChildren } from "../src/utils/Process.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.PORT ?? 3000);
+const dataDir = process.env.SPO_DATA_DIR ?? path.join(__dirname, "data");
+
+const { app, jobStore, runner } = createApp({ dataDir });
+jobStore.prune(); // limpieza al arrancar (máx. 20 jobs / 7 días)
+
+const server = http.createServer(app);
+server.on("error", (err) => {
+  if (err.code === "EADDRINUSE") {
+    console.error(`El puerto ${PORT} ya está en uso. Prueba con PORT=3001 pnpm server.`);
+  } else {
+    console.error(err);
+  }
+  process.exit(1);
+});
+server.listen(PORT, () => {
+  console.log(`spo web escuchando en http://localhost:${PORT}`);
+});
+
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\n🛑 ${signal}: cerrando servidor…`);
+  runner.abortCurrent();
+  killAllChildren("SIGTERM");
+  server.close(() => {});
+  if (typeof server.closeAllConnections === "function") {
+    server.closeAllConnections();
+  }
+  // Red de seguridad: forzar la salida aunque el motor siga vivo.
+  setTimeout(() => {
+    killAllChildren("SIGKILL");
+    process.exit(0);
+  }, 5000);
+}
+
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));

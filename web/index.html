@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>spo — Descarga tus playlists de Spotify</title>
+    <meta
+      name="description"
+      content="spo descarga tus playlists de Spotify como audio, con letra sincronizada (.lrc) y metadatos reales de Spotify. Gratis, sin premium y desde el navegador. Prefiere siempre el canal oficial del artista."
+    />
+    <meta name="author" content="Arturo Medina" />
+    <meta name="theme-color" content="#111214" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="es_MX" />
+    <meta property="og:title" content="spo — Descarga tus playlists de Spotify" />
+    <meta
+      property="og:description"
+      content="Pega la URL de una playlist, spo busca la fuente oficial de cada pista y te entrega un ZIP con el audio, la letra sincronizada y los metadatos de Spotify. Gratis y sin premium."
+    />
+    <meta property="og:image" content="/favicon.svg" />
+
+    <!-- Twitter Card -->
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="spo — Descarga tus playlists de Spotify" />
+    <meta
+      name="twitter:description"
+      content="Tu playlist de Spotify, descargada como audio con letra sincronizada y metadatos reales. Gratis, sin premium, desde el navegador."
+    />
+
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "WebApplication",
+        "name": "spo",
+        "applicationCategory": "MultimediaApplication",
+        "operatingSystem": "Web",
+        "inLanguage": "es",
+        "description": "Descarga playlists de Spotify como audio, con letra sincronizada (.lrc) y metadatos reales de Spotify. Gratis, sin cuentas premium.",
+        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "MXN" },
+        "author": { "@type": "Person", "name": "Arturo Medina" }
+      }
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>

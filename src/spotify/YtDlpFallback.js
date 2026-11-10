@@ -1454,13 +1454,21 @@ export default class YtDlpFallback {
       );
       const videoUrl = `https://www.youtube.com/watch?v=${best.candidate.id}`;
       try {
-        return await this.#run(
+        const dl = await this.#run(
           videoUrl,
           destination,
           `search "${clean}" → ${best.candidate.id}`,
           effectiveMeta,
           signal,
         );
+        // [#WEB-PROGRESS] La autoridad del elegido viaja al orquestador
+        // para que el evento de progreso clasifique la fuente
+        // (official/reupload) sin re-puntuar.
+        return {
+          ...dl,
+          authority: best.authority,
+          uploader: best.candidate.uploader ?? null,
+        };
       } catch (err) {
         // [#FIX2-RATELIMIT] Con rate-limit no tiene sentido probar el
         // siguiente candidato ni el último intento: todos chocan con
@@ -1519,12 +1527,18 @@ export default class YtDlpFallback {
       );
     }
     const videoUrl = `https://www.youtube.com/watch?v=${lastCandidates[0].id}`;
-    return this.#run(
+    const last = await this.#run(
       videoUrl,
       destination,
       `search "${clean}" [scoring]`,
       effectiveMeta,
       signal,
     );
+    // [#WEB-PROGRESS] Igual que arriba: autoridad del último intento.
+    return {
+      ...last,
+      authority: uploaderAuthority(lastCandidates[0], effectiveMeta),
+      uploader: lastCandidates[0].uploader ?? null,
+    };
   }
 }

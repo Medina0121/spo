@@ -7,9 +7,20 @@
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
     "test": "node --test \"test/*.test.js\"",
-    "test-deezer": "node src/test/test-deezer.js"
+    "test-deezer": "node src/test/test-deezer.js",
+    "server": "node server/index.js",
+    "start:web": "node server/index.js",
+    "web:build": "pnpm --dir web build"
   },
-  "keywords": ["spotify", "music", "downloader", "yt-dlp", "spotdl", "cli", "lyrics"],
+  "keywords": [
+    "spotify",
+    "music",
+    "downloader",
+    "yt-dlp",
+    "spotdl",
+    "cli",
+    "lyrics"
+  ],
   "author": "Arturo Medina",
   "license": "ISC",
   "devEngines": {
@@ -21,7 +32,9 @@
   },
   "type": "module",
   "dependencies": {
+    "archiver": "^8.0.0",
     "dotenv": "18.0.4",
+    "express": "^5.3.0",
     "gerdur-core": "^2.20.0",
     "https-proxy-agent": "9.1.0",
     "node-fetch": "3.3.2",

@@ -26,4 +26,16 @@ test-deezer.mp3
 
 # Bytecode de Python (retag.py)
 __pycache__/
-*.pyc
+*.pyc
+# Web (fase web de spo)
+server/data/
+server/node_modules
+web/dist
+web/node_modules
+
+# Lockfile de npm (el proyecto usa pnpm). express/archiver se instalaron
+# con npm --force porque `pnpm install` y `pnpm import` fallan con EPERM
+# (fchown) en este sandbox y pnpm-lock.yaml aún no los incluye. Al clonar
+# o actualizar, corre `pnpm install` en un entorno normal para que el
+# lockfile se regenere con las nuevas dependencias.
+package-lock.json

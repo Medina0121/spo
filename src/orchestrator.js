@@ -134,8 +134,9 @@ function extractVideoId(url) {
 // ─────────────────────────────────────────────
 async function downloadPhase(
   inputs,
-  { downloader, metadata, destination, concurrency },
+  { downloader, metadata, destination, concurrency, onProgress },
 ) {
+  const emit = createProgressEmitter(onProgress);
   // [#NEW-SPOTDL-SKIP] Leemos el flag una sola vez por run. Si está en
   // false, saltamos por completo la invocación a spotdl download y
   // devolvemos stats vacíos. La fase 4 (fallback por búsqueda) verá
@@ -158,6 +159,7 @@ async function downloadPhase(
           id: spotify.id,
           url: source,
         });
+        emit({ type: "line", text: `▶ Procesando ${spotify.type}`, level: "info" });
 
         // Metadata ANTES del download (para tener la lista de pistas
         // aunque el download falle parcialmente). Esto sigue corriendo
@@ -168,9 +170,11 @@ async function downloadPhase(
         try {
           metadataTracks = await metadata.fetch(source, signal);
           logger.info(`  ${metadataTracks.length} pista(s) detectada(s).`);
+          emit({ type: "line", text: `  ${metadataTracks.length} pista(s) detectada(s).`, level: "info" });
         } catch (err) {
           metadataOk = false;
           logger.warn(`  No se pudieron leer metadatos: ${err.message}`);
+          emit({ type: "line", text: `  No se pudieron leer metadatos: ${err.message}`, level: "warn" });
         }
 
         // [#NEW-SPOTDL-SKIP] Camino rápido: no invocamos spotdl download.
@@ -182,6 +186,11 @@ async function downloadPhase(
               "(spotify.use_spotdl_download=false). " +
               "Se resolverán todas las pistas vía fallback yt-dlp (búsqueda).",
           );
+          emit({
+            type: "line",
+            text: "  ⏭ spotdl download deshabilitado (spotify.use_spotdl_download=false). Se resolverán todas las pistas vía fallback yt-dlp (búsqueda).",
+            level: "info",
+          });
           return {
             source,
             metadataTracks,
@@ -323,8 +332,10 @@ async function urlFallbackPhase(
     recoveredFiles,
     lyricsMap,
     knownFailedUrls,
+    onProgress,
   },
 ) {
+  const emit = createProgressEmitter(onProgress);
   let recovered = 0;
   const stillFailedUrls = [];
   const skippedByBlacklist = [];
@@ -377,6 +388,7 @@ async function urlFallbackPhase(
   logger.info(
     `↻ Reintentando ${toRetry.length} URL(s) con yt-dlp (concurrencia 2)...`,
   );
+  emit({ type: "line", text: `↻ Reintentando ${toRetry.length} URL(s) con yt-dlp (concurrencia 2)...`, level: "info" });
   const queue = new DownloadQueue(2);
 
   const retryTasks = toRetry.map((entry) =>
@@ -403,6 +415,7 @@ async function urlFallbackPhase(
     if (r.status === "fulfilled" && r.value.ok) {
       recovered++;
       logger.info(`  ✔ Recuperada por URL: ${r.value.url}`);
+      emit({ type: "line", text: `  ✔ Recuperada por URL: ${r.value.url}`, level: "info" });
 
       if (r.value.file && fs.existsSync(r.value.file)) {
         const { file: finalFile, track: matchedTrack } =
@@ -439,11 +452,30 @@ async function urlFallbackPhase(
         if (attachResult?.provider) {
           lyricsMap.set(path.basename(finalFile), attachResult.provider);
         }
+        if (matchedTrack) {
+          emit({
+            type: "track",
+            track: {
+              title: matchedTrack.name,
+              artists: matchedTrack.artists?.length
+                ? matchedTrack.artists
+                : matchedTrack.artist
+                  ? [matchedTrack.artist]
+                  : [],
+              status: "ok",
+              source: "unknown",
+              lyrics: Boolean(attachResult?.provider),
+              file: path.basename(finalFile),
+              reason: null,
+            },
+          });
+        }
       }
     } else {
       const url = r.value?.url ?? "?";
       stillFailedUrls.push(url);
       logger.error(`  ✖ No recuperada por URL: ${url}`);
+      emit({ type: "line", text: `  ✖ No recuperada por URL: ${url}`, level: "error" });
 
       if (r.value?.reason) {
         const videoId = extractVideoId(url);
@@ -465,8 +497,9 @@ async function urlFallbackPhase(
 // ─────────────────────────────────────────────
 async function searchFallbackPhase(
   missingTracks,
-  { fallback, destination, lyricsFetcher, recoveredFiles, lyricsMap },
+  { fallback, destination, lyricsFetcher, recoveredFiles, lyricsMap, onProgress },
 ) {
+  const emit = createProgressEmitter(onProgress);
   let recoveredBySearch = 0;
   const stillNotFoundTracks = [];
 
@@ -477,6 +510,7 @@ async function searchFallbackPhase(
   logger.info(
     `🔍 Buscando ${missingTracks.length} pista(s) faltante(s) en YouTube...`,
   );
+  emit({ type: "line", text: `🔍 Buscando ${missingTracks.length} pista(s) faltante(s) en YouTube...`, level: "info" });
   const queue = new DownloadQueue(2);
 
   const searchTasks = missingTracks.map((track) => {
@@ -535,7 +569,10 @@ async function searchFallbackPhase(
           }
           recoveredFiles.add(result.file);
         }
-        return { fullName, ok: true, track, file: result.file };
+        // [#WEB-PROGRESS] La autoridad del elegido viaja al evento de
+        // pista: sin ella, sourceFromAuthority(undefined) = "unknown"
+        // aunque el video fuera del canal oficial.
+        return { fullName, ok: true, track, file: result.file, authority: result.authority };
       } catch (err) {
         return { fullName, ok: false, track, error: err.message };
       }
@@ -547,7 +584,9 @@ async function searchFallbackPhase(
     if (r.status === "fulfilled" && r.value.ok) {
       recoveredBySearch++;
       logger.info(`  ✔ Encontrada y descargada: ${r.value.fullName}`);
+      emit({ type: "line", text: `  ✔ Encontrada y descargada: ${r.value.fullName}`, level: "info" });
       const { artist, title } = splitArtistTitle(r.value.fullName);
+      let lyricsOk = false;
       if (artist && title) {
         const base = path.basename(
           r.value.file ?? `${artist} - ${title}`,
@@ -560,12 +599,54 @@ async function searchFallbackPhase(
           .catch(() => ({ provider: null, path: null }));
         if (attachResult?.provider && r.value.file) {
           lyricsMap.set(path.basename(r.value.file), attachResult.provider);
+          lyricsOk = true;
         }
       }
+      const st = r.value.track ?? null;
+      emit({
+        type: "track",
+        track: {
+          title: st?.name ?? title ?? r.value.fullName,
+          artists: st?.artists?.length
+            ? st.artists
+            : st?.artist
+              ? [st.artist]
+              : artist
+                ? [artist]
+                : [],
+          status: "ok",
+          source: sourceFromAuthority(r.value.authority),
+          lyrics: lyricsOk,
+          file: r.value.file ? path.basename(r.value.file) : null,
+          reason: null,
+        },
+      });
     } else {
       const name = r.value?.fullName ?? "?";
       stillNotFoundTracks.push(name);
       logger.error(`  ✖ Aún no encontrada: ${name}`);
+      emit({ type: "line", text: `  ✖ Aún no encontrada: ${name}`, level: "error" });
+      const ft = r.value?.track ?? null;
+      const reason =
+        r.status === "rejected"
+          ? String(r.reason?.message ?? r.reason ?? "").split("\n")[0]
+          : String(r.value?.error ?? "").split("\n")[0];
+      emit({
+        type: "track",
+        track: {
+          title: ft?.name ?? name,
+          artists: ft?.artists?.length
+            ? ft.artists
+            : ft?.artist
+              ? [ft.artist]
+              : [],
+          status: "failed",
+          source: "unknown",
+          lyrics: false,
+          file: null,
+          reason: reason || "sin match aceptable",
+        },
+      });
     }
   }
 
@@ -721,8 +802,9 @@ async function deezerUpgradePhase(
 // ─────────────────────────────────────────────
 async function lyricsPhase(
   allTracks,
-  { destination, lyricsFetcher, lyricsMap, concurrency = 3 },
+  { destination, lyricsFetcher, lyricsMap, concurrency = 3, onProgress },
 ) {
+  const emit = createProgressEmitter(onProgress);
   const allFiles = listAudioFiles(destination);
   const pending = [];
   for (const file of allFiles) {
@@ -738,6 +820,7 @@ async function lyricsPhase(
   logger.info(
     `🎵 Buscando letras para ${pending.length} archivo(s) sin .lrc (concurrencia ${concurrency})...`,
   );
+  emit({ type: "line", text: `🎵 Buscando letras para ${pending.length} archivo(s) sin .lrc (concurrencia ${concurrency})...`, level: "info" });
 
   const queue = new DownloadQueue(concurrency);
 
@@ -913,11 +996,66 @@ function buildLyricsSnapshot(destination, lyricsMap, lyricsStore) {
 }
 
 // ─────────────────────────────────────────────
+// [#WEB-PROGRESS] Progreso para la web (SSE).
+//
+// `run()` acepta un `onProgress` opcional. Sin él, el comportamiento es
+// idéntico al CLI: el emisor es un no-op. El callback nunca tumba el
+// run: si lanza, se traga el error. Formas de evento:
+//   { type: 'line', text, level } — línea de terminal (mismo texto que
+//                                   el CLI loguea)
+//   { type: 'track', track }      — resultado por pista
+//   { type: 'phase', name }       — cambio de fase
+//   { type: 'summary', summary }  — resumen final
+// `sourceFromAuthority` traduce la autoridad del uploader (0-3) a la
+// clasificación que consume la web: >=2 oficial, 0 re-upload, 1
+// desconocido (menciona a un artista sin ser su canal).
+// ─────────────────────────────────────────────
+export function createProgressEmitter(onProgress) {
+  if (typeof onProgress !== "function") return () => {};
+  return (event) => {
+    try {
+      onProgress(event);
+    } catch {
+      /* el progreso nunca tumba el run */
+    }
+  };
+}
+
+export function sourceFromAuthority(authority) {
+  if (typeof authority !== "number") return "unknown";
+  if (authority >= 2) return "official";
+  if (authority === 0) return "reupload";
+  return "unknown";
+}
+
+// ─────────────────────────────────────────────
 // ORQUESTADOR PRINCIPAL
 // ─────────────────────────────────────────────
-export async function run(inputs, { config: configOverride } = {}) {
+export async function run(
+  inputs,
+  { config: configOverride, onProgress } = {},
+) {
   // [#FIX-TESTS] Config inyectable (tests y futuros callers).
   if (configOverride) config = configOverride;
+
+  // [#WEB-PROGRESS] Emisor con registro de fuentes por pista (para el
+  // resumen final: cuántas vinieron de canal oficial y cuántas de
+  // re-upload). La emisión final por pista usa source 'unknown' y el
+  // runner no deja que 'unknown' pise una fuente ya conocida.
+  const trackSources = new Map();
+  const emitRaw = createProgressEmitter(onProgress);
+  const emit = (event) => {
+    if (event?.type === "track" && event.track?.title) {
+      const key =
+        `${(event.track.artists ?? []).join(",").toLowerCase()}::${event.track.title.toLowerCase()}`;
+      if (event.track.source && event.track.source !== "unknown") {
+        trackSources.set(key, event.track.source);
+      } else if (!trackSources.has(key)) {
+        trackSources.set(key, "unknown");
+      }
+    }
+    emitRaw(event);
+  };
 
   // [#FIX-URLS] Validar TODAS las URLs upfront. Antes, una sola URL
   // inválida lanzaba dentro de inputs.map() en downloadPhase y abortaba
@@ -1057,11 +1195,13 @@ export async function run(inputs, { config: configOverride } = {}) {
   const lyricsMap = new Map();
 
   // Fase 1: descarga principal (con las URLs ya validadas)
+  emit({ type: "phase", name: "download" });
   const results = await downloadPhase(validInputs, {
     downloader,
     metadata,
     destination,
     concurrency,
+    onProgress: emit,
   });
 
   // Fase 2: resumen preliminar
@@ -1071,6 +1211,7 @@ export async function run(inputs, { config: configOverride } = {}) {
   const recoveredFiles = new Set();
 
   // Fase 3: fallback por URL (con auto-blacklist)
+  emit({ type: "phase", name: "url-fallback" });
   const { recovered, stillFailedUrls, skippedByBlacklist, autoBlacklisted } =
     await urlFallbackPhase(allFailedUrls, {
       fallback,
@@ -1080,6 +1221,7 @@ export async function run(inputs, { config: configOverride } = {}) {
       recoveredFiles,
       lyricsMap,
       knownFailedUrls,
+      onProgress: emit,
     });
 
   // Fase 4: fallback por búsqueda
@@ -1087,12 +1229,14 @@ export async function run(inputs, { config: configOverride } = {}) {
   const missingTracks = allTracks.filter(
     (t) => !audioFilesAfterUrl.some((f) => trackMatchesFile(t, f)),
   );
+  emit({ type: "phase", name: "search-fallback" });
   const { recoveredBySearch, stillNotFoundTracks } = await searchFallbackPhase(
     missingTracks,
-    { fallback, destination, lyricsFetcher, recoveredFiles, lyricsMap },
+    { fallback, destination, lyricsFetcher, recoveredFiles, lyricsMap, onProgress: emit },
   );
 
   // Fase 5: upgrade de calidad con Deezer
+  emit({ type: "phase", name: "deezer" });
   const deezerStats = await deezerUpgradePhase(allTracks, {
     deezerDownloader,
     destination,
@@ -1100,14 +1244,17 @@ export async function run(inputs, { config: configOverride } = {}) {
   });
 
   // Fase 6: letras (PARALELIZADA)
+  emit({ type: "phase", name: "lyrics" });
   await lyricsPhase(allTracks, {
     destination,
     lyricsFetcher,
     lyricsMap,
     concurrency: 3,
+    onProgress: emit,
   });
 
   // Fase 7: sync metadatos (async)
+  emit({ type: "phase", name: "metadata-sync" });
   await syncMetadataPhase(recoveredFiles, {
     processFactory,
     health: metaSyncHealth,
@@ -1151,6 +1298,57 @@ export async function run(inputs, { config: configOverride } = {}) {
   searchCache.save();
   knownFailedUrls.save();
   lyricsStore.save();
+
+  // [#WEB-PROGRESS] Estado final por pista + resumen. Se emite DESPUÉS
+  // de persistir, para que el reporte en disco y el SSE coincidan. La
+  // fuente es 'unknown' aquí: el runner conserva la fuente real que ya
+  // llegó por los eventos de búsqueda.
+  emit({ type: "phase", name: "report" });
+  for (const t of allTracks) {
+    const artists = t.artists?.length
+      ? t.artists
+      : t.artist
+        ? [t.artist]
+        : [];
+    const file = finalAudioFiles.find((f) => trackMatchesFile(t, f)) ?? null;
+    const ok = file !== null;
+    emit({
+      type: "track",
+      track: {
+        title: t.name,
+        artists,
+        status: ok ? "ok" : "failed",
+        source: "unknown",
+        lyrics: file ? Boolean(lyricsSnapshot.snapshot[file]) : false,
+        file,
+        // reason null: si una fase anterior ya explicó el fallo (p. ej.
+        // "Sin match aceptable"), esa razón sobrevive en el runner; si
+        // no hay ninguna, el runner pone "sin archivo".
+        reason: null,
+      },
+    });
+  }
+  const official = [...trackSources.values()].filter(
+    (s) => s === "official",
+  ).length;
+  const reuploads = [...trackSources.values()].filter(
+    (s) => s === "reupload",
+  ).length;
+  emit({
+    type: "summary",
+    summary: {
+      total: totalPistas,
+      ok: totalOk,
+      failed: totalFail,
+      withLyrics: lyricsSnapshot.count,
+      official,
+      reuploads,
+    },
+  });
+  emit({ type: "line", text: `Pistas totales:              ${totalPistas}`, level: "info" });
+  emit({ type: "line", text: `Pistas con archivo:          ${totalOk}`, level: "info" });
+  emit({ type: "line", text: `Pistas sin archivo:          ${totalFail}`, level: "info" });
+  emit({ type: "line", text: `Letras en disco (.lrc):      ${lyricsSnapshot.count}/${totalOk}`, level: "info" });
 
   // Fase 10: resumen
   logger.info("─────────── OPERACIONES ───────────");
@@ -1263,14 +1461,17 @@ export async function run(inputs, { config: configOverride } = {}) {
     logger.error(
       "No se pudo leer la metadata de ninguna entrada (spotdl save falló para todas). Nada que descargar.",
     );
+    emit({ type: "line", text: "No se pudo leer la metadata de ninguna entrada (spotdl save falló para todas). Nada que descargar.", level: "error" });
     return { exitCode: 1 };
   }
 
   if (totalFail > 0) {
     logger.error(`Terminado con ${totalFail} pista(s) sin archivo.`);
+    emit({ type: "line", text: `Terminado con ${totalFail} pista(s) sin archivo.`, level: "error" });
     return { exitCode: 1 };
   }
 
   logger.info("✔ Todas las pistas tienen archivo.");
+  emit({ type: "line", text: "✔ Todas las pistas tienen archivo.", level: "info" });
   return { exitCode: 0 };
 }
