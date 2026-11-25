@@ -4,6 +4,6 @@
 # Las versiones de abajo son MINIMOS conocidos, no pins probados: los
 # pins exactos se fijan con `pip freeze` en Fedora tras una instalación
 # que funcione (y se actualizan aquí).
-spotdl>=5.0
+spotdl==4.6.0
 yt-dlp>=2024.8.0
 mutagen>=1.45
