@@ -18,6 +18,8 @@ import DeezerDownloader from "./deezer/DeezerDownloader.js";
 import YtDlpFallback, {
   trackMatchesFile,
   splitArtistTitle,
+  scoreCandidate,
+  candidateRejectionReason,
 } from "./spotify/YtDlpFallback.js";
 import LyricsFetcher from "./utils/LyricsFetcher.js";
 import KnownFailedUrls, {
@@ -368,6 +370,42 @@ async function urlFallbackPhase(
     queue.add(
       async (signal) => {
         const { url } = typeof entry === "string" ? { url: entry } : entry;
+        // [#FASE2-A3] Scoring previo: antes se descargaba la URL a
+        // ciegas. Ahora se sondea (yt-dlp --dump-json) y el candidato
+        // se puntúa contra TODAS las pistas de la playlist —
+        // allFailedUrls son solo strings sin asociación a track —; si
+        // no coincide con ninguna, se rechaza sin descargar (reason
+        // "no-match": va a stillFailedUrls y a auto-blacklist con TTL
+        // 30 días, como cualquier fallo de esta fase). Si el sondeo
+        // falla (red/yt-dlp), fail-open: se descarga como antes.
+        let probed = null;
+        try {
+          probed = await fallback.probeUrl(url, signal);
+        } catch (err) {
+          logger.debug(
+            `  ℹ️ No se pudo sondear ${url} (${err.message}); se descarga como antes`,
+          );
+        }
+        if (probed) {
+          const matchesAny = allTracks.some((t) => {
+            const meta = {
+              artist: t.artist,
+              artists: t.artists,
+              title: t.name,
+              duration: t.duration,
+            };
+            const s = scoreCandidate(probed, meta);
+            return candidateRejectionReason(probed, meta, s) === null;
+          });
+          if (!matchesAny) {
+            return {
+              url,
+              ok: false,
+              error: `URL rechazada por scoring previo: "${probed.title}" no coincide con ninguna pista de la playlist`,
+              reason: "no-match",
+            };
+          }
+        }
         try {
           const result = await fallback.download(url, destination, signal);
           return { url, ok: true, file: result.file };

@@ -262,14 +262,61 @@ const BAD_TERMS_RE =
 // tener el título exacto de la canción en el nombre y aun así NO ser
 // la pista correcta: es el bug principal del proyecto.
 const MIX_TERMS_RE =
-  /\b(mix|mega\s*mix|megamix|dj\s*mix|continuous\s*mix|compilation|full\s*album|1\s*hour|one\s*hour|playlist|nonstop|non-stop|greatest\s*hits|best\s*of|anthology|complete\s*collection)\b/i;
+  /\b(mix|mega\s*mix|megamix|dj\s*mix|continuous\s*mix|compilation|full\s*album|(?:\d+\s*hours?|one\s*hour)|playlist|nonstop|non-stop|greatest\s*hits|best\s*of|anthology|complete\s*collection)\b/i;
+
+// [#FASE2-M3] ¿Hay términos de mix en un texto, aunque el usuario NO
+// pidiera uno? Si el título pedido ya contiene términos de mix, no se
+// veta. Se usa para título y para uploader.
+const hasMixTerms = (text, targetTitle = "") => {
+  if (MIX_TERMS_RE.test(String(targetTitle || ""))) return false;
+  return MIX_TERMS_RE.test(String(text || ""));
+};
 
 // ¿El candidato es un mix/compilación aunque el usuario NO pidió uno?
 // Si el título pedido ya contiene términos de mix, no se veta.
 export function isMixCandidate(candidateTitle, targetTitle = "") {
-  if (MIX_TERMS_RE.test(String(targetTitle || ""))) return false;
-  return MIX_TERMS_RE.test(String(candidateTitle || ""));
+  return hasMixTerms(candidateTitle, targetTitle);
 }
+
+// [#FASE2-A2] Cobertura del título objetivo en el candidato (0..1).
+// Sin palabras significativas en el target, se devuelve 1 (nada que cubrir).
+const titleCoverage = (meta, candidate) => {
+  const targetWords = normalizeForMatch(meta.title)
+    .split(" ")
+    .filter((w) => w.length > 2);
+  if (targetWords.length === 0) return 1;
+  const candWords = new Set(
+    normalizeForMatch(candidate.title)
+      .split(" ")
+      .filter((w) => w.length > 2),
+  );
+  const hits = targetWords.filter((w) => candWords.has(w)).length;
+  return hits / targetWords.length;
+};
+
+// [#FASE2-M3] Artistas invitados del título ("(feat. X)", "(ft. X)"),
+// normalizados. Sirven para penalizar un candidato con otro invitado
+// o sin el invitado pedido (ver scoreCandidate).
+const extractFeatArtists = (title) => {
+  const m = String(title || "").match(/\((?:feat|ft)\.?\s*([^)]*)\)/i);
+  if (!m) return [];
+  return m[1]
+    .split(/[,/&+]|\band\b|\bcon\b|\bx\b/i)
+    .map((a) => normalizeForMatch(a))
+    .filter((a) => a.length > 2);
+};
+
+// [#FASE2-M3] Quita los nombres de los artistas de un texto (p. ej.
+// el uploader "Uzielito Mix Tv" contiene "mix" porque el artista se
+// llama así: no es un canal de mixes). Sin esto, el chequeo de
+// BAD/MIX contra el uploader vetaría al propio artista.
+const stripArtistNames = (text, meta) => {
+  let out = ` ${normalizeForMatch(text)} `;
+  for (const a of splitArtistNames(meta)) {
+    out = out.split(a).join(" ");
+  }
+  return out.replace(/\s+/g, " ").trim();
+};
 
 const TOPIC_RE = /\s*-\s*Topic$/i;
 
@@ -468,6 +515,165 @@ export function retagAudioFile(filePath, meta, logger = null, pythonExecutable =
   }
 }
 
+// [#FASE2-C1] Verificación del audio descargado con ffprobe.
+// Antes, #runOnce daba por buena la descarga con solo existir el
+// archivo: un truncado, un 0 bytes o un 48 kbps se re-etiquetaba y se
+// renombraba como si fuera la pista correcta.
+export const MIN_AUDIO_BYTES = 100 * 1024; // 100 KB: menos no es una canción
+export const MIN_AUDIO_BITRATE_KBPS = 96;
+export const MAX_DURATION_DIFF_S = 15;
+
+const EXPECTED_CODECS = {
+  opus: ["opus"],
+  mp3: ["mp3"],
+  m4a: ["aac"],
+  ogg: ["vorbis", "opus"],
+  flac: ["flac"],
+};
+
+// Devuelve { ok: true, codec, bitrateKbps, duration, size } o
+// { ok: false, reason }. Con { ok: true, skipped: true } ffprobe no
+// estaba disponible: se avisa pero no se tumba la descarga (ffmpeg,
+// del que depende la extracción, trae ffprobe consigo, así que es raro).
+export const verifyDownloadedAudio = (
+  filePath,
+  { expectedDuration = null, expectedFormat = "opus" } = {},
+) => {
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return { ok: false, reason: "el archivo no existe" };
+  }
+  if (stat.size < MIN_AUDIO_BYTES) {
+    return {
+      ok: false,
+      reason: `archivo sospechosamente chico (${stat.size} bytes < ${MIN_AUDIO_BYTES})`,
+    };
+  }
+  let probe;
+  try {
+    probe = spawnSync(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=codec_name,bit_rate",
+        "-show_entries",
+        "format=duration,size,bit_rate",
+        "-of",
+        "json",
+        filePath,
+      ],
+      { encoding: "utf8", timeout: 15_000 },
+    );
+  } catch (err) {
+    return {
+      ok: true,
+      skipped: true,
+      reason: `ffprobe no se pudo ejecutar: ${err.message}`,
+    };
+  }
+  if (probe.error) {
+    if (probe.error.code === "ENOENT") {
+      return {
+        ok: true,
+        skipped: true,
+        reason: "ffprobe no disponible en el sistema",
+      };
+    }
+    return { ok: false, reason: `ffprobe falló: ${probe.error.message}` };
+  }
+  if (probe.status !== 0) {
+    const detail = (probe.stderr || "").trim().slice(0, 120);
+    return {
+      ok: false,
+      reason: `ffprobe no pudo leer el archivo (${detail || `exit ${probe.status}`})`,
+    };
+  }
+  let info;
+  try {
+    info = JSON.parse(probe.stdout);
+  } catch {
+    return { ok: false, reason: "ffprobe devolvió salida ilegible" };
+  }
+  const audioStream =
+    (info.streams || []).find((s) => s.codec_type === "audio") ||
+    info.streams?.[0];
+  if (!audioStream?.codec_name) {
+    return { ok: false, reason: "ffprobe no encontró stream de audio" };
+  }
+  const codec = String(audioStream.codec_name).toLowerCase();
+  const allowed =
+    EXPECTED_CODECS[String(expectedFormat || "opus").toLowerCase()];
+  if (allowed && !allowed.includes(codec)) {
+    return {
+      ok: false,
+      reason: `códec ${codec} != esperado (${allowed.join(" o ")}) para formato ${expectedFormat}`,
+    };
+  }
+  const duration = parseFloat(info.format?.duration);
+  if (!Number.isFinite(duration) || duration <= 0) {
+    return {
+      ok: false,
+      reason: "ffprobe no pudo leer la duración (archivo corrupto?)",
+    };
+  }
+  if (
+    expectedDuration &&
+    Math.abs(duration - expectedDuration) > MAX_DURATION_DIFF_S
+  ) {
+    return {
+      ok: false,
+      reason: `duración ${Math.round(duration)}s difiere >${MAX_DURATION_DIFF_S}s de la esperada (${Math.round(expectedDuration)}s)`,
+    };
+  }
+  const bitrateBps = [
+    parseFloat(info.format?.bit_rate),
+    parseFloat(audioStream.bit_rate),
+  ].find((b) => Number.isFinite(b) && b > 0);
+  const effectiveBps =
+    bitrateBps ??
+    (stat.size > 0 && duration > 0 ? (stat.size * 8) / duration : NaN);
+  const bitrateKbps = Number.isFinite(effectiveBps)
+    ? Math.round(effectiveBps / 1000)
+    : null;
+  if (bitrateKbps !== null && bitrateKbps < MIN_AUDIO_BITRATE_KBPS) {
+    return {
+      ok: false,
+      reason: `bitrate ${bitrateKbps} kbps < ${MIN_AUDIO_BITRATE_KBPS} kbps`,
+    };
+  }
+  return {
+    ok: true,
+    codec,
+    bitrateKbps,
+    duration: Math.round(duration * 100) / 100,
+    size: stat.size,
+  };
+};
+
+// [#FASE2-A1] Selector de formato explícito para yt-dlp. Antes solo
+// había --format-sort y la calidad dependía de la suerte: sin -f,
+// yt-dlp podía elegir cualquier stream. Función pura para testearla.
+export const buildYtDlpFormatSelector = (format) => {
+  switch (String(format || "opus").toLowerCase()) {
+    case "opus":
+      return "bestaudio[ext=opus]/bestaudio[acodec=opus]/bestaudio";
+    case "mp3":
+      return "bestaudio[ext=mp3]/bestaudio[acodec=mp3]/bestaudio";
+    case "m4a":
+      return "bestaudio[ext=m4a]/bestaudio[acodec=mp4a]/bestaudio";
+    case "ogg":
+      return "bestaudio[ext=ogg]/bestaudio[acodec=vorbis]/bestaudio";
+    case "flac":
+      return "bestaudio[ext=flac]/bestaudio";
+    default:
+      return "bestaudio/best";
+  }
+};
+
 export function scoreCandidate(candidate, meta) {
   let score = 0;
   const normTitle = normalizeForMatch(meta.title);
@@ -490,6 +696,16 @@ export function scoreCandidate(candidate, meta) {
     else if (diff <= 60) score -= 60;
     else score -= 80;
   }
+
+  // [#FASE2-M2] Calidad del stream cuando yt-dlp la reporta (abr/acodec
+  // del --print de búsqueda). Sin esos datos no se puntúa nada: los
+  // resultados viejos y los tests no traen abr/acodec.
+  if (typeof candidate.abr === "number" && Number.isFinite(candidate.abr)) {
+    if (candidate.abr >= 160) score += 10;
+    else if (candidate.abr >= 128) score += 5;
+    else if (candidate.abr < 96) score -= 20;
+  }
+  if (candidate.acodec === "opus") score += 5;
 
   // [#FIX-SCORE] Similaridad palabra-a-palabra (Jaccard) en AMBOS sentidos.
   score += wordSimilarity(normTitle, candTitle) * 40;
@@ -544,6 +760,24 @@ export function scoreCandidate(candidate, meta) {
     else score += 25; // Vevo del artista
   } else if (authority === 1) score += 25;
 
+  // [#FASE2-M3] Invitado distinto o ausente: el "(feat. X)" del target
+  // se borra en normalizeForMatch, así que una versión con otro
+  // invitado era indistinguible de la original. Si el target pide un
+  // feat y el candidato no lo trae ni en título ni en uploader, -30.
+  const featArtists = extractFeatArtists(meta.title);
+  if (featArtists.length > 0) {
+    // OJO: normalizeForMatch borra el "(feat...)" del título, así que
+    // el feat pedido NO puede buscarse en candTitle: hay que extraer
+    // los feats del título CRUDO del candidato. El uploader sí se
+    // busca normalizado (p. ej. uploader "Shakira, Maluma").
+    const candFeats = extractFeatArtists(candidate.title);
+    const candHaystack = `${candTitle} ${candUploader}`;
+    const featFound = featArtists.some(
+      (f) => candFeats.includes(f) || candHaystack.includes(f),
+    );
+    if (!featFound) score -= 30;
+  }
+
   // [#FIX2-LYRICS] Un vídeo de letras de un canal NO oficial es un
   // re-upload: -80. El lyric video DEL ARTISTA no se penaliza (su audio
   // es el correcto).
@@ -568,13 +802,27 @@ export function scoreCandidate(candidate, meta) {
   // candidato mix se penaliza fuerte (-100) para que nunca gane.
   if (isMixCandidate(candidate.title, meta.title)) score -= 100;
 
+  // [#FASE2-M3] BAD/MIX también contra el uploader (canal "DJ Mix",
+  // "Live Covers"...), con los nombres de los artistas quitados para
+  // no vetar al propio artista ("Uzielito Mix Tv").
+  const uploaderSansArtist = stripArtistNames(candidate.uploader || "", meta);
+  if (hasMixTerms(uploaderSansArtist, meta.title)) score -= 100;
+  if (BAD_TERMS_RE.test(uploaderSansArtist)) {
+    const badTermsInTarget = BAD_TERMS_RE.test(meta.title || "");
+    if (!badTermsInTarget && authority < 2) score -= 80;
+  }
+
   return score;
 }
 
 // Umbral mínimo para aceptar un candidato. Un buen match (título
 // completo + artista + duración) ronda 150-200; un match débil
 // (solo artista, título parcial) no llega a 40.
+// [#FASE2-A4] Además, los canales NO oficiales (autoridad 0-1) exigen
+// score >= 80 (ver candidateRejectionReason): un re-upload con buen
+// título y duración ya no pasa solo por eso.
 export const MIN_ACCEPT_SCORE = 40;
+export const MIN_ACCEPT_SCORE_NON_OFFICIAL = 80;
 
 // ¿Por qué se rechaza este candidato? null = aceptable. Se usa para
 // loguear el motivo y para testear cada regla por separado.
@@ -582,6 +830,11 @@ export function candidateRejectionReason(candidate, meta, score) {
   if (!candidate) return "sin candidato";
   // 1) Nunca un mix/compilación salvo que el usuario lo pidiera.
   if (isMixCandidate(candidate.title, meta.title)) return "es un mix/compilación";
+  // [#FASE2-M3] Tampoco un canal de mixes/compilaciones, aunque el
+  // título del vídeo sea limpio (con los artistas quitados del nombre
+  // del canal para no vetar al propio artista).
+  if (hasMixTerms(stripArtistNames(candidate.uploader || "", meta), meta.title))
+    return "es un mix/compilación";
   // 2) El artista debe aparecer en el título o en el uploader.
   const artistNames = splitArtistNames(meta);
   if (artistNames.length > 0) {
@@ -620,13 +873,7 @@ export function candidateRejectionReason(candidate, meta, score) {
     .split(" ")
     .filter((w) => w.length > 2);
   if (targetWords.length > 0) {
-    const candWords = new Set(
-      normalizeForMatch(candidate.title)
-        .split(" ")
-        .filter((w) => w.length > 2),
-    );
-    const hits = targetWords.filter((w) => candWords.has(w)).length;
-    const coverage = hits / targetWords.length;
+    const coverage = titleCoverage(meta, candidate);
     const sim = wordSimilarity(
       normalizeForMatch(meta.title),
       normalizeForMatch(candidate.title),
@@ -634,15 +881,38 @@ export function candidateRejectionReason(candidate, meta, score) {
     if (coverage < 0.5 && sim < 0.5)
       return "el título no coincide lo suficiente";
   }
-  // 4) Duración: una diferencia > 90 s es otra versión (mix, live,
-  // extendido), no la pista pedida.
-  if (meta.duration && candidate.duration) {
-    if (Math.abs(candidate.duration - meta.duration) > 90)
-      return "la duración no coincide";
+  // 4) Duración: diff > 30 s es otra versión (mix, live, extendido),
+  // no la pista pedida. Excepción: canal propio (autoridad 3) con
+  // título exacto (cobertura 1) y diff <= 90 s: el vídeo oficial a
+  // veces dura más (intro/outro) y la autoridad lo avala. Sin el
+  // tope de 90 s, un "oficial" de 400 s pasaría por una pista de 205 s.
+  // Duración desconocida del candidato: solo se acepta con
+  // autoridad >= 2 y título exacto.
+  if (meta.duration) {
+    if (candidate.duration) {
+      const diff = Math.abs(candidate.duration - meta.duration);
+      if (diff > 30) {
+        const authority = uploaderAuthority(candidate, meta);
+        const officialLonger =
+          authority === 3 &&
+          titleCoverage(meta, candidate) === 1 &&
+          diff <= 90;
+        if (!officialLonger) return "la duración no coincide";
+      }
+    } else {
+      const authority = uploaderAuthority(candidate, meta);
+      if (!(authority >= 2 && titleCoverage(meta, candidate) === 1))
+        return "duración desconocida";
+    }
   }
   // 5) Umbral mínimo de score.
   if (score < MIN_ACCEPT_SCORE)
     return `score ${Math.round(score)} < ${MIN_ACCEPT_SCORE}`;
+  // [#FASE2-A4] Umbral alto para canales no oficiales (autoridad 0-1):
+  // un re-upload con buen título y duración (score 55) ya no pasa
+  // solo por eso. El oficial (autoridad >= 2) sigue con el umbral general.
+  if (uploaderAuthority(candidate, meta) < 2 && score < MIN_ACCEPT_SCORE_NON_OFFICIAL)
+    return `score ${Math.round(score)} < ${MIN_ACCEPT_SCORE_NON_OFFICIAL} para canal no oficial`;
   return null;
 }
 
@@ -905,6 +1175,11 @@ export default class YtDlpFallback {
 
     const args = [
       "-x",
+      // [#FASE2-A1] Formato explícito: antes solo había --format-sort
+      // y la calidad dependía de la suerte. Con -f, yt-dlp elige el
+      // stream pedido (opus primero) en vez de cualquier bestaudio.
+      "--format",
+      buildYtDlpFormatSelector(cfg.format),
       // [#FIX-BITRATE-DISABLE] --audio-quality controla cómo yt-dlp
       // re-encodea cuando NO puede hacer pass-through. Cuando el usuario
       // pide `bitrate: "disable"` (pass-through puro), NO queremos forzar
@@ -1144,6 +1419,38 @@ export default class YtDlpFallback {
       );
     }
 
+    // [#FASE2-C1] Verificar el audio descargado con ffprobe antes de
+    // re-etiquetar y de darlo por bueno: un truncado, un 0 bytes o un
+    // 48 kbps ya no pasan como éxito. El archivo rechazado se borra
+    // para que ninguna fase posterior lo recoja.
+    const verification = verifyDownloadedAudio(resolved, {
+      expectedDuration: meta?.duration ?? null,
+      expectedFormat: this.#config.get("spotify.format", "opus"),
+    });
+    if (!verification.ok) {
+      try {
+        fs.rmSync(resolved, { force: true });
+      } catch {
+        /* ignorar */
+      }
+      const err = new AppError(
+        `Audio descargado inválido para "${label}": ${verification.reason}`,
+        "YTDLP_BAD_AUDIO",
+      );
+      err.tail = tail.join("\n");
+      err.input = input;
+      throw err;
+    }
+    if (verification.skipped) {
+      this.#logger.warn(
+        `  ⚠️ Audio sin verificar con ffprobe: ${verification.reason}`,
+      );
+    } else {
+      this.#logger.debug(
+        `  ✔ Audio verificado: ${verification.codec} ${verification.bitrateKbps ?? "?"} kbps, ${verification.duration}s`,
+      );
+    }
+
     // [#FIX2-METADATA] Re-etiquetar con datos de Spotify (artist/title/
     // album/date/track + portada). Si falla, el archivo sigue válido
     // (con los tags de --embed-metadata) y solo queda un aviso.
@@ -1325,7 +1632,7 @@ export default class YtDlpFallback {
       // deprecado desde 2026.10.26 (ver yt-dlp#14198) y en el futuro será
       // error. Además ensuciaba stderr y tapaba el error real.
       "--print",
-      "%(id)s|||%(title)s|||%(duration)s|||%(uploader)s",
+      "%(id)s|||%(title)s|||%(duration)s|||%(uploader)s|||%(abr)s|||%(acodec)s",
       `ytsearch${count}:${query}`,
     ];
 
@@ -1359,12 +1666,17 @@ export default class YtDlpFallback {
       if (!trimmed || !trimmed.includes("|||")) continue;
       const parts = trimmed.split("|||");
       if (parts.length < 4) continue;
-      const [id, title, duration, uploader] = parts;
+      const [id, title, duration, uploader, abr, acodec] = parts;
       candidates.push({
         id: id?.trim() || "",
         title: title?.trim() || "",
         duration: duration === "NA" ? null : parseFloat(duration) || null,
         uploader: uploader?.trim() || "",
+        // [#FASE2-M2] Bitrate/códec del stream cuando yt-dlp los
+        // reporta ("NA" en --flat-playlist -> null, sin puntuar).
+        abr:
+          abr === undefined || abr === "NA" ? null : parseFloat(abr) || null,
+        acodec: acodec && acodec !== "NA" ? acodec.trim() : null,
       });
     }
 
@@ -1533,50 +1845,71 @@ export default class YtDlpFallback {
       }
     }
 
-    // [#FIX-MIX] El fallback clásico descargaba el primer resultado
-    // de ytsearch1 SIN scoring: así entraban mixes y compilaciones.
-    // Ahora buscamos 1 candidato, lo puntuamos con las mismas reglas y
-    // solo descargamos si pasa. Si no pasa, la pista queda como no
-    // encontrada: mejor no descargar que descargar la pista equivocada.
-    this.#logger.warn(
-      `  ⚠️ Último intento para "${clean}" (con scoring, 1 candidato)`,
-    );
-    const lastCandidates = await this.#searchCandidates(
-      `${clean} official audio`,
-      1,
-      signal,
-    );
-    if (lastCandidates.length === 0) {
-      throw new AppError(
-        `Sin candidatos para "${clean}"`,
-        "YTDLP_NO_MATCH",
-      );
+    // [#FASE2-M4] Antes aquí había un último intento que re-buscaba
+    // `${clean} official audio` con count 1: la misma query que
+    // queries[0], solo con otra clave de caché. Si las 5 queries ya
+    // pasaron por scoring y ninguna dio un candidato aceptable, esa
+    // re-búsqueda no podía cambiar el resultado. Ahora: se invalida el
+    // caché de búsqueda para todas las queries (la lista pudo cambiar
+    // en YouTube y el siguiente run merece datos frescos) y se falla
+    // con el motivo real: sin candidatos o sin match aceptable (el
+    // motivo es el del mejor candidato que quedó en el pool).
+    for (const q of queries) {
+      this.#diskCache.delete(`search::5::${q}`);
     }
-    const lastScore = this.#scoreCandidate(lastCandidates[0], effectiveMeta);
-    const lastReason = candidateRejectionReason(
-      lastCandidates[0],
-      effectiveMeta,
-      lastScore,
-    );
-    if (lastReason) {
-      throw new AppError(
-        `Sin match aceptable para "${clean}": ${lastReason}`,
-        "YTDLP_NO_MATCH",
-      );
+    if (pooled.size === 0) {
+      throw new AppError(`Sin candidatos para "${clean}"`, "YTDLP_NO_MATCH");
     }
-    const videoUrl = `https://www.youtube.com/watch?v=${lastCandidates[0].id}`;
-    const last = await this.#run(
-      videoUrl,
-      destination,
-      `search "${clean}" [scoring]`,
-      effectiveMeta,
-      signal,
+    const topLeft = [...pooled.values()]
+      .map((c) => ({
+        candidate: c,
+        score: this.#scoreCandidate(c, effectiveMeta),
+      }))
+      .sort((a, b) => b.score - a.score)[0];
+    const rejection = topLeft
+      ? candidateRejectionReason(topLeft.candidate, effectiveMeta, topLeft.score)
+      : null;
+    throw new AppError(
+      `Sin match aceptable para "${clean}"${rejection ? `: ${rejection}` : ""}`,
+      "YTDLP_NO_MATCH",
     );
-    // [#WEB-PROGRESS] Igual que arriba: autoridad del último intento.
+  }
+
+  // [#FASE2-A3] Sondea una URL de YouTube sin descargar: devuelve la
+  // metadata mínima para puntuarla antes de bajarla (la usa
+  // urlFallbackPhase en el orchestrator). null si no se pudo leer.
+  async probeUrl(youtubeUrl, signal = null) {
+    const cookies = this.#getCookiesPath();
+    const args = [
+      "--dump-json",
+      "--no-download",
+      "--no-playlist",
+      "--no-warnings",
+    ];
+    if (cookies) args.push("--cookies", cookies);
+    args.push(youtubeUrl);
+    const result = await Process.run("yt-dlp", args, {
+      timeoutMs: 60_000,
+      signal,
+      logger: this.#logger,
+      quiet: true,
+      onProgressLine: () => {},
+    });
+    if (!result.stdout) return null;
+    let info;
+    try {
+      info = JSON.parse(result.stdout.trim());
+    } catch {
+      return null;
+    }
     return {
-      ...last,
-      authority: uploaderAuthority(lastCandidates[0], effectiveMeta),
-      uploader: lastCandidates[0].uploader ?? null,
+      id: info.id ?? null,
+      title: info.title ?? "",
+      duration:
+        typeof info.duration === "number" ? info.duration : null,
+      uploader: info.uploader ?? "",
+      abr: typeof info.abr === "number" ? info.abr : null,
+      acodec: info.acodec ?? null,
     };
   }
 }

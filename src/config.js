@@ -14,14 +14,14 @@ const DEFAULTS = {
   concurrency: 2,
   spotify: {
     threads: 4,
-    format: "mp3",
+    format: "opus",
     // [#FIX-BITRATE-DISABLE] "disable" es un valor especial que spotdl
     // interpreta como "no re-codificar": guarda el stream de origen tal
     // cual. Con format=opus (recomendado por el proyecto), esto evita la
     // doble compresión (YouTube Music → re-encode → archivo final) y
     // preserva exactamente la calidad del stream fuente. Un valor
     // numérico como "192k" fuerza re-encode con pérdida.
-    bitrate: "192k",
+    bitrate: "disable",
     output: "{artists} - {title}.{output-ext}",
     overwrite: "skip",
     log_level: "INFO",

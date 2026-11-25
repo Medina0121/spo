@@ -18,6 +18,7 @@ import {
   isRateLimitError,
   isValidNetscapeCookiesFile,
   isAcceptableCandidate,
+  candidateRejectionReason,
 } from "../src/spotify/YtDlpFallback.js";
 
 describe("uploaderAuthority", () => {
@@ -351,7 +352,11 @@ describe("scoreCandidate con autoridad (casos reales 2026-11-09)", () => {
     assert.equal(isAcceptableCandidate(c, meta, s), false);
   });
 
-  it("un (Letra) de tercero sigue siendo aceptable como último recurso", () => {
+  // [#FASE2-A4] Antes este test consagraba que un (Letra) de tercero
+  // era aceptable como último recurso. Ya no: un re-upload con buen
+  // título y duración (score 55) no pasa el umbral de 80 para canales
+  // no oficiales.
+  it("un (Letra) de tercero ya NO es aceptable (score 55 < 80 para canal no oficial)", () => {
     const meta = {
       artist: "Shakira",
       artists: ["Shakira", "Maluma"],
@@ -364,7 +369,12 @@ describe("scoreCandidate con autoridad (casos reales 2026-11-09)", () => {
       duration: 232,
     };
     const s = scoreCandidate(c, meta);
-    assert.equal(isAcceptableCandidate(c, meta, s), true);
+    assert.equal(Math.round(s), 55);
+    assert.equal(isAcceptableCandidate(c, meta, s), false);
+    assert.match(
+      candidateRejectionReason(c, meta, s),
+      /< 80 para canal no oficial/,
+    );
   });
 });
 
