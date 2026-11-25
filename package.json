@@ -29,6 +29,9 @@
       "onFail": "download"
     }
   },
+  "engines": {
+    "node": ">=22.13"
+  },
   "type": "module",
   "dependencies": {
     "archiver": "^8.0.0",

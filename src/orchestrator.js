@@ -9,6 +9,7 @@ import { getConfig } from "./config.js";
 import logger from "./logger.js";
 import AppError from "./errors/AppError.js";
 import ProcessFactory from "./utils/ProcessFactory.js";
+import { resolvePythonExecutable } from "./utils/python.js";
 import DownloadQueue from "./queue/DownloadQueue.js";
 import SpotifyUrl from "./spotify/SpotifyUrl.js";
 import SpotifyMetadata from "./spotify/SpotifyMetadata.js";
@@ -68,8 +69,8 @@ const DOWNLOAD_TASK_TIMEOUT_MS = 45 * 60_000;
 // [#NEW-SPOTDL-SKIP] Seguimos necesitando spotdl aunque saltemos la fase
 // de download: SpotifyMetadata usa `spotdl save` y syncMetadataPhase usa
 // `spotdl meta`. Si en el futuro se independiza la metadata, revisar esto.
-function ensureSpotdl() {
-  const result = spawnSync("python", ["-m", "spotdl", "--version"], {
+function ensureSpotdl(pythonExecutable) {
+  const result = spawnSync(pythonExecutable, ["-m", "spotdl", "--version"], {
     stdio: "pipe",
     timeout: 10_000,
   });
@@ -1061,7 +1062,14 @@ export async function run(
     );
   }
 
-  ensureSpotdl();
+  // [#FASE1-A11] El ejecutable de Python se resuelve una sola vez por run
+  // (config spotify.python_executable + fallback python3 → python → py)
+  // y se inyecta en spotdl, yt-dlp y retag: en Fedora `python` no existe.
+  const pythonExecutable = resolvePythonExecutable(
+    config.get("spotify.python_executable"),
+    { logger },
+  );
+  ensureSpotdl(pythonExecutable);
 
   // [#FIX-PROXY-HEALTH] Health-check del proxy local de letras antes
   // de arrancar: si no responde, QQMusic fallará en cada petición.
@@ -1079,7 +1087,7 @@ export async function run(
     }
   }
 
-  const processFactory = new ProcessFactory("python", ["-m", "spotdl"]);
+  const processFactory = new ProcessFactory(pythonExecutable, ["-m", "spotdl"]);
 
   // [#MEJORA-CACHE] Cachés persistentes entre runs. Se crean ANTES de
   // instanciar SpotifyMetadata y YtDlpFallback para inyectarlos.
@@ -1113,6 +1121,7 @@ export async function run(
     config,
     logger,
     diskCache: searchCache,
+    pythonExecutable,
   });
   const lyricsFetcher = new LyricsFetcher(logger, config);
 

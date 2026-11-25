@@ -1,0 +1,56 @@
+{
+  "concurrency": 2,
+  "spotify": {
+    "threads": 4,
+    "audio_providers": [
+      "youtube-music"
+    ],
+    "lyrics_providers": [
+      "qqmusic",
+      "lrclib",
+      "netease"
+    ],
+    "lyrics_timeout_ms": 10000,
+    "lyrics_timeout_by_provider": {
+      "qqmusic": 5000,
+      "lrclib": 8000,
+      "netease": 5000
+    },
+    "lyrics_circuit_breaker": {
+      "hard_threshold": 3,
+      "soft_threshold": 15,
+      "cooldown_ms": 300000
+    },
+    "spotdl_timeout_ms": 600000,
+    "ytdlp_timeout_ms": 300000,
+    "cookies_extract_timeout_ms": 60000,
+    "yt_dlp_args": "",
+    "cookies_cache_ttl_ms": 21600000,
+    "known_unavailable_urls": [],
+    "known_failed_urls_ttl_ms": 2592000000,
+    "known_failed_urls_max": 500,
+    "sync_metadata": false,
+    "use_spotdl_download": false,
+    "format": "opus",
+    "bitrate": "disable",
+    "metadata_cache_ttl_ms": 86400000,
+    "search_cache_ttl_ms": 604800000,
+    "python_executable": "python",
+    "proxy": {
+      "enabled": false,
+      "url": "",
+      "providers": []
+    }
+  },
+  "deezer": {
+    "enabled": false,
+    "quality": 1
+  },
+  "logging": {
+    "level": "info"
+  },
+  "paths": {
+    "music": "~/Music/Spotify",
+    "log": "~/Music/Spotify/logs"
+  }
+}

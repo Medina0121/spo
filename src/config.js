@@ -162,7 +162,7 @@ export class Config {
 
     if (this.#config.deezer.enabled && !this.#config.deezer.arl) {
       errors.push(
-        "deezer.enabled=true pero falta el ARL (config.json → deezer.arl o env CLAVE_ARL)",
+        "deezer.enabled=true pero falta el ARL (variable de entorno CLAVE_ARL; no lo escribas en config.json)",
       );
     }
     if (![1, 3, 9].includes(Number(this.#config.deezer.quality))) {

@@ -1,0 +1,9 @@
+# Dependencias Python de spo (CLI).
+# Instalar en Fedora (dentro de .venv; ver README, "Instalación en Fedora"):
+#   python3 -m pip install -r requirements.txt
+# Las versiones de abajo son MINIMOS conocidos, no pins probados: los
+# pins exactos se fijan con `pip freeze` en Fedora tras una instalación
+# que funcione (y se actualizan aquí).
+spotdl>=5.0
+yt-dlp>=2024.8.0
+mutagen>=1.45

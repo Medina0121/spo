@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import AppError from "../errors/AppError.js";
 import Process from "../utils/Process.js";
+import { resolvePythonExecutable } from "../utils/python.js";
 // [#11] Importamos el sanitizador central
 import { sanitizeFileName } from "../utils/files.js";
 
@@ -411,7 +412,7 @@ export function isValidNetscapeCookiesFile(filePath) {
 // fecha del video...) y conserva la portada. Si falla (p. ej. sin
 // mutagen), devuelve { ok: false } y el archivo sigue válido: nunca
 // rompe una descarga por el etiquetado.
-export function retagAudioFile(filePath, meta, logger = null) {
+export function retagAudioFile(filePath, meta, logger = null, pythonExecutable = null) {
   const artistsLabel =
     meta?.artists?.length > 0
       ? meta.artists.join(", ")
@@ -432,13 +433,23 @@ export function retagAudioFile(filePath, meta, logger = null) {
   if (meta.date) args.push("--date", String(meta.date));
   if (meta.trackNumber) args.push("--track", String(meta.trackNumber));
   if (meta.coverUrl) args.push("--cover-url", String(meta.coverUrl));
+  // [#FASE1-A11] El ejecutable de Python se resuelve (config + fallback
+  // python3 → python → py); si no hay ninguno, el error es claro y no
+  // un "python: spawn ENOENT" por pista.
+  let python;
   try {
-    const result = spawnSync("python", args, {
+    python =
+      pythonExecutable || resolvePythonExecutable(null, { logger });
+  } catch (err) {
+    return { ok: false, reason: err.message };
+  }
+  try {
+    const result = spawnSync(python, args, {
       encoding: "utf8",
       timeout: 60_000,
     });
     if (result.error)
-      return { ok: false, reason: `python: ${result.error.message}` };
+      return { ok: false, reason: `${python}: ${result.error.message}` };
     if (result.status !== 0) {
       const msg = (result.stderr || "")
         .trim()
@@ -676,18 +687,43 @@ export default class YtDlpFallback {
   // la misma query (que suele dar el mismo resultado).
   #diskCache;
   #retagWarned = false;
+  #pythonExecutable = null;
 
-  constructor({ config, logger, diskCache = null }) {
+  constructor({ config, logger, diskCache = null, pythonExecutable = null }) {
     this.#config = config;
     this.#logger = logger;
     this.#diskCache = diskCache;
+    this.#pythonExecutable = pythonExecutable;
+  }
+
+  // [#FASE1-A11] Ejecutable de Python resuelto una sola vez por
+  // instancia (config spotify.python_executable + fallback
+  // python3 → python → py). Si el orchestrator ya lo resolvió, se usa
+  // el inyectado; si no, se resuelve aquí desde la config.
+  #python() {
+    this.#pythonExecutable ??= resolvePythonExecutable(
+      this.#config.get("spotify.python_executable"),
+      { logger: this.#logger },
+    );
+    return this.#pythonExecutable;
+  }
+
+  // [#FASE1-A9] cookies.txt solo legible por el dueño (0600).
+  // Best-effort: si el chmod falla (p. ej. FS raro), se avisa en
+  // debug y se sigue; el archivo sigue funcionando igual.
+  #restrictCookiesFile(cookiesPath) {
+    try {
+      fs.chmodSync(cookiesPath, 0o600);
+    } catch {
+      this.#logger.debug("  ⚠️ No se pudo poner cookies.txt en modo 0600");
+    }
   }
 
   // [#FIX2-METADATA] Re-etiqueta un archivo con los metadatos de Spotify
   // (ver retagAudioFile). Avisa solo la primera vez por instancia para
   // no llenar el log si mutagen falta en el entorno.
   retagAudio(filePath, meta) {
-    const result = retagAudioFile(filePath, meta, this.#logger);
+    const result = retagAudioFile(filePath, meta, this.#logger, this.#python());
     if (!result.ok && !this.#retagWarned) {
       this.#retagWarned = true;
       this.#logger.warn(
@@ -719,6 +755,7 @@ export default class YtDlpFallback {
         const stat = fs.statSync(cookiesPath);
         if (Date.now() - stat.mtimeMs < ttlMs) {
           if (isValidNetscapeCookiesFile(cookiesPath)) {
+            this.#restrictCookiesFile(cookiesPath);
             return cookiesPath;
           }
           this.#logger.warn(
@@ -750,7 +787,7 @@ export default class YtDlpFallback {
     );
 
     try {
-      const result = spawnSync("python", ["-c", pyScript, cookiesPath], {
+      const result = spawnSync(this.#python(), ["-c", pyScript, cookiesPath], {
         stdio: "pipe",
         timeout: extractTimeoutMs,
       });
@@ -765,6 +802,7 @@ export default class YtDlpFallback {
         );
       }
 
+      this.#restrictCookiesFile(cookiesPath);
       this.#logger.info(
         `  🍪 Cookies de ${browser} cacheadas en ${cookiesPath}`,
       );
@@ -1016,7 +1054,7 @@ export default class YtDlpFallback {
       `  ↻ yt-dlp attempt ${attempt}: ${extractorArgs || "(user args)"}`,
     );
 
-    const proc = new Process("python", ["-m", "yt_dlp", ...args], {
+    const proc = new Process(this.#python(), ["-m", "yt_dlp", ...args], {
       cwd: destination,
     });
 
@@ -1296,7 +1334,7 @@ export default class YtDlpFallback {
 
     let stdout;
     try {
-      const proc = new Process("python", ["-m", "yt_dlp", ...args]);
+      const proc = new Process(this.#python(), ["-m", "yt_dlp", ...args]);
       const result = await proc.run({ timeoutMs: 60_000, signal });
       stdout = result.stdout;
     } catch (err) {

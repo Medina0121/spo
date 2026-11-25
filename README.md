@@ -15,10 +15,11 @@ CLI en Node.js para descargar música desde Spotify: la pista **correcta**, en l
 
 ## Requisitos
 
-- Node.js 20+ y pnpm
+- Node.js 22.13+ y pnpm
 - Python 3.10+ con:
   - `pip install spotdl`
   - `pip install yt-dlp` (o el binario `yt-dlp`)
+  - `pip install mutagen` (obligatorio para el re-etiquetado; o `python3 -m pip install -r requirements.txt`)
 - `ffmpeg` en el PATH (lo usan yt-dlp y spotdl para convertir/etiquetar)
 
 ## Instalación
@@ -29,6 +30,40 @@ cp .env.example .env   # y rellena tus valores (ver abajo)
 ```
 
 > El `.env` real **nunca** se commitea (está en `.gitignore`).
+
+### Instalación en Fedora
+
+```bash
+sudo dnf install python3-pip ffmpeg
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r requirements.txt
+pnpm install
+cp config.example.json config.json   # y ajusta rutas si hace falta
+```
+
+Notas:
+- En Fedora el binario es `python3`, no `python`: spo lo resuelve solo
+  (`spotify.python_executable`, con fallback `python3 → python → py`),
+  pero el `.venv` se crea con `python3 -m venv`.
+- `config.json` es local de cada máquina (está en `.gitignore`): no se
+  commitea. Parte de `config.example.json`.
+- `pnpm install` regenera `pnpm-lock.yaml` (que hoy no incluye
+  `express`/`archiver`): tras instalar en Fedora, commitea el lock
+  resultante.
+
+### Instalación en Windows
+
+```powershell
+py -m venv .venv
+.venv\Scripts\activate
+py -m pip install -r requirements.txt
+pnpm install
+copy config.example.json config.json
+```
+
+El ejecutable de Python se resuelve solo (`py` es el último fallback).
+Node.js 22.13+ se descarga desde nodejs.org.
 
 ## Uso
 
@@ -66,7 +101,10 @@ Los valores importantes:
 - `spotify.sync_metadata`: `false` por defecto. Si es `true`, corre `spotdl meta` por archivo (20 s c/u). Tras 3 timeouts seguidos, el sync se deshabilita 7 días (ver `logs/meta-sync-failures.json`).
 - `spotify.yt_dlp_args`: argumentos extra para yt-dlp (cookies, fragmentos, etc.).
 - `deezer.enabled`: `false` por defecto. Ver "Deezer".
+- `spotify.python_executable`: qué Python usar (`"python"` por defecto; en Fedora suele ser `python3`, se resuelve solo con fallback `python3 → python → py`).
 - `paths.music` / `paths.log`: dónde van la música y los logs/estado.
+
+`config.json` no se commitea (está en `.gitignore`): copia `config.example.json` como punto de partida. El ARL de Deezer **no** va en `config.json`: usa la variable de entorno `CLAVE_ARL`.
 
 ### Concurrencia real
 
@@ -160,7 +198,7 @@ Para activarlo: `deezer.enabled=true` en `config.json` y `CLAVE_ARL` en el `.env
 pnpm test   # node:test + node:assert, sin dependencias nuevas
 ```
 
-Hay 152 tests: scoring de candidatos (anti-mix **y autoridad del uploader**, con los casos reales de la corrida del 2026-11-09: Clandestino, La Temperatura, El Perdedor…), re-etiquetado de metadatos con mutagen (opus/mp3), `SpotifyUrl`, `classifyYtDlpFailure` y TTL de la blacklist, `deepMerge`, `sanitizeFileName`, scoring y verificación de Deezer, y la cola con `AbortSignal` (el timeout mata al hijo de verdad). La API web suma: ciclo crear → SSE → ZIP, `stripEmojis` (terminal cero emojis), seguridad (rate-limit, allowlist de URLs, validación de job id, headers, traversal, ZIP saneado) y proxy del servidor (resolución env/config, health-check, línea emitida por job). El script manual de Deezer sigue en `pnpm test-deezer` (requiere `CLAVE_ARL` real y descarga de verdad).
+Hay 156 tests: scoring de candidatos (anti-mix **y autoridad del uploader**, con los casos reales de la corrida del 2026-11-09: Clandestino, La Temperatura, El Perdedor…), re-etiquetado de metadatos con mutagen (opus/mp3), `SpotifyUrl`, `classifyYtDlpFailure` y TTL de la blacklist, `deepMerge`, `sanitizeFileName`, scoring y verificación de Deezer, la cola con `AbortSignal` (el timeout mata al hijo de verdad), y resolución del ejecutable de Python (`python3 → python → py` con fallback y error claro). La API web suma: ciclo crear → SSE → ZIP, `stripEmojis` (terminal cero emojis), seguridad (rate-limit, allowlist de URLs, validación de job id, headers, traversal, ZIP saneado) y proxy del servidor (resolución env/config, health-check, línea emitida por job). El script manual de Deezer sigue en `pnpm test-deezer` (requiere `CLAVE_ARL` real y descarga de verdad).
 
 Para que los tests existan, la config ya no se instancia al importar: `Config` se crea en `src/index.js` y se inyecta en `run()`. Los módulos puros no arrastran `config.json`.
 

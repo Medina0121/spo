@@ -6,6 +6,9 @@ node_modules/
 .env.*
 !.env.example
 
+# Config local (cada máquina tiene la suya; plantilla: config.example.json)
+config.json
+
 # Logs
 *.log
 
