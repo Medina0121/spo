@@ -72,7 +72,9 @@ const DEFAULTS = {
   deezer: {
     enabled: false,
     arl: "",
-    quality: 1,
+    // [#FASE3] Default 3 (MP3_320): 1 (MP3_128) es peor que el opus
+    // que ya se descarga; 9 (FLAC) exige HiFi de pago.
+    quality: 3,
   },
   logging: { level: "info", file: "spotify-dl.log" },
   paths: { music: "~/Music/Spotify", log: "~/Music/Spotify/logs" },
@@ -111,6 +113,12 @@ export class Config {
     if (env.SPOTIFY_PROXY_URL) {
       this.#config.spotify.proxy.enabled = true;
       this.#config.spotify.proxy.url = env.SPOTIFY_PROXY_URL;
+      // [#FASE3-M11] Con proxy activo pero sin providers, la
+      // lista quedaba vacía y ningún proveedor usaba el proxy.
+      // Por defecto, QQMusic (el único que lo necesita).
+      const providers = this.#config.spotify.proxy.providers;
+      if (!providers || providers.length === 0)
+        this.#config.spotify.proxy.providers = ["qqmusic"];
     }
     if (env.LOG_LEVEL) this.#config.logging.level = env.LOG_LEVEL;
     if (env.CLAVE_ARL) this.#config.deezer.arl = env.CLAVE_ARL;
@@ -196,7 +204,7 @@ export class Config {
       Number.isFinite(t) && t >= 1 ? Math.floor(t) : 4;
 
     const q = Number(this.#config.deezer.quality);
-    this.#config.deezer.quality = [1, 3, 9].includes(q) ? q : 1;
+    this.#config.deezer.quality = [1, 3, 9].includes(q) ? q : 3;
 
     const ltm = Number(this.#config.spotify.lyrics_timeout_ms);
     this.#config.spotify.lyrics_timeout_ms =

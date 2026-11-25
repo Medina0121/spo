@@ -21,7 +21,7 @@ import YtDlpFallback, {
   scoreCandidate,
   candidateRejectionReason,
 } from "./spotify/YtDlpFallback.js";
-import LyricsFetcher from "./utils/LyricsFetcher.js";
+import LyricsFetcher, { validateLrc } from "./utils/LyricsFetcher.js";
 import KnownFailedUrls, {
   classifyYtDlpFailure,
 } from "./utils/KnownFailedUrls.js";
@@ -47,6 +47,63 @@ import { effectiveQuality } from "./deezer/scoring.js";
 let config = getConfig();
 
 const EMPTY_STATS = () => ({ downloaded: [], skipped: [], failed: [] });
+
+// [#FASE3-A7/M1] Meta completa de Spotify para re-etiquetado: antes
+// solo viajaban album/date/track/cover; ISRC, albumartist, disco,
+// género y compositor se perdían aunque el .spotdl sí los trae.
+const metaFromTrack = (track) => {
+  const genres = (track.genres ?? []).filter((g) => g && String(g).trim());
+  return {
+    artist: track.artist || track.artists?.join(", ") || "",
+    artists: track.artists || (track.artist ? [track.artist] : []),
+    title: track.name,
+    duration: track.duration || null,
+    album: track.album_name || null,
+    date: track.date || null,
+    trackNumber: track.track_number || null,
+    coverUrl: track.cover_url || null,
+    isrc: track.isrc || null,
+    albumArtist: track.album_artist || null,
+    discNumber: track.disc_number || null,
+    discTotal: track.disc_count || null,
+    trackTotal: track.tracks_count || null,
+    genre: genres[0] || null,
+    composer: track.composer || track.composers?.join(", ") || null,
+  };
+};
+
+// [#FASE3-M10] "kept" en retag.py significa "se conservó la portada
+// que traía el archivo": en el flujo de descarga esa portada solo
+// puede ser la miniatura de YouTube que embebió yt-dlp. En el reporte
+// se distingue de la portada de Spotify.
+const recordCover = (coverMap, filePath, cover) => {
+  if (!filePath || !cover) return;
+  coverMap.set(
+    path.basename(filePath),
+    cover === "kept" ? "kept-youtube-thumbnail" : cover,
+  );
+};
+
+// [#FASE3-A7] La letra llega DESPUÉS del re-etiquetado inicial (se
+// descarga tras el audio), así que se incrusta con una segunda pasada
+// de retag solo cuando hay letra. coverUrl: null para no re-descargar
+// la portada: la primera pasada ya la embebió y retag la conserva.
+const embedLyricsInTags = (filePath, track, lyricsResult, fallback) => {
+  if (!lyricsResult?.path || !track || !filePath) return;
+  let lyricsText = null;
+  try {
+    lyricsText = fs.readFileSync(lyricsResult.path, "utf8");
+  } catch {
+    return;
+  }
+  if (!lyricsText?.trim()) return;
+  fallback.retagAudio(filePath, {
+    ...metaFromTrack(track),
+    coverUrl: null,
+    lyrics: lyricsText,
+    lyricsSynced: !lyricsResult.plain,
+  });
+};
 
 // [#FIX-QUEUE-TIMEOUT] Timeout explícito para las tareas de la fase de
 // descarga. Antes usábamos el default de DownloadQueue (20 min), pero
@@ -306,6 +363,8 @@ async function urlFallbackPhase(
     lyricsFetcher,
     recoveredFiles,
     lyricsMap,
+    coverMap,
+    plainLyricsMap,
     knownFailedUrls,
     onProgress,
   },
@@ -436,20 +495,11 @@ async function urlFallbackPhase(
         // (nombre y tags del video). Si se identificó la pista de
         // Spotify, re-etiquetar con sus datos.
         if (matchedTrack) {
-          fallback.retagAudio(finalFile, {
-            artist:
-              matchedTrack.artist ||
-              matchedTrack.artists?.join(", ") ||
-              "",
-            artists:
-              matchedTrack.artists ||
-              (matchedTrack.artist ? [matchedTrack.artist] : []),
-            title: matchedTrack.name,
-            album: matchedTrack.album_name || null,
-            date: matchedTrack.date || null,
-            trackNumber: matchedTrack.track_number || null,
-            coverUrl: matchedTrack.cover_url || null,
-          });
+          const retagResult = fallback.retagAudio(
+            finalFile,
+            metaFromTrack(matchedTrack),
+          );
+          recordCover(coverMap, finalFile, retagResult?.cover);
         }
 
         const attachResult = await attachLyrics({
@@ -461,7 +511,12 @@ async function urlFallbackPhase(
           splitArtistTitle,
         });
         if (attachResult?.provider) {
-          lyricsMap.set(path.basename(finalFile), attachResult.provider);
+          if (attachResult.plain) {
+            plainLyricsMap.set(path.basename(finalFile), attachResult.provider);
+          } else {
+            lyricsMap.set(path.basename(finalFile), attachResult.provider);
+          }
+          embedLyricsInTags(finalFile, matchedTrack, attachResult, fallback);
         }
         if (matchedTrack) {
           emit({
@@ -508,7 +563,7 @@ async function urlFallbackPhase(
 // ─────────────────────────────────────────────
 async function searchFallbackPhase(
   missingTracks,
-  { fallback, destination, lyricsFetcher, recoveredFiles, lyricsMap, onProgress },
+  { fallback, destination, lyricsFetcher, recoveredFiles, lyricsMap, coverMap, plainLyricsMap, onProgress },
 ) {
   const emit = createProgressEmitter(onProgress);
   let recoveredBySearch = 0;
@@ -545,21 +600,12 @@ async function searchFallbackPhase(
         // corto y requerían rename posterior, generando thumbnails
         // huérfanos y ruido en el log. Con `artists` presente, el
         // archivo nace directamente como "A, B, C - Title.ext".
+        // [#FIX2-METADATA] Meta completa de Spotify: viaja hasta el
+        // re-etiquetado (YtDlpFallback#runOnce).
         const result = await fallback.searchAndDownload(
           fullName,
           destination,
-          {
-            artist: track.artist || track.artists?.join(", ") || "",
-            artists: track.artists || (track.artist ? [track.artist] : []),
-            title: track.name,
-            duration: track.duration || null,
-            // [#FIX2-METADATA] Álbum/fecha/track/portada de Spotify:
-            // viajan hasta el re-etiquetado (YtDlpFallback#runOnce).
-            album: track.album_name || null,
-            date: track.date || null,
-            trackNumber: track.track_number || null,
-            coverUrl: track.cover_url || null,
-          },
+          metaFromTrack(track),
           signal,
         );
 
@@ -583,7 +629,7 @@ async function searchFallbackPhase(
         // [#WEB-PROGRESS] La autoridad del elegido viaja al evento de
         // pista: sin ella, sourceFromAuthority(undefined) = "unknown"
         // aunque el video fuera del canal oficial.
-        return { fullName, ok: true, track, file: result.file, authority: result.authority };
+        return { fullName, ok: true, track, file: result.file, authority: result.authority, cover: result.cover ?? null };
       } catch (err) {
         return { fullName, ok: false, track, error: err.message };
       }
@@ -603,13 +649,19 @@ async function searchFallbackPhase(
           r.value.file ?? `${artist} - ${title}`,
           path.extname(r.value.file ?? ""),
         );
+        recordCover(coverMap, r.value.file, r.value.cover);
         const attachResult = await lyricsFetcher
           .saveLrc(artist, title, destination, base, {
             duration: r.value.track?.duration,
           })
           .catch(() => ({ provider: null, path: null }));
         if (attachResult?.provider && r.value.file) {
-          lyricsMap.set(path.basename(r.value.file), attachResult.provider);
+          if (attachResult.plain) {
+            plainLyricsMap.set(path.basename(r.value.file), attachResult.provider);
+          } else {
+            lyricsMap.set(path.basename(r.value.file), attachResult.provider);
+          }
+          embedLyricsInTags(r.value.file, r.value.track, attachResult, fallback);
           lyricsOk = true;
         }
       }
@@ -678,7 +730,7 @@ async function deezerUpgradePhase(
 
   // [#FIX-DEEZER-FREE] Calidad efectiva: FLAC (9) exige HiFi de
   // pago, así que nunca es la ruta. Ver src/deezer/scoring.js.
-  const quality = effectiveQuality(config.get("deezer.quality", 1));
+  const quality = effectiveQuality(config.get("deezer.quality", 3));
   const qualityName =
     { 1: "MP3_128", 3: "MP3_320", 9: "FLAC" }[quality] ?? quality;
   logger.info(`🎧 Upgrade de calidad con Deezer (${qualityName})...`);
@@ -813,14 +865,32 @@ async function deezerUpgradePhase(
 // ─────────────────────────────────────────────
 async function lyricsPhase(
   allTracks,
-  { destination, lyricsFetcher, lyricsMap, concurrency = 3, onProgress },
+  { destination, lyricsFetcher, lyricsMap, plainLyricsMap, fallback, concurrency = 3, onProgress },
 ) {
   const emit = createProgressEmitter(onProgress);
   const allFiles = listAudioFiles(destination);
   const pending = [];
   for (const file of allFiles) {
     const lrcPath = path.join(destination, file.replace(/\.[^.]+$/, ".lrc"));
-    if (!fs.existsSync(lrcPath)) pending.push(file);
+    if (!fs.existsSync(lrcPath)) {
+      pending.push(file);
+      continue;
+    }
+    // [#FASE3-A5] Un .lrc inválido en disco bloqueaba el reintento
+    // para siempre (el archivo "tenía letra" aunque fuera basura).
+    // Se revalida y, si no pasa, se vuelve a intentar.
+    const matched = allTracks.find((t) => trackMatchesFile(t, file));
+    let lrcText = "";
+    try {
+      lrcText = fs.readFileSync(lrcPath, "utf8");
+    } catch {
+      pending.push(file);
+      continue;
+    }
+    if (!validateLrc(lrcText, matched?.duration ?? null).ok) {
+      logger.info(`  ↻ .lrc inválido, reintentando letra: ${file}`);
+      pending.push(file);
+    }
   }
 
   if (pending.length === 0) {
@@ -848,14 +918,30 @@ async function lyricsPhase(
         destination,
         splitArtistTitle,
       });
-      return { file, provider: attachResult?.provider ?? null };
+      return {
+        file,
+        provider: attachResult?.provider ?? null,
+        plain: attachResult?.plain ?? false,
+        lyricsPath: attachResult?.path ?? null,
+      };
     }),
   );
 
   const results = await Promise.allSettled(tasks);
   for (const r of results) {
     if (r.status === "fulfilled" && r.value.provider) {
-      lyricsMap.set(r.value.file, r.value.provider);
+      if (r.value.plain) {
+        plainLyricsMap.set(r.value.file, r.value.provider);
+      } else {
+        lyricsMap.set(r.value.file, r.value.provider);
+      }
+      const matched = allTracks.find((t) => trackMatchesFile(t, r.value.file));
+      embedLyricsInTags(
+        path.join(destination, r.value.file),
+        matched,
+        { path: r.value.lyricsPath, plain: r.value.plain },
+        fallback,
+      );
     }
   }
 }
@@ -1109,6 +1195,24 @@ export async function run(
   );
   ensureSpotdl(pythonExecutable);
 
+  // [#FASE3-A18] Chequeo de mutagen al arrancar: sin él no hay
+  // re-etiquetado (los tags quedan con los del video de YouTube).
+  // El run sigue, pero el reporte lo dice explícitamente (no un
+  // warn-once por instancia que se pierde en el log).
+  const mutagenCheck = spawnSync(
+    pythonExecutable,
+    ["-c", "import mutagen"],
+    { timeout: 10_000, stdio: "ignore" },
+  );
+  const mutagenAvailable = mutagenCheck.status === 0;
+  if (!mutagenAvailable) {
+    logger.warn(
+      "  ⚠️ mutagen NO disponible en Python: las descargas no se re-etiquetarán " +
+        "con los metadatos de Spotify (los tags quedarán con los del video). " +
+        "Instalalo con `pip install mutagen` (viene con spotdl/yt-dlp).",
+    );
+  }
+
   // [#FIX-PROXY-HEALTH] Health-check del proxy local de letras antes
   // de arrancar: si no responde, QQMusic fallará en cada petición.
   const proxyCfg = config.get("spotify.proxy", {});
@@ -1212,6 +1316,8 @@ export async function run(
   }
 
   const lyricsMap = new Map();
+  const coverMap = new Map();
+  const plainLyricsMap = new Map();
 
   // Fase 1: descarga principal (con las URLs ya validadas)
   emit({ type: "phase", name: "download" });
@@ -1239,6 +1345,8 @@ export async function run(
       lyricsFetcher,
       recoveredFiles,
       lyricsMap,
+      coverMap,
+      plainLyricsMap,
       knownFailedUrls,
       onProgress: emit,
     });
@@ -1251,7 +1359,7 @@ export async function run(
   emit({ type: "phase", name: "search-fallback" });
   const { recoveredBySearch, stillNotFoundTracks } = await searchFallbackPhase(
     missingTracks,
-    { fallback, destination, lyricsFetcher, recoveredFiles, lyricsMap, onProgress: emit },
+    { fallback, destination, lyricsFetcher, recoveredFiles, lyricsMap, coverMap, plainLyricsMap, onProgress: emit },
   );
 
   // Fase 5: upgrade de calidad con Deezer
@@ -1268,6 +1376,8 @@ export async function run(
     destination,
     lyricsFetcher,
     lyricsMap,
+    plainLyricsMap,
+    fallback,
     concurrency: 3,
     onProgress: emit,
   });
@@ -1445,6 +1555,12 @@ export async function run(
       // [#NEW-LYRICS-PROVIDERS] Ahora refleja "archivos con .lrc en disco"
       // (snapshot post-run), no "letras descargadas este run".
       lyricsWithProvider: lyricsSnapshot.count,
+      // [#FASE3-M9] Letras planas (sin sincronizar): no cuentan como
+      // .lrc y van en su propio mapa (plainLyricsByFile).
+      plainLyrics: plainLyricsMap.size,
+      // [#FASE3-A18] Si mutagen falta, el reporte lo dice: el run
+      // siguió, pero sin re-etiquetado.
+      mutagenAvailable,
       // [#NEW-SPOTDL-SKIP] Marca explícita para que quien lea el JSON
       // entienda por qué `downloaded=0` y `recoveredBySearch` es alto.
       spotdlDownloadSkipped: !useSpotdlDownload,
@@ -1460,6 +1576,11 @@ export async function run(
     stillNotFoundTracks,
     // [#NEW-LYRICS-PROVIDERS] Snapshot completo (run actual + persistidos).
     lyricsByFile: lyricsSnapshot.snapshot,
+    // [#FASE3-M9] Letras planas por archivo (basename -> proveedor).
+    plainLyricsByFile: Object.fromEntries(plainLyricsMap),
+    // [#FASE3-M10] Estado de la portada por archivo: "spotify",
+    // "kept-youtube-thumbnail" o "none".
+    coverByFile: Object.fromEntries(coverMap),
     missingTracks: finalMissingTracks.map((t) => ({
       name: t.name,
       artists: t.artists,

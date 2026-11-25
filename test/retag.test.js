@@ -24,7 +24,7 @@ const HELPER = `import base64, json, sys
 from mutagen.oggopus import OggOpus
 from mutagen.mp3 import MP3
 from mutagen.id3 import ID3, APIC, TIT2, TPE1, TALB, TDRC, TRCK, COMM
-from mutagen.flac import Picture
+from mutagen.flac import FLAC, Picture
 
 def junk_opus(path):
     f = OggOpus(path)
@@ -43,6 +43,21 @@ def junk_opus(path):
     f["metadata_block_picture"] = [base64.b64encode(pic.write()).decode("ascii")]
     f.save()
 
+def junk_flac(path):
+    f = FLAC(path)
+    f["title"] = ["Clandestino (Letra)"]
+    f["artist"] = ["GOD LYRICS"]
+    f["description"] = ["Follow God Lyrics"]
+    pic = Picture()
+    pic.data = b"\\xff\\xd8\\xff\\xe0" + b"x" * 100
+    pic.type = 3
+    pic.mime = "image/jpeg"
+    pic.width = 1
+    pic.height = 1
+    pic.depth = 24
+    f.add_picture(pic)
+    f.save()
+
 def junk_mp3(path):
     f = MP3(path, ID3=ID3)
     try:
@@ -58,7 +73,12 @@ def junk_mp3(path):
 
 def dump(path):
     out = {"tags": {}, "picture": False}
-    if path.endswith(".opus"):
+    if path.endswith(".flac"):
+        f = FLAC(path)
+        for k, v in f.items():
+            out["tags"][k] = v
+        out["picture"] = len(f.pictures) > 0
+    elif path.endswith(".opus"):
         f = OggOpus(path)
         for k, v in f.items():
             out["tags"][k] = "<picture>" if k == "metadata_block_picture" else v
@@ -71,7 +91,7 @@ def dump(path):
     print(json.dumps(out))
 
 cmd, path = sys.argv[1], sys.argv[2]
-{"junk-opus": junk_opus, "junk-mp3": junk_mp3, "dump": dump}[cmd](path)
+{"junk-opus": junk_opus, "junk-flac": junk_flac, "junk-mp3": junk_mp3, "dump": dump}[cmd](path)
 `;
 
 function tmpdir() {
@@ -96,6 +116,28 @@ function makeOpus(dir) {
     spawnSync("python", [helper, "junk-opus", file]).status,
     0,
     "no se pudo ensuciar el opus",
+  );
+  return { file, helper };
+}
+
+function makeFlac(dir) {
+  const file = path.join(dir, "test.flac");
+  const r = spawnSync(
+    "ffmpeg",
+    [
+      "-y", "-v", "error",
+      "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+      "-t", "0.5", "-c:a", "flac", file,
+    ],
+    { stdio: "pipe" },
+  );
+  assert.equal(r.status, 0, "ffmpeg no pudo crear el flac");
+  const helper = path.join(dir, "helper.py");
+  if (!fs.existsSync(helper)) fs.writeFileSync(helper, HELPER);
+  assert.equal(
+    spawnSync("python", [helper, "junk-flac", file]).status,
+    0,
+    "no se pudo ensuciar el flac",
   );
   return { file, helper };
 }
@@ -154,7 +196,9 @@ describe("retagAudioFile (opus)", { skip: !HAS_FFMPEG || !HAS_MUTAGEN }, () => {
       assert.equal(res.cover, "kept");
 
       const after = dump(file, helper);
-      assert.deepEqual(after.tags.artist, ["Shakira, Maluma"]);
+      // [#FASE3-A7] Vorbis permite multi-valor: los artistas ya no se
+      // aplanan a "Shakira, Maluma" en un solo string.
+      assert.deepEqual(after.tags.artist, ["Shakira", "Maluma"]);
       assert.deepEqual(after.tags.title, ["Clandestino"]);
       assert.deepEqual(after.tags.album, ["Clandestino"]);
       assert.deepEqual(after.tags.date, ["2018-06-08"]);
@@ -217,8 +261,87 @@ describe("retagAudioFile (mp3)", { skip: !HAS_FFMPEG || !HAS_MUTAGEN }, () => {
       assert.equal(res.ok, true);
       const after = dump(file, helper);
       assert.ok(after.tags.TIT2.includes("Clandestino"));
-      assert.ok(after.tags.TPE1.includes("Shakira, Maluma"));
+      assert.ok(after.tags.TPE1.includes("Shakira"));
+      assert.ok(after.tags.TPE1.includes("Maluma"));
       assert.equal(after.picture, true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("retagAudioFile (flac)", { skip: !HAS_FFMPEG || !HAS_MUTAGEN }, () => {
+  it("re-etiqueta un flac con los datos de Spotify, conservando la portada", () => {
+    const dir = tmpdir();
+    try {
+      const { file, helper } = makeFlac(dir);
+      const before = dump(file, helper);
+      assert.deepEqual(before.tags.artist, ["GOD LYRICS"]);
+      assert.equal(before.picture, true);
+
+      const res = retagAudioFile(file, {
+        ...META,
+        isrc: "USSM11800001",
+        albumArtist: "Shakira",
+        discNumber: 1,
+        discTotal: 1,
+        trackTotal: 12,
+        genre: "Pop",
+        composer: "S. Mebarak",
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.cover, "kept");
+      // [#FASE3-A6] La re-lectura confirma lo que quedó en disco.
+      assert.equal(res.verified, true);
+      assert.equal(res.tags_read.isrc, "USSM11800001");
+
+      const after = dump(file, helper);
+      assert.deepEqual(after.tags.artist, ["Shakira", "Maluma"]);
+      assert.deepEqual(after.tags.title, ["Clandestino"]);
+      assert.deepEqual(after.tags.isrc, ["USSM11800001"]);
+      assert.deepEqual(after.tags.albumartist, ["Shakira"]);
+      assert.deepEqual(after.tags.discnumber, ["1/1"]);
+      assert.deepEqual(after.tags.tracknumber, ["1/12"]);
+      assert.deepEqual(after.tags.genre, ["Pop"]);
+      assert.deepEqual(after.tags.composer, ["S. Mebarak"]);
+      assert.ok(!("description" in after.tags));
+      assert.equal(after.picture, true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("retagAudioFile (tags extendidos)", { skip: !HAS_FFMPEG || !HAS_MUTAGEN }, () => {
+  it("escribe ISRC, albumartist, disco, género, compositor y letra en opus, y verifica por re-lectura", () => {
+    const dir = tmpdir();
+    try {
+      const { file, helper } = makeOpus(dir);
+      const res = retagAudioFile(file, {
+        ...META,
+        isrc: "USSM11800001",
+        albumArtist: "Shakira",
+        discNumber: 2,
+        discTotal: 2,
+        trackTotal: 12,
+        genre: "Reggaeton",
+        composer: "S. Mebarak",
+        lyrics: "[00:01.00]Clandestino",
+        lyricsSynced: true,
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.verified, true);
+      assert.equal(res.tags_read.isrc, "USSM11800001");
+      assert.equal(res.tags_read.albumartist, "Shakira");
+
+      const after = dump(file, helper);
+      assert.deepEqual(after.tags.isrc, ["USSM11800001"]);
+      assert.deepEqual(after.tags.albumartist, ["Shakira"]);
+      assert.deepEqual(after.tags.discnumber, ["2/2"]);
+      assert.deepEqual(after.tags.tracknumber, ["1/12"]);
+      assert.deepEqual(after.tags.genre, ["Reggaeton"]);
+      assert.deepEqual(after.tags.composer, ["S. Mebarak"]);
+      assert.deepEqual(after.tags.lyrics, ["[00:01.00]Clandestino"]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

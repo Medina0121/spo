@@ -149,6 +149,85 @@ class CircuitBreaker {
 const TRANSIENT_ERROR_RE =
   /timeout|ECONNRESET|ENOTFOUND|ETIMEDOUT|socket hang up|aborted/i;
 
+// [#FASE3-C4/A5] Funciones puras, exportadas para testearlas sin red.
+
+// Normaliza texto para comparar canciones: minúsculas, sin acentos,
+// sin puntuación. Misma idea que normalizeForMatch de YtDlpFallback.
+export const normalizeLyricsIdentity = (text) =>
+  String(text ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9 ]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+// ¿La letra candidata es de la canción pedida? Título por cobertura
+// de palabras (como scoreCandidate), artista por inclusión y duración
+// ±5 s cuando se conoce en ambos lados. Devuelve el detalle para
+// poder registrar el motivo del descarte.
+export const matchLyricsCandidate = (candidate, { title, artist, duration } = {}) => {
+  const targetTitle = normalizeLyricsIdentity(title);
+  const targetArtist = normalizeLyricsIdentity(artist);
+  const candTitle = normalizeLyricsIdentity(candidate?.title);
+  const candArtist = normalizeLyricsIdentity(
+    Array.isArray(candidate?.artist)
+      ? candidate.artist.join(" ")
+      : candidate?.artist,
+  );
+  const words = targetTitle.split(" ").filter((w) => w.length > 2);
+  const hits = words.filter((w) => candTitle.includes(w)).length;
+  const coverage = words.length ? hits / words.length : 0;
+  const artistOk =
+    !targetArtist ||
+    !candArtist ||
+    candArtist.includes(targetArtist) ||
+    targetArtist.includes(candArtist);
+  const candDuration = candidate?.duration ?? null;
+  const durationOk =
+    duration == null ||
+    candDuration == null ||
+    Math.abs(candDuration - duration) <= 5;
+  return {
+    ok: coverage >= 0.5 && artistOk && durationOk,
+    coverage,
+    artistOk,
+    durationOk,
+  };
+};
+
+// [#FASE3-A5] Valida un .lrc: ≥3 líneas con timestamp [mm:ss.xx],
+// timestamps estrictamente crecientes y último timestamp ≤ duración
+// + 15 s (cuando se conoce la duración). Un .lrc plano o roto no es
+// una letra sincronizada: se descarta y se prueba otro proveedor.
+export const LRC_TIMESTAMP_RE = /^\[(\d{2}):(\d{2})(?:\.(\d{2,3}))?\]/;
+export const MIN_LRC_LINES = 3;
+export const LRC_LAST_TIMESTAMP_TOLERANCE_S = 15;
+
+export const validateLrc = (text, duration = null) => {
+  const lines = String(text ?? "").split(/\r?\n/);
+  const stamps = [];
+  for (const line of lines) {
+    const m = line.match(LRC_TIMESTAMP_RE);
+    if (!m) continue;
+    const seconds =
+      Number(m[1]) * 60 +
+      Number(m[2]) +
+      (m[3] ? Number(m[3]) / (m[3].length === 3 ? 1000 : 100) : 0);
+    stamps.push(seconds);
+  }
+  if (stamps.length < MIN_LRC_LINES)
+    return { ok: false, reason: `solo ${stamps.length} líneas con timestamp (mínimo ${MIN_LRC_LINES})`, lines: stamps.length, lastTimestamp: stamps.at(-1) ?? null };
+  for (let i = 1; i < stamps.length; i++) {
+    if (stamps[i] <= stamps[i - 1])
+      return { ok: false, reason: "timestamps no crecientes", lines: stamps.length, lastTimestamp: stamps.at(-1) };
+  }
+  const last = stamps.at(-1);
+  if (duration != null && last > duration + LRC_LAST_TIMESTAMP_TOLERANCE_S)
+    return { ok: false, reason: `último timestamp ${last.toFixed(2)}s > duración ${duration}s + 15s`, lines: stamps.length, lastTimestamp: last };
+  return { ok: true, reason: null, lines: stamps.length, lastTimestamp: last };
+};
+
 export default class LyricsFetcher {
   #logger;
   #config;
@@ -265,7 +344,8 @@ export default class LyricsFetcher {
     ]);
 
     const errors = [];
-    let winner = null;
+    let winner = null; // { provider, text, synced }
+    let plainFallback = null; // letra plana guardada solo si no hay sincronizada
 
     for (const provider of providers) {
       const cb = this.#getBreaker(provider);
@@ -276,30 +356,51 @@ export default class LyricsFetcher {
       }
 
       try {
-        let lrc = null;
+        let result = null;
         switch (provider) {
           case "qqmusic":
-            lrc = await this.fetchQQMusic(title, artist);
+            result = await this.fetchQQMusic(title, artist, duration);
             break;
           case "lrclib":
-            lrc = await this.fetchLrc(artist, title, duration);
+            result = await this.fetchLrc(artist, title, duration);
             break;
           case "netease":
-            lrc = await this.fetchNetease(title, artist);
+            result = await this.fetchNetease(title, artist, duration);
             break;
           default:
             errors.push(`${provider}: proveedor desconocido`);
             continue;
         }
 
-        if (lrc && String(lrc).trim().length > 0) {
-          cb.recordSuccess();
-          winner = { provider, lrc: String(lrc) };
-          break;
+        const text = result?.text ? String(result.text) : "";
+        if (!text.trim()) {
+          cb.recordEmptyResult();
+          errors.push(`${provider}: sin resultado`);
+          continue;
         }
 
-        cb.recordEmptyResult();
-        errors.push(`${provider}: sin resultado`);
+        // [#FASE3-M9] Letra plana: no es .lrc. Se guarda como fallback
+        // explícito y se sigue buscando una sincronizada en el resto de
+        // proveedores antes de conformarse con ella.
+        if (!result.synced) {
+          if (!plainFallback) plainFallback = { provider, text };
+          cb.recordSuccess();
+          errors.push(`${provider}: solo letra plana`);
+          continue;
+        }
+
+        // [#FASE3-A5] La letra "sincronizada" se valida antes de
+        // escribirla: un .lrc roto no debe quedar en disco como válido.
+        const check = validateLrc(text, duration);
+        if (!check.ok) {
+          cb.recordEmptyResult();
+          errors.push(`${provider}: letra inválida (${check.reason})`);
+          continue;
+        }
+
+        cb.recordSuccess();
+        winner = { provider, text, synced: true };
+        break;
       } catch (err) {
         cb.recordHardFailure(err.message);
         errors.push(`${provider}: ${String(err.message).split("\n")[0]}`);
@@ -308,21 +409,30 @@ export default class LyricsFetcher {
 
     if (winner) {
       const lrcPath = path.join(outputDir, `${audioBasename}.lrc`);
-      fs.writeFileSync(lrcPath, winner.lrc, "utf8");
+      fs.writeFileSync(lrcPath, winner.text, "utf8");
       this.#logger.info(`  📝 Letra (${winner.provider}): ${lrcPath}`);
-      return { provider: winner.provider, path: lrcPath };
+      return { provider: winner.provider, path: lrcPath, plain: false };
+    }
+
+    if (plainFallback) {
+      const txtPath = path.join(outputDir, `${audioBasename}.lyrics.txt`);
+      fs.writeFileSync(txtPath, plainFallback.text, "utf8");
+      this.#logger.info(
+        `  📝 Letra plana (${plainFallback.provider}, sin sincronizar): ${txtPath}`,
+      );
+      return { provider: plainFallback.provider, path: txtPath, plain: true };
     }
 
     this.#logger.warn(
       `  ⚠️ Sin letra para "${artist} - ${title}": ${errors.join(" | ")}`,
     );
-    return { provider: null, path: null };
+    return { provider: null, path: null, plain: false };
   }
 
   // ─────────────────────────────────────────────────────────────
   // QQMusic
   // ─────────────────────────────────────────────────────────────
-  async fetchQQMusic(title, artist) {
+  async fetchQQMusic(title, artist, duration = null) {
     const headers = {
       Referer: "https://y.qq.com/",
       Origin: "https://y.qq.com",
@@ -343,27 +453,48 @@ export default class LyricsFetcher {
     const searchData = await searchRes.json();
     if (searchData?.code !== 0) throw new Error(`API code=${searchData?.code}`);
 
-    const song = searchData?.data?.song?.itemlist?.[0];
-    if (!song?.mid) return null;
+    // [#FASE3-C4] Antes solo se probaba itemlist[0]: si era otra canción
+    // (cover, homónimo), la letra era de la canción equivocada. Ahora se
+    // verifican los 3 primeros candidatos y se descarta el que no cuadre.
+    const items = searchData?.data?.song?.itemlist?.slice(0, 3) ?? [];
+    for (const song of items) {
+      if (!song?.mid) continue;
+      const singer =
+        song.singer?.[0]?.name ?? (typeof song.singer === "string" ? song.singer : "");
+      if (song.name || singer) {
+        const match = matchLyricsCandidate(
+          { title: song.name, artist: singer, duration: null },
+          { title, artist, duration },
+        );
+        if (!match.ok) {
+          this.#logger.debug(
+            `  🎵 [qqmusic] candidato descartado: "${song.name}" de ${singer || "?"} (cobertura ${match.coverage.toFixed(2)})`,
+          );
+          continue;
+        }
+      }
 
-    const lyricUrl = `https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=${song.mid}&format=json&nobase64=1`;
-    const lyricRes = await this.#fetchWithTimeout(
-      lyricUrl,
-      { headers },
-      "qqmusic",
-    );
-    if (!lyricRes.ok) throw new Error(`HTTP ${lyricRes.status}`);
+      const lyricUrl = `https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=${song.mid}&format=json&nobase64=1`;
+      const lyricRes = await this.#fetchWithTimeout(
+        lyricUrl,
+        { headers },
+        "qqmusic",
+      );
+      if (!lyricRes.ok) throw new Error(`HTTP ${lyricRes.status}`);
 
-    const lyricData = await lyricRes.json();
-    if (lyricData?.code !== 0) throw new Error(`lyric code=${lyricData?.code}`);
-    if (!lyricData?.lyric) return null;
+      const lyricData = await lyricRes.json();
+      if (lyricData?.code !== 0) throw new Error(`lyric code=${lyricData?.code}`);
+      if (!lyricData?.lyric) return null;
 
-    return lyricData.lyric
-      .replace(/&apos;/g, "'")
-      .replace(/&quot;/g, '"')
-      .replace(/&amp;/g, "&")
-      .replace(/&lt;/g, "<")
-      .replace(/&gt;/g, ">");
+      const text = lyricData.lyric
+        .replace(/&apos;/g, "'")
+        .replace(/&quot;/g, '"')
+        .replace(/&amp;/g, "&")
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">");
+      return { text, synced: validateLrc(text, duration).ok };
+    }
+    return null;
   }
 
   // ─────────────────────────────────────────────────────────────
@@ -383,7 +514,10 @@ export default class LyricsFetcher {
 
       if (exact.ok) {
         const data = await exact.json();
-        if (data.syncedLyrics) return data.syncedLyrics;
+        if (data.syncedLyrics) return { text: data.syncedLyrics, synced: true };
+        // [#FASE3-M9] plainLyrics ya no se ignora: es el fallback
+        // explícito si ningún proveedor trae letra sincronizada.
+        if (data.plainLyrics) return { text: data.plainLyrics, synced: false };
       } else if (exact.status >= 500) {
         throw new Error(`HTTP ${exact.status}`);
       }
@@ -398,13 +532,26 @@ export default class LyricsFetcher {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
     const results = await res.json();
-    return results.find((r) => r.syncedLyrics)?.syncedLyrics || null;
+    // [#FASE3-C4] Antes se tomaba el primer resultado con syncedLyrics
+    // sin verificar que fuera la canción pedida.
+    let plainFallback = null;
+    for (const r of results.slice(0, 3)) {
+      const match = matchLyricsCandidate(
+        { title: r.trackName, artist: r.artistName, duration: r.duration },
+        { title, artist, duration },
+      );
+      if (!match.ok) continue;
+      if (r.syncedLyrics) return { text: r.syncedLyrics, synced: true };
+      if (r.plainLyrics && !plainFallback)
+        plainFallback = { text: r.plainLyrics, synced: false };
+    }
+    return plainFallback;
   }
 
   // ─────────────────────────────────────────────────────────────
   // Netease — WEAPI
   // ─────────────────────────────────────────────────────────────
-  async fetchNetease(title, artist) {
+  async fetchNetease(title, artist, duration = null) {
     const query = `${artist} ${title}`;
     const headers = {
       "User-Agent":
@@ -433,20 +580,42 @@ export default class LyricsFetcher {
     if (searchData?.code !== 200)
       throw new Error(`API code=${searchData?.code}`);
 
-    const song = searchData?.result?.songs?.[0];
-    if (!song?.id) return null;
+    // [#FASE3-C4] Antes solo se probaba songs[0]; ahora se verifican
+    // los 3 primeros y se descarta el que no sea la canción pedida.
+    const songs = searchData?.result?.songs?.slice(0, 3) ?? [];
+    for (const song of songs) {
+      if (!song?.id) continue;
+      const songArtist = song.artists?.map((a) => a.name).join(", ") ?? "";
+      const match = matchLyricsCandidate(
+        {
+          title: song.name,
+          artist: songArtist,
+          duration: song.duration ? song.duration / 1000 : null,
+        },
+        { title, artist, duration },
+      );
+      if (!match.ok) {
+        this.#logger.debug(
+          `  🎵 [netease] candidato descartado: "${song.name}" de ${songArtist || "?"} (cobertura ${match.coverage.toFixed(2)})`,
+        );
+        continue;
+      }
 
-    const lyricBody = weapiEncrypt({ id: song.id, lv: -1, kv: -1, tv: -1 });
-    const lyricRes = await this.#fetchWithTimeout(
-      "https://music.163.com/weapi/song/lyric",
-      { method: "POST", headers, body: lyricBody },
-      "netease",
-    );
-    if (!lyricRes.ok) throw new Error(`HTTP ${lyricRes.status}`);
+      const lyricBody = weapiEncrypt({ id: song.id, lv: -1, kv: -1, tv: -1 });
+      const lyricRes = await this.#fetchWithTimeout(
+        "https://music.163.com/weapi/song/lyric",
+        { method: "POST", headers, body: lyricBody },
+        "netease",
+      );
+      if (!lyricRes.ok) throw new Error(`HTTP ${lyricRes.status}`);
 
-    const lyricData = await lyricRes.json();
-    if (lyricData?.code !== 200) throw new Error(`API code=${lyricData?.code}`);
+      const lyricData = await lyricRes.json();
+      if (lyricData?.code !== 200) throw new Error(`API code=${lyricData?.code}`);
 
-    return lyricData?.lrc?.lyric || null;
+      const text = lyricData?.lrc?.lyric || null;
+      if (!text) return null;
+      return { text, synced: validateLrc(text, duration).ok };
+    }
+    return null;
   }
 }

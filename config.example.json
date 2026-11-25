@@ -44,7 +44,7 @@
   },
   "deezer": {
     "enabled": false,
-    "quality": 1
+    "quality": 3
   },
   "logging": {
     "level": "info"

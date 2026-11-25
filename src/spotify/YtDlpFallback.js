@@ -454,11 +454,14 @@ export function isValidNetscapeCookiesFile(filePath) {
 }
 
 // [#FIX2-METADATA] Re-etiqueta un archivo con los metadatos de Spotify
-// (artist/title/album/date/track + portada) usando src/utils/retag.py
-// (mutagen). Borra los tags del video de YouTube (descripción, género,
-// fecha del video...) y conserva la portada. Si falla (p. ej. sin
-// mutagen), devuelve { ok: false } y el archivo sigue válido: nunca
-// rompe una descarga por el etiquetado.
+// (artist/title/album/date/track + ISRC, albumartist, disco, género,
+// compositor y letra embebida) usando src/utils/retag.py (mutagen).
+// Borra los tags del video de YouTube (descripción, género, fecha del
+// video...) y conserva la portada. Si falla (p. ej. sin mutagen),
+// devuelve { ok: false } y el archivo sigue válido: nunca rompe una
+// descarga por el etiquetado.
+// [#FASE3-A6] retag.py re-lee el archivo tras guardar y devuelve
+// "verified": si la re-lectura no coincide con lo pedido, ok:false.
 export function retagAudioFile(filePath, meta, logger = null, pythonExecutable = null) {
   const artistsLabel =
     meta?.artists?.length > 0
@@ -480,6 +483,19 @@ export function retagAudioFile(filePath, meta, logger = null, pythonExecutable =
   if (meta.date) args.push("--date", String(meta.date));
   if (meta.trackNumber) args.push("--track", String(meta.trackNumber));
   if (meta.coverUrl) args.push("--cover-url", String(meta.coverUrl));
+  if (meta.isrc) args.push("--isrc", String(meta.isrc));
+  if (meta.albumArtist) args.push("--album-artist", String(meta.albumArtist));
+  if (meta.discNumber) args.push("--disc-number", String(meta.discNumber));
+  if (meta.discTotal) args.push("--disc-total", String(meta.discTotal));
+  if (meta.trackTotal) args.push("--track-total", String(meta.trackTotal));
+  if (meta.genre) args.push("--genre", String(meta.genre));
+  if (meta.composer) args.push("--composer", String(meta.composer));
+  if (meta.artists?.length > 0)
+    args.push("--artists", meta.artists.join("|"));
+  if (meta.lyrics) {
+    args.push("--lyrics", String(meta.lyrics));
+    if (meta.lyricsSynced) args.push("--lyrics-synced");
+  }
   // [#FASE1-A11] El ejecutable de Python se resuelve (config + fallback
   // python3 → python → py); si no hay ninguno, el error es claro y no
   // un "python: spawn ENOENT" por pista.
@@ -506,7 +522,15 @@ export function retagAudioFile(filePath, meta, logger = null, pythonExecutable =
       return { ok: false, reason: msg || `exit ${result.status}` };
     }
     try {
-      return { ok: true, ...JSON.parse(result.stdout) };
+      const parsed = JSON.parse(result.stdout);
+      if (parsed.verified === false) {
+        return {
+          ok: false,
+          reason: "re-lectura post-etiquetado no coincide con los tags pedidos",
+          ...parsed,
+        };
+      }
+      return { ok: true, ...parsed };
     } catch {
       return { ok: true };
     }
@@ -1454,8 +1478,11 @@ export default class YtDlpFallback {
     // [#FIX2-METADATA] Re-etiquetar con datos de Spotify (artist/title/
     // album/date/track + portada). Si falla, el archivo sigue válido
     // (con los tags de --embed-metadata) y solo queda un aviso.
+    // [#FASE3-M10] El estado de la portada viaja al orquestador para
+    // el reporte: "kept" aquí es la miniatura de YouTube, no Spotify.
+    let retagResult = null;
     if (meta?.title && (meta?.artist || meta?.artists?.length)) {
-      this.retagAudio(resolved, meta);
+      retagResult = this.retagAudio(resolved, meta);
     }
 
     return {
@@ -1463,6 +1490,8 @@ export default class YtDlpFallback {
       input,
       file: resolved,
       tail: tail.join("\n"),
+      cover: retagResult?.cover ?? null,
+      retagOk: retagResult?.ok ?? null,
       ...result,
     };
   }
@@ -1709,6 +1738,14 @@ export default class YtDlpFallback {
       date: meta.date || null,
       trackNumber: meta.trackNumber || null,
       coverUrl: meta.coverUrl || null,
+      // [#FASE3-A7/M1] ISRC y resto de tags de Spotify.
+      isrc: meta.isrc || null,
+      albumArtist: meta.albumArtist || null,
+      discNumber: meta.discNumber || null,
+      discTotal: meta.discTotal || null,
+      trackTotal: meta.trackTotal || null,
+      genre: meta.genre || null,
+      composer: meta.composer || null,
     };
 
     const queries = [

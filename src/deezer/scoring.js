@@ -56,7 +56,11 @@ export function scoreDeezerResult(result, artist, title, duration = null) {
     const diff = Math.abs(result.duration - duration);
     if (diff <= 2) score += 20;
     else if (diff <= 5) score += 10;
-    else if (diff > 30) score -= 20;
+    // [#FASE3] Duración 6-30 s de diferencia: penalización, no
+    // puntos neutros. Antes una canción distinta con duración
+    // cercana pasaba sin castigo.
+    else if (diff <= 30) score -= 10;
+    else score -= 20;
   }
 
   return { score, artistOk, titleCoverage };
@@ -74,5 +78,7 @@ export function isAcceptableDeezerResult(result, artist, title, duration = null)
     title,
     duration,
   );
-  return artistOk && titleCoverage > 0 && score >= MIN_DEEZER_SCORE;
+  // [#FASE3] Cobertura mínima del título 0.5: antes bastaba una
+  // sola palabra (> 0) y un cover con el mismo artista pasaba.
+  return artistOk && titleCoverage >= 0.5 && score >= MIN_DEEZER_SCORE;
 }

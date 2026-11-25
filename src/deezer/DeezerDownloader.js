@@ -166,9 +166,13 @@ export default class DeezerDownloader {
             };
           }
           this.#logger.debug(
-            `  ⚠️ Deezer: ningún resultado aceptable para "${artist} - ${title}" (mejor score ${best ? Math.round(best.score) : "n/a"}).`,
+            `  ⚠️ Deezer: ningún resultado aceptable para "${artist} - ${title}" (mejor score ${best ? Math.round(best.score) : "n/a"}). Probando siguiente query.`,
           );
-          return null;
+          // [#FASE3] Antes se abandonaba aquí (return null):
+          // si la primera query traía un homónimo, las
+          // demás queries ni se probaban. break sale del loop
+          // de intentos y la siguiente query se intenta.
+          break;
         } catch (err) {
           this.#logger.debug(`  ⚠️ Error buscando en Deezer: ${err.message}`);
           if (attempt === 2) break;
@@ -193,7 +197,7 @@ export default class DeezerDownloader {
 
     // [#29] Forzamos a número; si "quality" venía como string "1", antes
     // QUALITY_MAP[quality] caía al ?? y mostraba el string literal.
-    const requestedQuality = Number(this.#config.get("deezer.quality", 1)) || 1;
+    const requestedQuality = Number(this.#config.get("deezer.quality", 3)) || 3;
     // [#FIX-DEEZER-FREE] FLAC (quality 9) exige Deezer HiFi (de pago).
     // El proyecto es 100% gratis: se baja a MP3_320 con aviso.
     const quality = effectiveQuality(requestedQuality);
@@ -312,7 +316,7 @@ export default class DeezerDownloader {
     // [#FIX-DEEZER-EXT] Extensión según la calidad efectiva (ver
     // downloadById): un FLAC nunca debe nacer como .mp3.
     const quality = effectiveQuality(
-      Number(this.#config.get("deezer.quality", 1)) || 1,
+      Number(this.#config.get("deezer.quality", 3)) || 3,
     );
     const ext = extensionForQuality(quality);
     const expectedFilePath = path.join(
