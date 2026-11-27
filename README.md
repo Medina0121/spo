@@ -100,6 +100,7 @@ Los valores importantes:
 - `spotify.use_spotdl_download`: `false` por defecto. Cuando es `false`, no se invoca `spotdl download` y **todas** las pistas se resuelven vía yt-dlp con búsqueda. Ahorra ~1:30–2 min por run cuando spotdl no aporta nada.
 - `spotify.sync_metadata`: `false` por defecto. Si es `true`, corre `spotdl meta` por archivo (20 s c/u). Tras 3 timeouts seguidos, el sync se deshabilita 7 días (ver `logs/meta-sync-failures.json`).
 - `spotify.yt_dlp_args`: argumentos extra para yt-dlp (cookies, fragmentos, etc.).
+- `spotify.force_ipv4`: `true` por defecto. Pasa `--force-ipv4` a yt-dlp en búsqueda, descarga y probeUrl. En redes con IPv6 roto (Infinitum) sin esto la búsqueda se cuelga 60 s y falla con 0 candidatos; ponlo en `false` solo si tu red tiene IPv6 sano y quieres desactivarlo.
 - `deezer.enabled`: `false` por defecto. Ver "Deezer".
 - `spotify.python_executable`: qué Python usar (`"python"` por defecto; en Fedora suele ser `python3`, se resuelve solo con fallback `python3 → python → py`).
 - `paths.music` / `paths.log`: dónde van la música y los logs/estado.

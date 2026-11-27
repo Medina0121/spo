@@ -35,6 +35,11 @@ const DEFAULTS = {
       cooldown_ms: 5 * 60_000,
     },
     yt_dlp_args: "",
+    // [#FIX-IPV4] Forzar IPv4 en todas las llamadas a yt-dlp
+    // (búsqueda, descarga, probeUrl). En redes con IPv6 roto
+    // (Infinitum) yt-dlp se cuelga 60 s en "Downloading web client
+    // config" y la búsqueda falla con 0 candidatos. true por defecto.
+    force_ipv4: true,
     python_executable: "python",
     cookies_cache_ttl_ms: 6 * 3600 * 1000,
     known_unavailable_urls: [],
@@ -276,6 +281,13 @@ export class Config {
     const rawUsd = this.#config.spotify.use_spotdl_download;
     this.#config.spotify.use_spotdl_download =
       rawUsd === true || rawUsd === "true" || rawUsd === 1 || rawUsd === "1";
+
+    // [#FIX-IPV4] Normalizar flag booleano (mismo patrón que
+    // use_spotdl_download). Solo true/"true"/1/"1" activan
+    // --force-ipv4; cualquier otro valor lo desactiva.
+    const rawF4 = this.#config.spotify.force_ipv4;
+    this.#config.spotify.force_ipv4 =
+      rawF4 === true || rawF4 === "true" || rawF4 === 1 || rawF4 === "1";
   }
 
   get(key, fallback) {

@@ -25,6 +25,7 @@
     "ytdlp_timeout_ms": 300000,
     "cookies_extract_timeout_ms": 60000,
     "yt_dlp_args": "",
+    "force_ipv4": true,
     "cookies_cache_ttl_ms": 21600000,
     "known_unavailable_urls": [],
     "known_failed_urls_ttl_ms": 2592000000,

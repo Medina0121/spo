@@ -698,6 +698,58 @@ export const buildYtDlpFormatSelector = (format) => {
   }
 };
 
+// [#FIX-IPV4] Forzar IPv4 en yt-dlp. En redes con IPv6 roto (Infinitum),
+// yt-dlp se cuelga ~60 s en "Downloading web client config" y la
+// búsqueda falla con 0 candidatos; con --force-ipv4 responde al
+// instante. Configurable con spotify.force_ipv4 (default true): en
+// redes con IPv6 sano el flag no hace falta, pero tampoco estorba.
+// Funciones puras para testearlas, mismo patrón que
+// buildYtDlpFormatSelector.
+export const ipv4Args = (forceIpv4 = true) => {
+  const off =
+    forceIpv4 === false ||
+    forceIpv4 === "false" ||
+    forceIpv4 === 0 ||
+    forceIpv4 === "0";
+  return off ? [] : ["--force-ipv4"];
+};
+
+export const buildSearchArgs = (
+  query,
+  count,
+  { cookiesPath = null, forceIpv4 = true } = {},
+) => {
+  const args = [
+    ...ipv4Args(forceIpv4),
+    "--flat-playlist",
+    "--no-warnings",
+    // [#FIX-YTDLP-NCH] Se quitó "--no-call-home": yt-dlp lo marca como
+    // deprecado desde 2026.10.26 (ver yt-dlp#14198) y en el futuro será
+    // error. Además ensuciaba stderr y tapaba el error real.
+    "--print",
+    "%(id)s|||%(title)s|||%(duration)s|||%(uploader)s|||%(abr)s|||%(acodec)s",
+    `ytsearch${count}:${query}`,
+  ];
+  if (cookiesPath) args.push("--cookies", cookiesPath);
+  return args;
+};
+
+export const buildProbeArgs = (
+  youtubeUrl,
+  { cookiesPath = null, forceIpv4 = true } = {},
+) => {
+  const args = [
+    ...ipv4Args(forceIpv4),
+    "--dump-json",
+    "--no-download",
+    "--no-playlist",
+    "--no-warnings",
+  ];
+  if (cookiesPath) args.push("--cookies", cookiesPath);
+  args.push(youtubeUrl);
+  return args;
+};
+
 export function scoreCandidate(candidate, meta) {
   let score = 0;
   const normTitle = normalizeForMatch(meta.title);
@@ -1229,7 +1281,9 @@ export default class YtDlpFallback {
       "3",
       "--sleep-requests",
       "1",
-      "--force-ipv4",
+      // [#FIX-IPV4] Antes hardcodeado; ahora configurable con
+      // spotify.force_ipv4 (default true). Ver ipv4Args().
+      ...ipv4Args(cfg.force_ipv4 ?? true),
       "--user-agent",
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
       "-o",
@@ -1654,19 +1708,10 @@ export default class YtDlpFallback {
       }
     }
 
-    const args = [
-      "--flat-playlist",
-      "--no-warnings",
-      // [#FIX-YTDLP-NCH] Se quitó "--no-call-home": yt-dlp lo marca como
-      // deprecado desde 2026.10.26 (ver yt-dlp#14198) y en el futuro será
-      // error. Además ensuciaba stderr y tapaba el error real.
-      "--print",
-      "%(id)s|||%(title)s|||%(duration)s|||%(uploader)s|||%(abr)s|||%(acodec)s",
-      `ytsearch${count}:${query}`,
-    ];
-
-    const cookiesPath = this.#getCookiesPath();
-    if (cookiesPath) args.push("--cookies", cookiesPath);
+    const args = buildSearchArgs(query, count, {
+      cookiesPath: this.#getCookiesPath(),
+      forceIpv4: this.#config.get("spotify.force_ipv4", true),
+    });
 
     let stdout;
     try {
@@ -1917,20 +1962,17 @@ export default class YtDlpFallback {
   // urlFallbackPhase en el orchestrator). null si no se pudo leer.
   async probeUrl(youtubeUrl, signal = null) {
     const cookies = this.#getCookiesPath();
-    const args = [
-      "--dump-json",
-      "--no-download",
-      "--no-playlist",
-      "--no-warnings",
-    ];
-    if (cookies) args.push("--cookies", cookies);
-    args.push(youtubeUrl);
-    const result = await Process.run("yt-dlp", args, {
+    const args = buildProbeArgs(youtubeUrl, {
+      cookiesPath: cookies,
+      forceIpv4: this.#config.get("spotify.force_ipv4", true),
+    });
+    // [#FIX-IPV4] Process.run estatico no existe (la API es de
+    // instancia): probeUrl lanzaba TypeError siempre y el scoring
+    // previo de urlFallbackPhase nunca sondeaba nada (fail-open
+    // silencioso). Ahora instancia real, con timeout y señal.
+    const result = await new Process("yt-dlp", args).run({
       timeoutMs: 60_000,
       signal,
-      logger: this.#logger,
-      quiet: true,
-      onProgressLine: () => {},
     });
     if (!result.stdout) return null;
     let info;
