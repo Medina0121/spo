@@ -274,7 +274,8 @@ El sitio se monetiza con anuncios en el momento de la descarga, sin cobrar al us
 
 - **Sin auth en v1**: ver "Seguridad" — despliegue propio de Arturo, detrás de reverse proxy con auth si se expone.
 - **Deezer deshabilitado** en los jobs web, como en el CLI.
-- **Apagado**: SIGINT/SIGTERM aborta el job en curso matando los hijos spotdl/yt-dlp (SIGTERM, SIGKILL a los 5 s si se atasca). El motor no acepta un `AbortSignal` externo: el `signal` que recibe el engine es informativo; lo que realmente para el trabajo son los hijos muertos.
+- **Apagado**: SIGINT/SIGTERM aborta el job en curso: el `signal` llega al motor (las fases dejan de crear trabajo y las colas abortan las tareas en curso) y los hijos spotdl/yt-dlp mueren con SIGTERM y escalado interno a SIGKILL a los 2 s.
+- **Audios no atómicos**: spotdl/yt-dlp escriben directo en destino; un run interrumpido puede dejar archivos `.part` huérfanos, que se limpian al final del run (Fase 8). Los JSON de estado (reporte, cachés, blacklist) sí son atómicos (tmp + rename).
 - El log de pino sigue atado a la primera config cargada: la terminal en vivo del SSE no sale del archivo de log, sale del callback `onProgress`.
 
 ### Tests

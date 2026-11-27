@@ -45,8 +45,8 @@ function shutdown(signal) {
     server.closeAllConnections();
   }
   // Red de seguridad: forzar la salida aunque el motor siga vivo.
+  // (El SIGKILL de los hijos ya lo hace killAllChildren por dentro.)
   setTimeout(() => {
-    killAllChildren("SIGKILL");
     process.exit(0);
   }, 5000);
 }

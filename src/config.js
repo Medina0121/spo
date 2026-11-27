@@ -93,6 +93,11 @@ function expandPath(p) {
 
 export class Config {
   #config;
+  // [#FASE4-M13] Copia cruda del config.json del usuario (antes de
+  // normalizar) para validar tipos/rangos sin que la coerción
+  // silenciosa los tape, y avisos de claves desconocidas.
+  #rawUser = {};
+  #warnings = [];
 
   constructor({ configPath = CONFIG_PATH, env = process.env } = {}) {
     this.#load(configPath);
@@ -106,7 +111,25 @@ export class Config {
     if (!fs.existsSync(configPath)) {
       throw new AppError("No se encontró config.json", "CONFIG_NOT_FOUND");
     }
-    const user = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    // [#FASE4-A14] JSON corrupto antes lanzaba SyntaxError crudo con
+    // stack; un array o un string pasaba a deepMerge y resultaba en
+    // defaults silenciosos. Ahora ambos son AppError INVALID_CONFIG.
+    let user;
+    try {
+      user = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    } catch (err) {
+      throw new AppError(
+        `config.json inválido (JSON no parseable): ${err.message}`,
+        "INVALID_CONFIG",
+      );
+    }
+    if (!user || typeof user !== "object" || Array.isArray(user)) {
+      throw new AppError(
+        "config.json inválido: debe ser un objeto JSON, no un array ni un valor simple",
+        "INVALID_CONFIG",
+      );
+    }
+    this.#rawUser = user;
     this.#config = deepMerge(DEFAULTS, user);
   }
 
@@ -172,6 +195,93 @@ export class Config {
 
     if (this.#config.spotify.proxy.enabled && !this.#config.spotify.proxy.url)
       errors.push("proxy habilitado pero url vacía");
+
+    // [#FASE4-M13] Claves desconocidas: un typo (spotify.thread)
+    // se aceptaba en silencio y el valor real nunca se aplicaba.
+    // Solo warn (no error) para no romper configs con claves de
+    // futuro. Config no puede importar el logger (ciclo: logger
+    // importa config), así que los avisos se exponen con
+    // getWarnings() y los loguea el run() al arrancar.
+    const spotifyKnown = [
+      ...Object.keys(DEFAULTS.spotify),
+      // Claves reales fuera de DEFAULTS (se leen con fallback):
+      "metadata_cache_ttl_ms",
+      "search_cache_ttl_ms",
+      // B3: funcional pero sin documentar (se lee en SpotifyDownloader).
+      "cookie_file",
+    ];
+    const unknownKeys = [];
+    const checkKeys = (obj, known, prefix) => {
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+      for (const k of Object.keys(obj)) {
+        if (!known.includes(k)) unknownKeys.push(`${prefix}${k}`);
+      }
+    };
+    checkKeys(this.#rawUser, Object.keys(DEFAULTS), "");
+    checkKeys(this.#rawUser.spotify, spotifyKnown, "spotify.");
+    checkKeys(this.#rawUser.deezer, Object.keys(DEFAULTS.deezer), "deezer.");
+    checkKeys(this.#rawUser.paths, Object.keys(DEFAULTS.paths), "paths.");
+    checkKeys(this.#rawUser.logging, Object.keys(DEFAULTS.logging), "logging.");
+    checkKeys(this.#rawUser.spotify?.proxy, Object.keys(DEFAULTS.spotify.proxy), "spotify.proxy.");
+    checkKeys(
+      this.#rawUser.spotify?.lyrics_circuit_breaker,
+      Object.keys(DEFAULTS.spotify.lyrics_circuit_breaker),
+      "spotify.lyrics_circuit_breaker.",
+    );
+    for (const k of unknownKeys) {
+      this.#warnings.push(
+        `Clave desconocida en config.json: ${k} (revisa el typo; no tiene efecto)`,
+      );
+    }
+
+    // [#FASE4-M13] Rangos y tipos sobre los valores CRUDOS del
+    // usuario: #normalizeTypes ya los coaccionó en silencio
+    // (concurrency "abc" → 2, timeout 0 → default). Si el usuario
+    // escribió un valor, debe ser válido; si no lo escribió, aplica
+    // el default. Las cadenas numéricas ("5") se aceptan.
+    const rawNum = (pathStr, { integer = false, min = null, max = null } = {}) => {
+      let v = this.#rawUser;
+      for (const part of pathStr.split(".")) v = v?.[part];
+      if (v === undefined) return;
+      const n = Number(v);
+      const bad =
+        !Number.isFinite(n) ||
+        (integer && !Number.isInteger(n)) ||
+        (min !== null && n < min) ||
+        (max !== null && n > max);
+      if (bad) {
+        errors.push(
+          `${pathStr} inválido: ${JSON.stringify(v)} (debe ser ${
+            integer ? "entero" : "número"
+          }${min !== null ? ` >= ${min}` : ""}${max !== null ? ` <= ${max}` : ""})`,
+        );
+      }
+    };
+    rawNum("concurrency", { integer: true, min: 1, max: 8 });
+    rawNum("spotify.threads", { integer: true, min: 1, max: 16 });
+    rawNum("spotify.lyrics_timeout_ms", { min: 1 });
+    rawNum("spotify.spotdl_timeout_ms", { min: 1 });
+    rawNum("spotify.ytdlp_timeout_ms", { min: 1 });
+    rawNum("spotify.cookies_extract_timeout_ms", { min: 1 });
+    rawNum("spotify.spotdl_token_retry_delay_ms", { min: 1 });
+    rawNum("spotify.rate_limit_sleep_ms", { min: 0 });
+    rawNum("spotify.cookies_cache_ttl_ms", { min: 0 });
+    rawNum("spotify.known_failed_urls_ttl_ms", { min: 1 });
+    rawNum("spotify.metadata_cache_ttl_ms", { min: 1 });
+    rawNum("spotify.search_cache_ttl_ms", { min: 1 });
+    rawNum("spotify.known_failed_urls_max", { integer: true, min: 1 });
+    rawNum("spotify.spotdl_token_retries", { integer: true, min: 0 });
+    rawNum("spotify.lyrics_circuit_breaker.hard_threshold", { integer: true, min: 1 });
+    rawNum("spotify.lyrics_circuit_breaker.soft_threshold", { integer: true, min: 1 });
+    rawNum("spotify.lyrics_circuit_breaker.cooldown_ms", { min: 0 });
+    if (
+      this.#rawUser.deezer?.quality !== undefined &&
+      ![1, 3, 9].includes(Number(this.#rawUser.deezer.quality))
+    ) {
+      errors.push(
+        `deezer.quality inválido: ${JSON.stringify(this.#rawUser.deezer.quality)} (usa 1, 3, o 9)`,
+      );
+    }
 
     if (this.#config.deezer.enabled && !this.#config.deezer.arl) {
       errors.push(
@@ -293,6 +403,12 @@ export class Config {
   get(key, fallback) {
     const value = key.split(".").reduce((o, p) => o?.[p], this.#config);
     return value ?? fallback;
+  }
+
+  // [#FASE4-M13] Avisos de claves desconocidas (ver #validate).
+  // Los loguea el run() al arrancar; Config no importa el logger.
+  getWarnings() {
+    return [...this.#warnings];
   }
 }
 

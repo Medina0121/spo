@@ -7,13 +7,32 @@ import AppError from "../errors/AppError.js";
 const ACTIVE_CHILDREN = new Set();
 
 // [#13] Helper exportado para matar todos los hijos en el apagado.
-export function killAllChildren(signal = "SIGTERM") {
-  for (const child of ACTIVE_CHILDREN) {
+// [#FASE4-M20] Escalado interno a SIGKILL: antes, un hijo que
+// ignorara SIGTERM quedaba vivo tras cancelar un job web, porque el
+// reintento dependía de cada llamador (index.js lo hacía, runner.js
+// no). Ahora el propio helper lo garantiza para todos: SIGTERM y,
+// si a los `escalateMs` sigue vivo, SIGKILL. El timer es unref para
+// no mantener vivo el proceso por sí solo.
+export function killAllChildren(signal = "SIGTERM", { escalateMs = 2000 } = {}) {
+  const targets = [...ACTIVE_CHILDREN];
+  for (const child of targets) {
     try {
       child.kill(signal);
     } catch {
       /* ignorar */
     }
+  }
+  if (signal !== "SIGKILL" && escalateMs > 0 && targets.length > 0) {
+    const timer = setTimeout(() => {
+      for (const child of ACTIVE_CHILDREN) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          /* ignorar */
+        }
+      }
+    }, escalateMs);
+    timer.unref?.();
   }
 }
 
@@ -33,6 +52,12 @@ export default class Process extends EventEmitter {
   }
 
   run({ timeoutMs = 600_000, signal = null } = {}) {
+    // [#FASE4-M19] Piso efectivo de timeout: timeoutMs <= 0 o no
+    // numérico ya no significa "sin timeout" (colgar para siempre).
+    // Mínimo 1 s; el default sigue siendo 10 min.
+    const _t = Number(timeoutMs);
+    const effectiveTimeoutMs =
+      Number.isFinite(_t) && _t > 0 ? _t : 1000;
     return new Promise((resolve, reject) => {
       // [#FIX-ABORT] Si la señal ya viene abortada, no spawnear nada.
       if (signal?.aborted) {
@@ -84,7 +109,7 @@ export default class Process extends EventEmitter {
       const timer = setTimeout(() => {
         timedOut = true;
         killChild();
-      }, timeoutMs);
+      }, effectiveTimeoutMs);
 
       // [#FIX-ABORT] AbortSignal externo (lo dispara DownloadQueue
       // cuando el timeout de la tarea gana): matar al hijo de inmediato
@@ -146,7 +171,7 @@ export default class Process extends EventEmitter {
         if (timedOut) {
           reject(
             new AppError(
-              `Proceso excedió ${timeoutMs}ms y fue terminado`,
+              `Proceso excedió ${effectiveTimeoutMs}ms y fue terminado`,
               "PROCESS_TIMEOUT",
             ),
           );

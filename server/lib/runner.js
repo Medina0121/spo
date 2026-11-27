@@ -189,7 +189,7 @@ export function buildJobReport(jobDir, progressTracks = []) {
 // emite una línea en la terminal; si no responde o no hay proxy
 // configurado, el job sigue sin proxy y también se avisa. Sin UI de
 // proxy: el visitante no configura nada.
-export async function realEngine({ url, jobDir, onProgress, _run } = {}) {
+export async function realEngine({ url, jobDir, onProgress, signal, _run } = {}) {
   const repoConfig = readJsonIfExists(path.join(REPO_ROOT, "config.json")) ?? {};
   const proxy = resolveServerProxy({ env: process.env, repoConfig });
   let proxyActive = false;
@@ -212,7 +212,12 @@ export async function realEngine({ url, jobDir, onProgress, _run } = {}) {
   });
   fs.mkdirSync(jobDir, { recursive: true });
   const jobConfigPath = path.join(jobDir, "config.json");
-  fs.writeFileSync(jobConfigPath, JSON.stringify(jobConfig, null, 2));
+  // [#FASE4-M14] Escritura atómica del config del job (tmp + rename),
+  // como el resto de JSON de estado: antes un writeFileSync directo
+  // podía dejar un config.json truncado si el proceso moría a mitad.
+  const tmpConfigPath = path.join(jobDir, `.config.${process.pid}.tmp`);
+  fs.writeFileSync(tmpConfigPath, JSON.stringify(jobConfig, null, 2));
+  fs.renameSync(tmpConfigPath, jobConfigPath);
 
   // SPOTIFY_PROXY_URL en el entorno re-habilitaría el proxy dentro de
   // Config (#applyEnvOverrides) aunque el job lo lleve apagado: solo
@@ -232,7 +237,7 @@ export async function realEngine({ url, jobDir, onProgress, _run } = {}) {
 
   const run = _run ?? (await import("../../src/orchestrator.js")).run;
   const config = new Config({ configPath: jobConfigPath, env });
-  return run([url], { config, onProgress });
+  return run([url], { config, onProgress, signal });
 }
 
 export function createRunner({ jobStore, engine = realEngine } = {}) {
@@ -357,10 +362,10 @@ export function createRunner({ jobStore, engine = realEngine } = {}) {
     currentId: () => currentId,
 
     // Apagado: marca el flag para que el job en curso termine como
-    // 'error' y mata los hijos spotdl/yt-dlp que el motor tenga vivos.
-    // El motor no acepta un AbortSignal externo (sus colas crean los
-    // suyos), así que el signal que recibe el engine es informativo:
-    // lo que realmente para el trabajo son los hijos muertos.
+    // 'error', aborta el signal (el motor deja de crear trabajo y las
+    // colas abortan las tareas en curso, [#FASE4-C2]) y mata los hijos
+    // spotdl/yt-dlp que el motor tenga vivos (con escalado a SIGKILL
+    // interno, [#FASE4-M20]).
     abortCurrent() {
       aborted = true;
       currentController?.abort();

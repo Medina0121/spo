@@ -63,6 +63,22 @@ export async function renameWithRetry(
   }
 }
 
+// [#FASE4-M14] Los audios no son atómicos: spotdl/yt-dlp escriben
+// directo en destino, así que un run interrumpido (Ctrl+C, SIGKILL,
+// disco lleno) deja .part huérfanos. Un .part es por definición una
+// descarga sin terminar, así que al final del run — cuando ya no hay
+// descargas en curso — se borran todos. No llamar mientras haya
+// descargas activas.
+export function cleanOrphanPartFiles(dir) {
+  let removed = 0;
+  for (const f of fs.readdirSync(dir)) {
+    if (!f.endsWith(".part")) continue;
+    fs.rmSync(path.join(dir, f), { force: true });
+    removed++;
+  }
+  return removed;
+}
+
 export function cleanOrphanThumbnails(dir) {
   let removed = 0;
   for (const f of fs.readdirSync(dir)) {

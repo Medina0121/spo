@@ -10,20 +10,27 @@ import "dotenv/config"
 // [#13] Manejador de apagado: mata yt-dlp/spotdl hijos, flushea logs y sale
 // con un código coherente (130 = SIGINT, 143 = SIGTERM). Antes, un Ctrl+C
 // dejaba procesos huérfanos corriendo en background.
+// [#FASE4-C2] El controller se pasa a run(): Ctrl+C aborta el signal
+// (las fases dejan de crear trabajo y las colas abortan lo en curso)
+// además de matar los hijos. killAllChildren escala solo a SIGKILL
+// a los 2 s, así que el timer solo fuerza la salida, no el SIGKILL.
+const shutdownController = new AbortController();
 let shuttingDown = false;
+let shutdownExitCode = null;
 async function shutdown(exitCode) {
   if (shuttingDown) return;
   shuttingDown = true;
+  shutdownExitCode = exitCode;
   logger.info(`🛑 Recibida señal de parada, cerrando…`);
+  shutdownController.abort();
   killAllChildren("SIGTERM");
   try {
     await logger.flush();
   } catch {
     /* ignorar */
   }
-  // Red de seguridad: forzar SIGKILL si algo se atasca
+  // Red de seguridad: forzar la salida si algo se atasca
   setTimeout(() => {
-    killAllChildren("SIGKILL");
     process.exit(exitCode);
   }, 2000);
 }
@@ -45,13 +52,18 @@ async function main() {
   try {
     // [#FIX-TESTS] La config se instancia aquí (entry point) y se
     // inyecta en run(): ningún módulo la crea al importar.
-    const { exitCode } = await run(inputs, { config: getConfig() });
+    const { exitCode } = await run(inputs, {
+      config: getConfig(),
+      signal: shutdownController.signal,
+    });
     await logger.flush();
-    process.exit(exitCode);
+    // Si hubo señal de parada, manda su código (130/143) aunque el
+    // run haya terminado primero con su propio exit code.
+    process.exit(shutdownExitCode ?? exitCode);
   } catch (err) {
     logger.error(err.message, { code: err.code });
     await logger.flush();
-    process.exit(1);
+    process.exit(shutdownExitCode ?? 1);
   }
 }
 
