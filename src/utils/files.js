@@ -15,8 +15,25 @@ export const AUDIO_EXTS = [
   ".aac",
 ];
 
+// [#PUBLICA-CARPETA] Lista audios RECURSIVA: con subcarpetas por
+// colección, los archivos ya no están todos en la raíz. Devuelve rutas
+// relativas a `dir` ("Comunes/Artista - Título.opus") para que los
+// callers que hacen path.join(dir, f) sigan funcionando. En un
+// directorio plano devuelve lo mismo que antes (basenames).
 export function listAudioFiles(dir) {
-  return fs.readdirSync(dir).filter((f) => AUDIO_EXT_RE.test(f));
+  const out = [];
+  const walk = (d) => {
+    for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+      const full = path.join(d, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (AUDIO_EXT_RE.test(entry.name)) {
+        out.push(path.relative(dir, full));
+      }
+    }
+  };
+  walk(dir);
+  return out;
 }
 
 export function ensureDir(dir) {
@@ -39,6 +56,17 @@ export function sanitizeFileName(name) {
     .trim();
   return cleaned || "_";
 }
+
+// [#PUBLICA-CARPETA] Nombre seguro para la subcarpeta de una colección
+// (playlist/álbum/artista). Reusa sanitizeFileName (mismas reglas:
+// sin <>:"/\|?*, sin caracteres de control, sin puntos/espacios al
+// final) y recorta a 100 caracteres para no chocar con MAX_PATH en
+// Windows. Si no queda nada usable → fallback.
+export const sanitizeCollectionName = (name, fallback = "Sin nombre") => {
+  const cleaned = sanitizeFileName(name ?? "").slice(0, 100);
+  const trimmed = cleaned.replace(/[. ]+$/g, "").trim();
+  return trimmed === "" || trimmed === "_" ? fallback : trimmed;
+};
 
 export async function renameWithRetry(
   from,
@@ -71,26 +99,41 @@ export async function renameWithRetry(
 // descargas activas.
 export function cleanOrphanPartFiles(dir) {
   let removed = 0;
-  for (const f of fs.readdirSync(dir)) {
-    if (!f.endsWith(".part")) continue;
-    fs.rmSync(path.join(dir, f), { force: true });
-    removed++;
-  }
+  const walk = (d) => {
+    for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+      const full = path.join(d, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.name.endsWith(".part")) {
+        fs.rmSync(full, { force: true });
+        removed++;
+      }
+    }
+  };
+  walk(dir);
   return removed;
 }
 
 export function cleanOrphanThumbnails(dir) {
   let removed = 0;
-  for (const f of fs.readdirSync(dir)) {
-    if (!IMAGE_EXT_RE.test(f)) continue;
-    const base = f.replace(IMAGE_EXT_RE, "");
-    const hasAudio = AUDIO_EXTS.some((ext) =>
-      fs.existsSync(path.join(dir, base + ext)),
-    );
-    if (!hasAudio) {
-      fs.rmSync(path.join(dir, f), { force: true });
-      removed++;
+  const walk = (d) => {
+    for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+      const full = path.join(d, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!IMAGE_EXT_RE.test(entry.name)) continue;
+      const base = entry.name.replace(IMAGE_EXT_RE, "");
+      const hasAudio = AUDIO_EXTS.some((ext) =>
+        fs.existsSync(path.join(d, base + ext)),
+      );
+      if (!hasAudio) {
+        fs.rmSync(full, { force: true });
+        removed++;
+      }
     }
-  }
+  };
+  walk(dir);
   return removed;
 }

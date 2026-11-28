@@ -122,4 +122,33 @@ describe("Config: detección de carpeta de música (fase pública)", () => {
     assert.equal(config.get("paths.music"), custom);
     assert.equal(config.get("paths.log"), path.join(custom, "mis-logs"));
   });
+
+  it("valores del ejemplo se tratan como no puestos (bug 2026-11-28)", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "spo-home-"));
+    fs.mkdirSync(path.join(home, "Música"), { recursive: true });
+    const config = new Config({
+      configPath: tempConfigRaw({
+        paths: { music: "~/Music/Spotify", log: "~/Music/Spotify/logs" },
+      }),
+      detectDeps: detectDeps(home),
+    });
+    assert.equal(config.get("paths.music"), path.join(home, "Música", "Spotify"));
+    assert.equal(config.get("paths.log"), path.join(home, "Música", "Spotify", "logs"));
+    // El bug: el log del ejemplo recreaba ~/Music solo para los logs.
+    assert.equal(fs.existsSync(path.join(home, "Music")), false);
+  });
+
+  it("log del ejemplo sigue a una música explícita distinta", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "spo-home-"));
+    const custom = path.join(home, "mi-musica");
+    const config = new Config({
+      configPath: tempConfigRaw({
+        paths: { music: custom, log: "~/Music/Spotify/logs" },
+      }),
+      detectDeps: detectDeps(home),
+    });
+    assert.equal(config.get("paths.music"), custom);
+    assert.equal(config.get("paths.log"), path.join(custom, "logs"));
+    assert.equal(fs.existsSync(path.join(home, "Music")), false);
+  });
 });

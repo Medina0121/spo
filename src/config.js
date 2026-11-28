@@ -106,9 +106,9 @@ const DEFAULTS = {
   paths: { music: "~/Music/Spotify", log: "~/Music/Spotify/logs" },
 };
 
-function expandPath(p) {
+function expandPath(p, homedir = os.homedir()) {
   if (!p) return p;
-  if (p.startsWith("~")) return path.join(os.homedir(), p.slice(1));
+  if (p.startsWith("~")) return path.join(homedir, p.slice(1));
   return path.resolve(p);
 }
 
@@ -364,24 +364,34 @@ export class Config {
   // ~/Música real del usuario.
   // Logs: el config explícito manda; si no, <music>/logs, anclado a la
   // raíz compartida (nunca dentro de una subcarpeta por playlist).
+  // [#PUBLICA-LOG] Los valores del ejemplo (~/Music/Spotify y
+  // ~/Music/Spotify/logs) se tratan como NO puestos: quien copió el
+  // ejemplo sin editarlo no eligió esas rutas. Sin esto, un log del
+  // ejemplo recreaba ~/Music solo para los logs aunque la música ya
+  // viviera en ~/Música (bug reportado 2026-11-28).
   #normalizePaths() {
     const rawPaths = this.#rawUser.paths ?? {};
+    const home = this.#detectDeps.homedir;
+    const defaultMusic = path.join(home, "Music", "Spotify");
+    const defaultLog = path.join(home, "Music", "Spotify", "logs");
+    const isExplicit = (raw, def) =>
+      typeof raw === "string" &&
+      raw.trim() !== "" &&
+      path.resolve(expandPath(raw, home)) !== path.resolve(def);
 
     let music;
-    if (typeof rawPaths.music === "string" && rawPaths.music.trim() !== "") {
-      music = expandPath(rawPaths.music);
+    if (isExplicit(rawPaths.music, defaultMusic)) {
+      music = expandPath(rawPaths.music, home);
     } else {
       const detected = detectSystemMusicDir(this.#detectDeps);
-      music = detected
-        ? path.join(detected, "Spotify")
-        : path.join(this.#detectDeps.homedir, "Music", "Spotify");
+      music = detected ? path.join(detected, "Spotify") : defaultMusic;
     }
     fs.mkdirSync(music, { recursive: true });
     this.#config.paths.music = music;
 
     let log;
-    if (typeof rawPaths.log === "string" && rawPaths.log.trim() !== "") {
-      log = expandPath(rawPaths.log);
+    if (isExplicit(rawPaths.log, defaultLog)) {
+      log = expandPath(rawPaths.log, home);
     } else {
       log = path.join(music, "logs");
     }

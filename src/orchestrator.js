@@ -31,6 +31,8 @@ import {
   cleanOrphanPartFiles,
   renameWithRetry,
   sanitizeFileName,
+  sanitizeCollectionName,
+  ensureDir,
 } from "./utils/files.js";
 import { attachLyrics } from "./utils/lyrics.js";
 import MetaSyncHealth from "./utils/MetaSyncHealth.js";
@@ -302,6 +304,22 @@ async function downloadPhase(
         emit({ type: "line", text: `  Colección: "${collectionName}" (${spotify.type}).`, level: "info" });
       }
 
+      // [#PUBLICA-CARPETA] Subcarpeta por colección (paso 3) y relleno
+      // de `list_name`: las fases de fallback derivan la carpeta de
+      // cada pista de su propio list_name, así que cuando oEmbed dio
+      // el nombre y las pistas no lo traen, se estampa aquí para que
+      // todas las fases coincidan en la misma carpeta. Track suelto o
+      // sin nombre → plano en base.
+      if (collectionName) {
+        for (const t of metadataTracks) {
+          if (typeof t?.list_name !== "string" || t.list_name.trim() === "") {
+            t.list_name = collectionName;
+          }
+        }
+      }
+      const runDestination = collectionFolder(destination, collectionName);
+      if (runDestination !== destination) ensureDir(runDestination);
+
       // [#NEW-SPOTDL-SKIP] Camino rápido: no invocamos spotdl download.
       // Devolvemos la forma esperada por summarizeResults (source +
       // metadataTracks + stats) para no romper fases posteriores.
@@ -326,7 +344,7 @@ async function downloadPhase(
       }
 
       try {
-        const result = await downloader.download(source, destination, signal);
+        const result = await downloader.download(source, runDestination, signal);
         return { ...result, source, metadataTracks, metadataOk, collectionName };
       } catch (err) {
         // [#FIX-CRITICAL] Antes, si downloader.download() lanzaba (timeout
@@ -451,6 +469,50 @@ export async function renameToCanonical(file, allTracks, destination) {
   const renamed = await renameFileTo(file, match, destination);
   return { file: renamed, track: match };
 }
+
+// ─────────────────────────────────────────────
+// [#PUBLICA-CARPETA] Subcarpetas por colección (paso 3).
+// La carpeta de una pista sale de su propio `list_name` (spotdl save
+// ya lo trae; downloadPhase lo rellena con el nombre oEmbed cuando las
+// pistas no lo traen). Track suelto o sin nombre → plano en base, como
+// antes. Los .lrc van junto a su audio (destination = dirname del
+// archivo), y las claves de lyricsMap son rutas relativas a base
+// ("Comunes/Artista - Título.opus") para que dos playlists con la
+// misma canción no colisionen.
+// ─────────────────────────────────────────────
+const collectionFolder = (base, name) => {
+  const trimmed = typeof name === "string" ? name.trim() : "";
+  if (!trimmed) return base;
+  return path.join(base, sanitizeCollectionName(trimmed, "Sin nombre"));
+};
+
+// Mueve un archivo (y su .lrc hermano, si existe) a la subcarpeta de
+// su colección. No-op si no hay nombre, si ya está ahí o si el destino
+// existe (no pisa). Devuelve la ruta final.
+const moveIntoCollectionFolder = (file, track, base) => {
+  if (!file || !track) return file;
+  const folder = collectionFolder(base, track.list_name);
+  if (folder === base) return file;
+  ensureDir(folder);
+  const target = path.join(folder, path.basename(file));
+  if (path.resolve(target) === path.resolve(file)) return file;
+  if (fs.existsSync(target)) return file;
+  try {
+    fs.renameSync(file, target);
+    const oldLrc = file.replace(/\.[^.]+$/, ".lrc");
+    const newLrc = target.replace(/\.[^.]+$/, ".lrc");
+    if (fs.existsSync(oldLrc) && !fs.existsSync(newLrc)) {
+      try {
+        fs.renameSync(oldLrc, newLrc);
+      } catch {
+        /* el .lrc se regenera luego si hace falta */
+      }
+    }
+    return target;
+  } catch {
+    return file;
+  }
+};
 
 // ─────────────────────────────────────────────
 // FASE 3: Fallback por URL (con blacklist manual + auto)
@@ -592,8 +654,15 @@ async function urlFallbackPhase(
       emit({ type: "line", text: `  ✔ Recuperada por URL: ${r.value.url}`, level: "info" });
 
       if (r.value.file && fs.existsSync(r.value.file)) {
-        const { file: finalFile, track: matchedTrack } =
+        const { file: renamedFile, track: matchedTrack } =
           await renameToCanonical(r.value.file, allTracks, destination);
+        // [#PUBLICA-CARPETA] La URL no trae pista asociada: se descarga
+        // en base y se mueve a su subcarpeta una vez identificada.
+        const finalFile = moveIntoCollectionFolder(
+          renamedFile,
+          matchedTrack,
+          destination,
+        );
         recoveredFiles.add(finalFile);
         // [#FIX2-METADATA] El fallback por URL descarga sin meta
         // (nombre y tags del video). Si se identificó la pista de
@@ -611,14 +680,15 @@ async function urlFallbackPhase(
           tracks: allTracks,
           trackMatchesFile,
           lyricsFetcher,
-          destination,
+          // [#PUBLICA-CARPETA] .lrc junto al audio (subcarpeta).
+          destination: path.dirname(finalFile),
           splitArtistTitle,
         });
         if (attachResult?.provider) {
           if (attachResult.plain) {
-            plainLyricsMap.set(path.basename(finalFile), attachResult.provider);
+            plainLyricsMap.set(path.relative(destination, finalFile), attachResult.provider);
           } else {
-            lyricsMap.set(path.basename(finalFile), attachResult.provider);
+            lyricsMap.set(path.relative(destination, finalFile), attachResult.provider);
           }
           embedLyricsInTags(finalFile, matchedTrack, attachResult, fallback);
         }
@@ -708,15 +778,19 @@ async function searchFallbackPhase(
         // archivo nace directamente como "A, B, C - Title.ext".
         // [#FIX2-METADATA] Meta completa de Spotify: viaja hasta el
         // re-etiquetado (YtDlpFallback#runOnce).
+        // [#PUBLICA-CARPETA] Cada pista se descarga directo en la
+        // subcarpeta de su colección (o en base si no tiene nombre).
+        const trackFolder = collectionFolder(destination, track.list_name);
+        if (trackFolder !== destination) ensureDir(trackFolder);
         const result = await fallback.searchAndDownload(
           fullName,
-          destination,
+          trackFolder,
           metaFromTrack(track),
           signal,
         );
 
         if (result.file && fs.existsSync(result.file)) {
-          result.file = await renameFileTo(result.file, track, destination);
+          result.file = await renameFileTo(result.file, track, trackFolder);
           recoveredFiles.add(result.file);
         }
         // [#WEB-PROGRESS] La autoridad del elegido viaja al evento de
@@ -745,15 +819,20 @@ async function searchFallbackPhase(
         );
         recordCover(coverMap, r.value.file, r.value.cover);
         const attachResult = await lyricsFetcher
-          .saveLrc(artist, title, destination, base, {
-            duration: r.value.track?.duration,
-          })
+          .saveLrc(
+            artist,
+            title,
+            // [#PUBLICA-CARPETA] .lrc junto al audio (subcarpeta).
+            r.value.file ? path.dirname(r.value.file) : destination,
+            base,
+            { duration: r.value.track?.duration },
+          )
           .catch(() => ({ provider: null, path: null }));
         if (attachResult?.provider && r.value.file) {
           if (attachResult.plain) {
-            plainLyricsMap.set(path.basename(r.value.file), attachResult.provider);
+            plainLyricsMap.set(path.relative(destination, r.value.file), attachResult.provider);
           } else {
-            lyricsMap.set(path.basename(r.value.file), attachResult.provider);
+            lyricsMap.set(path.relative(destination, r.value.file), attachResult.provider);
           }
           embedLyricsInTags(r.value.file, r.value.track, attachResult, fallback);
           lyricsOk = true;
@@ -848,7 +927,9 @@ async function deezerUpgradePhase(
         const result = await deezerDownloader.searchAndDownload(
           artists,
           title,
-          destination,
+          // [#PUBLICA-CARPETA] El reemplazo va en la misma carpeta
+          // del archivo original (subcarpeta de la colección).
+          path.dirname(existingPath),
           { overwrite: true, duration: track.duration ?? null },
         );
 
@@ -896,9 +977,10 @@ async function deezerUpgradePhase(
           );
         }
 
-        const oldLrc = path.join(destination, `${baseName}.lrc`);
+        const oldLrc = path.join(path.dirname(existingPath), `${baseName}.lrc`);
         if (fs.existsSync(oldLrc)) {
-          lyricsMap.set(path.basename(result.file), "deezer");
+          // [#PUBLICA-CARPETA] Clave relativa a base, como el resto del mapa.
+          lyricsMap.set(path.relative(destination, result.file), "deezer");
         }
 
         return { kind: "ok" };
@@ -998,7 +1080,8 @@ async function lyricsPhase(
         tracks: allTracks,
         trackMatchesFile,
         lyricsFetcher,
-        destination,
+        // [#PUBLICA-CARPETA] .lrc junto al audio (subcarpeta).
+        destination: path.dirname(path.join(destination, file)),
         splitArtistTitle,
       });
       return {

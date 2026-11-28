@@ -85,7 +85,12 @@ export function splitArtistNames(meta) {
 }
 
 export function trackMatchesFile(track, filename) {
-  const fname = normalizeForMatch(filename.replace(/\.[a-z0-9]+$/i, ""));
+  // [#PUBLICA-CARPETA] basename: con subcarpetas, filename puede ser
+  // una ruta relativa ("Comunes/Artista - Título.opus"); el nombre
+  // de la carpeta no debe participar en el matching.
+  const fname = normalizeForMatch(
+    path.basename(filename).replace(/\.[a-z0-9]+$/i, ""),
+  );
   const title = normalizeForMatch(track.name);
   const artists = (track.artists || (track.artist ? [track.artist] : []))
     .map(normalizeForMatch)
