@@ -76,6 +76,9 @@ node src/index.js https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M
 
 # Varias entradas (también valen URIs spotify:track:...)
 pnpm start https://open.spotify.com/track/XXX https://open.spotify.com/album/YYY
+
+# Forzar re-fetch de la lista (ignora el disco-caché de metadatos)
+node src/index.js --refresh https://open.spotify.com/playlist/XXX
 ```
 
 Códigos de salida: `0` = todas las pistas tienen archivo; `1` = alguna pista sin archivo, o no se pudo leer la metadata de ninguna entrada, o error fatal. Un run que no descarga nada **no** reporta éxito.
@@ -182,6 +185,10 @@ YouTube rate-limitea las descargas por IP cuando se le pega muy seguido. En la c
 
 Si te rate-limitean mucho, baja `concurrency` y `threads` (ver "Concurrencia real") y vuelve a correr más tarde. No hay forma gratuita de evitarlo del todo: es un límite de YouTube, no un bug del código.
 
+## Vídeos SABR-only de YouTube
+
+Algunos vídeos existen y son el candidato correcto, pero YouTube no entrega formatos de audio descargables (`Only images are available`) o falla el challenge de firma (nsig). El reporte los marca con el motivo `vídeo solo disponible en SABR, sin formatos de audio descargables` (código `YTDLP_SABR_ONLY`). No es un problema de scoring ni de red: reintentarlo con los mismos clientes no ayuda. Opciones: instalar el canal nightly de yt-dlp (`pip install -U --pre "yt-dlp[default]"`) y reintentar, o esperar a que YouTube rote el challenge y correr de nuevo.
+
 ## Deezer (deshabilitado)
 
 Deezer está **deshabilitado por defecto** (`deezer.enabled=false`) porque fallaba. Si lo reactivas algún día, ten en cuenta:
@@ -199,7 +206,7 @@ Para activarlo: `deezer.enabled=true` en `config.json` y `CLAVE_ARL` en el `.env
 pnpm test   # node:test + node:assert, sin dependencias nuevas
 ```
 
-Hay 156 tests: scoring de candidatos (anti-mix **y autoridad del uploader**, con los casos reales de la corrida del 2026-11-09: Clandestino, La Temperatura, El Perdedor…), re-etiquetado de metadatos con mutagen (opus/mp3), `SpotifyUrl`, `classifyYtDlpFailure` y TTL de la blacklist, `deepMerge`, `sanitizeFileName`, scoring y verificación de Deezer, la cola con `AbortSignal` (el timeout mata al hijo de verdad), y resolución del ejecutable de Python (`python3 → python → py` con fallback y error claro). La API web suma: ciclo crear → SSE → ZIP, `stripEmojis` (terminal cero emojis), seguridad (rate-limit, allowlist de URLs, validación de job id, headers, traversal, ZIP saneado) y proxy del servidor (resolución env/config, health-check, línea emitida por job). El script manual de Deezer sigue en `pnpm test-deezer` (requiere `CLAVE_ARL` real y descarga de verdad).
+Hay 268 tests: scoring de candidatos (anti-mix **y autoridad del uploader**, con los casos reales de la corrida del 2026-11-09: Clandestino, La Temperatura, El Perdedor…), re-etiquetado de metadatos con mutagen (opus/mp3), `SpotifyUrl`, `classifyYtDlpFailure` y TTL de la blacklist, `deepMerge`, `sanitizeFileName`, scoring y verificación de Deezer, la cola con `AbortSignal` (el timeout mata al hijo de verdad), y resolución del ejecutable de Python (`python3 → python → py` con fallback y error claro). La API web suma: ciclo crear → SSE → ZIP, `stripEmojis` (terminal cero emojis), seguridad (rate-limit, allowlist de URLs, validación de job id, headers, traversal, ZIP saneado) y proxy del servidor (resolución env/config, health-check, línea emitida por job). La Fase 7 suma: caché de metadatos por tipo de recurso (las listas de playlist/artist no usan disco-caché; `--refresh` fuerza re-fetch) y clasificación SABR-only de yt-dlp (`YTDLP_SABR_ONLY` con pista de nightly). El script manual de Deezer sigue en `pnpm test-deezer` (requiere `CLAVE_ARL` real y descarga de verdad).
 
 Para que los tests existan, la config ya no se instancia al importar: `Config` se crea en `src/index.js` y se inyecta en `run()`. Los módulos puros no arrastran `config.json`.
 
@@ -290,7 +297,7 @@ Los tests de API levantan el servidor en un puerto efímero con un `dataDir` tem
 ## Archivos de estado (en `paths.log`)
 
 - `last-run.json`: reporte del último run.
-- `metadata-cache.json` / `search-cache.json`: cachés persistentes (24 h / 7 días).
+- `metadata-cache.json` / `search-cache.json`: cachés persistentes (24 h / 7 días). Las listas de playlist/artist no se guardan en disco-caché (cambian; ver `--refresh`).
 - `known-failed-urls.json`: URLs irreparables. Los fallos permanentes bloquean 30 días; los transitorios (p. ej. `age-restricted` por cookies expiradas) solo 1 día.
 - `meta-sync-failures.json`: salud de `spotdl meta`. Con el sync apagado queda en `{"failures": 0}` (archivo base al arrancar, no un error).
 - `lyrics-providers.json`: qué proveedor dio cada `.lrc`.

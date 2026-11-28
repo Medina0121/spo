@@ -231,7 +231,7 @@ export function trackDisplayName(track) {
 // ─────────────────────────────────────────────
 async function downloadPhase(
   inputs,
-  { downloader, metadata, destination, concurrency, onProgress, signal, config },
+  { downloader, metadata, refreshMetadata, destination, concurrency, onProgress, signal, config },
 ) {
   const emit = createProgressEmitter(onProgress);
   // [#NEW-SPOTDL-SKIP] Leemos el flag una sola vez por run. Si está en
@@ -266,7 +266,9 @@ async function downloadPhase(
       let metadataTracks = [];
       let metadataOk = true;
       try {
-        metadataTracks = await metadata.fetch(source, signal);
+        metadataTracks = await metadata.fetch(source, signal, {
+        forceRefresh: refreshMetadata,
+      });
         logger.info(`  ${metadataTracks.length} pista(s) detectada(s).`);
         emit({ type: "line", text: `  ${metadataTracks.length} pista(s) detectada(s).`, level: "info" });
       } catch (err) {
@@ -1234,13 +1236,14 @@ function checkMutagen(pythonExecutable) {
 // las fases.
 export async function run(
   inputs,
-  { config: configOverride, onProgress, signal, deps } = {},
+  { config: configOverride, onProgress, signal, deps, refreshMetadata = false } = {},
 ) {
   const ctx = await buildPipeline(inputs, {
     config: configOverride,
     onProgress,
     signal,
     deps,
+    refreshMetadata,
   });
   let exitCode = 1;
   try {
@@ -1279,7 +1282,7 @@ export async function run(
 // (sin red ni procesos externos).
 async function buildPipeline(
   inputs,
-  { config: configOverride, onProgress, signal, deps = {} },
+  { config: configOverride, onProgress, signal, deps = {}, refreshMetadata = false },
 ) {
   // [#FASE5-C5] La config se crea aquí (o se inyecta): nunca más un
   // global mutable. getConfig() es singleton de solo lectura, así que
@@ -1527,6 +1530,7 @@ async function buildPipeline(
     destination,
     concurrency,
     useSpotdlDownload,
+    refreshMetadata,
     mutagenAvailable,
     processFactory,
     metadata,
@@ -1556,6 +1560,7 @@ async function executePhases(ctx) {
     concurrency,
     downloader,
     metadata,
+    refreshMetadata,
     deezerDownloader,
     fallback,
     lyricsFetcher,
@@ -1573,6 +1578,7 @@ async function executePhases(ctx) {
   const results = await downloadPhase(validInputs, {
     downloader,
     metadata,
+    refreshMetadata,
     destination,
     concurrency,
     onProgress: emit,

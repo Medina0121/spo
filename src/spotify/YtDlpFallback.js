@@ -399,6 +399,19 @@ export function isRateLimitError(message) {
   );
 }
 
+// [#FASE7-SABR] ¿Este error es un vídeo SABR-only de YouTube? El vídeo
+// existe y el candidato es el correcto, pero YouTube no entrega formatos
+// de audio descargables ("Only images are available") o falla el
+// challenge de firma (nsig). No es un problema de scoring ni de red:
+// reintentarlo con los mismos clientes no ayuda; toca yt-dlp nightly
+// o esperar a que YouTube rote el challenge. Detector deliberadamente
+// estrecho: solo los textos observados / bien conocidos de yt-dlp.
+export function isSabrOnlyError(message) {
+  return /only images are available|nsig extraction failed/i.test(
+    String(message || ""),
+  );
+}
+
 // Espera `ms` milisegundos, o hasta que la señal de cancelación se dispare.
 async function sleepWithSignal(ms, signal) {
   if (!ms) return;
@@ -1603,15 +1616,31 @@ export default class YtDlpFallback {
 
     const lastErr = errors[errors.length - 1].error;
     const tail = lastErr.tail || lastErr.stderr || "";
-    this.#logger.error(`  ✖ yt-dlp falló (${label}) para ${input}:\n${tail}`);
+    // [#FASE7-SABR] Si algún intento chocó con SABR-only, el fallo no
+    // es de scoring ni de red: el vídeo no tiene formatos descargables
+    // ahora mismo. Se marca para que el reporte lo diga tal cual (con
+    // la pista de nightly/reintento) en vez de un genérico.
+    const sabrOnly = errors.some((e) =>
+      isSabrOnlyError(e.error.tail || e.error.stderr || e.error.message || ""),
+    );
+    if (sabrOnly) {
+      this.#logger.error(
+        `  ✖ yt-dlp: vídeo SABR-only sin formatos descargables (${label}) para ${input}`,
+      );
+    } else {
+      this.#logger.error(`  ✖ yt-dlp falló (${label}) para ${input}:\n${tail}`);
+    }
 
     const wrapped = new AppError(
-      `yt-dlp fallback falló tras ${errors.length} intento(s): ${lastErr.message}`,
-      "YTDLP_FALLBACK_ERROR",
+      sabrOnly
+        ? `yt-dlp: vídeo solo disponible en SABR, sin formatos de audio descargables (${label}). Reintentar con yt-dlp nightly o más tarde.`
+        : `yt-dlp fallback falló tras ${errors.length} intento(s): ${lastErr.message}`,
+      sabrOnly ? "YTDLP_SABR_ONLY" : "YTDLP_FALLBACK_ERROR",
     );
     wrapped.tail = tail;
     wrapped.input = input;
     wrapped.rateLimited = abortedByRateLimit;
+    wrapped.sabrOnly = sabrOnly;
     wrapped.attempts = errors.map((e) => ({
       extractorArgs: e.extractorArgs,
       message: e.error.message,
@@ -1862,6 +1891,10 @@ export default class YtDlpFallback {
     // Descargar el mejor del pool; si su descarga falla, probar el
     // siguiente aceptable del pool antes de rendirse.
     let cacheInvalidated = false;
+    // [#FASE7-SABR] Último fallo SABR-only (si lo hubo): es por vídeo,
+    // no global, así que se sigue probando el pool; si se agota, el
+    // error final dice SABR en vez de "sin match aceptable".
+    let sabrFailure = null;
     while (best) {
       this.#logger.info(
         `     ✔ Elegido: "${best.candidate.title}" (score ${best.score.toFixed(0)})`,
@@ -1888,6 +1921,9 @@ export default class YtDlpFallback {
         // siguiente candidato ni el último intento: todos chocan con
         // el mismo muro. La pista queda para el próximo run.
         if (err.rateLimited) throw err;
+        // [#FASE7-SABR] SABR-only es por vídeo: otro candidato (otro
+        // vídeo) sí puede descargar. Se anota y se sigue con el pool.
+        if (err.sabrOnly) sabrFailure = err;
         this.#logger.warn(
           `     ⚠️ Descarga del elegido falló: ${err.message.split("\n")[0]}. Probando siguiente aceptable del pool.`,
         );
@@ -1921,6 +1957,9 @@ export default class YtDlpFallback {
     for (const q of queries) {
       this.#diskCache.delete(`search::5::${q}`);
     }
+    // [#FASE7-SABR] El mejor candidato era el correcto pero su vídeo es
+    // SABR-only: el motivo real no es "sin match".
+    if (sabrFailure) throw sabrFailure;
     if (pooled.size === 0) {
       throw new AppError(`Sin candidatos para "${clean}"`, "YTDLP_NO_MATCH");
     }

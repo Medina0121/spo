@@ -39,12 +39,21 @@ process.on("SIGINT", () => shutdown(130));
 process.on("SIGTERM", () => shutdown(143));
 
 async function main() {
-  const inputs = process.argv.slice(2);
+  const args = process.argv.slice(2);
+  // [#FASE7-CACHE] --refresh: re-pregunta la lista a Spotify aunque
+  // haya disco-caché (una playlist con canciones nuevas no espera al
+  // TTL). Las playlists ya no usan disco-caché por defecto; el flag
+  // cubre el caso de un track/álbum cuya metadata cambió.
+  const refreshMetadata = args.includes("--refresh");
+  const inputs = args.filter((a) => a !== "--refresh");
   if (inputs.length === 0) {
-    console.error("Uso: node src/index.js <spotify-url|uri> [...]");
+    console.error("Uso: node src/index.js [--refresh] <spotify-url|uri> [...]");
     console.error("Ej:  node src/index.js https://open.spotify.com/track/XXXX");
     console.error(
       "Ej:  node src/index.js https://open.spotify.com/playlist/XXXX",
+    );
+    console.error(
+      "Ej:  node src/index.js --refresh https://open.spotify.com/playlist/XXXX",
     );
     process.exit(1);
   }
@@ -55,6 +64,7 @@ async function main() {
     const { exitCode } = await run(inputs, {
       config: getConfig(),
       signal: shutdownController.signal,
+      refreshMetadata,
     });
     await logger.flush();
     // Si hubo señal de parada, manda su código (130/143) aunque el

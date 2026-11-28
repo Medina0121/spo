@@ -4,6 +4,17 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import AppError from "../errors/AppError.js";
+import SpotifyUrl from "./SpotifyUrl.js";
+
+// [#FASE7-CACHE] Tipo de recurso Spotify para decidir el disco-caché.
+// null si la URL no se puede clasificar (comportamiento anterior: cacheable).
+function sourceType(url) {
+  try {
+    return new SpotifyUrl(url).type;
+  } catch {
+    return null;
+  }
+}
 
 export default class SpotifyMetadata {
   #cache = new Map();
@@ -43,27 +54,41 @@ export default class SpotifyMetadata {
     }
   }
 
-  async fetch(url, signal = null) {
+  async fetch(url, signal = null, { forceRefresh = false } = {}) {
     // [#FIX-CACHE-KEY] La clave ignora query params (?si=...) y
     // fragmento: la misma playlist con distinto `si=` es la misma
     // playlist y no debe generar otra entrada de caché ni otro
     // `spotdl save`. La URL original se sigue pasando a spotdl.
     const cacheKey = this.#cacheKey(url);
+    // [#FASE7-CACHE] Las listas de playlist/artist CAMBIAN (se agregan
+    // canciones): cachearlas en disco con TTL de 24 h dejaba las pistas
+    // nuevas invisibles hasta que expirara (bug 2026-11-28: playlist de
+    // 9 + 2 nuevas solo descargó las 9 viejas). Track y álbum son
+    // contenido estable y sí usan disco-caché. El caché en RAM sigue
+    // para todos (mismo run, sin staleness entre runs). forceRefresh
+    // (--refresh) salta ambos cachés.
+    const type = sourceType(url);
+    const volatile = type === "playlist" || type === "artist";
 
     // 1) LRU en memoria (mismo run)
-    if (this.#cache.has(cacheKey)) {
+    if (!forceRefresh && this.#cache.has(cacheKey)) {
       this.logger.debug(`  💾 Metadatos en RAM-caché para ${url}`);
       return this.#cache.get(cacheKey);
     }
 
     // 2) Disco-caché (sobrevive entre runs)
-    if (this.#diskCache) {
+    if (this.#diskCache && !volatile && !forceRefresh) {
       const hit = this.#diskCache.get(cacheKey);
       if (hit) {
         this.logger.info(`  💾 Metadatos en disco-caché para ${url}`);
         this.#setCache(cacheKey, hit);
         return hit;
       }
+    }
+    if (volatile) {
+      this.logger.debug(
+        `  Lista de ${type}: sin disco-caché (siempre fresca) para ${url}`,
+      );
     }
 
     // 3) Fetch real con spotdl
@@ -93,8 +118,10 @@ export default class SpotifyMetadata {
       const data = JSON.parse(raw);
       const result = Array.isArray(data) ? data : [data];
       this.#setCache(cacheKey, result);
-      // [#MEJORA-CACHE] Guardar en disco-caché para futuros runs.
-      if (this.#diskCache) this.#diskCache.set(cacheKey, result);
+      // [#MEJORA-CACHE] Guardar en disco-caché para futuros runs, salvo
+      // listas volátiles (playlist/artist): su contenido cambia y el
+      // disco-caché las dejaría viejas (ver [#FASE7-CACHE] arriba).
+      if (this.#diskCache && !volatile) this.#diskCache.set(cacheKey, result);
       return result;
     } finally {
       fs.rmSync(tmpFile, { force: true });
