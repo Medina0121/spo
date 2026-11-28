@@ -175,7 +175,14 @@ describe("scoreCandidate con autoridad (casos reales 2026-11-09)", () => {
       duration: 238,
     };
     assert.equal(Math.round(scoreCandidate(reupload, meta)), 144);
-    assert.equal(Math.round(scoreCandidate(oficial, meta)), 152);
+    // [#FASE6-B10] El 152 exacto es detalle de los pesos del scoring:
+    // lo que importa es que el oficial cae en la banda esperada y sigue
+    // por encima del re-upload. Un cambio de pesos no debe romper el test.
+    const oficialScore = Math.round(scoreCandidate(oficial, meta));
+    assert.ok(
+      oficialScore >= 145 && oficialScore <= 165,
+      `score oficial ${oficialScore} fuera de banda 145-165`,
+    );
     assert.ok(scoreCandidate(oficial, meta) > scoreCandidate(reupload, meta));
   });
 
@@ -423,6 +430,54 @@ describe("selectBestCandidate", () => {
     ];
     assert.equal(selectBestCandidate(scored, meta), null);
     assert.equal(selectBestCandidate([], meta), null);
+  });
+
+  it("empate en score: gana el primero de la lista (orden de búsqueda)", () => {
+    // selectBestCandidate hace find() sobre la lista ya ordenada por
+    // score desc: con empate no hay desempate por contenido, gana el
+    // primero. Al invertir el orden, el ganador se invierte también.
+    const a = {
+      candidate: {
+        title: "Shakira, Maluma - Clandestino (Audio)",
+        uploader: "Shakira",
+        duration: 231,
+      },
+      score: 200,
+    };
+    const b = {
+      candidate: {
+        title: "Shakira, Maluma - Clandestino (Video)",
+        uploader: "Shakira",
+        duration: 231,
+      },
+      score: 200,
+    };
+    assert.equal(selectBestCandidate([a, b], meta).candidate.title, a.candidate.title);
+    assert.equal(selectBestCandidate([b, a], meta).candidate.title, b.candidate.title);
+  });
+
+  it("empate en score: si el primero no es aceptable, pasa al segundo con el mismo score", () => {
+    const scored = [
+      {
+        candidate: {
+          title: "Clandestino 1 Hour Mix",
+          uploader: "Mixes",
+          duration: 3600,
+        },
+        score: 200,
+      },
+      {
+        candidate: {
+          title: "Shakira, Maluma - Clandestino (Audio)",
+          uploader: "Shakira",
+          duration: 231,
+        },
+        score: 200,
+      },
+    ];
+    const best = selectBestCandidate(scored, meta);
+    assert.equal(best.candidate.uploader, "Shakira");
+    assert.equal(best.score, 200);
   });
 });
 

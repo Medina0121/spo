@@ -129,7 +129,17 @@ describe("checkProxyHealth", () => {
 });
 
 describe("realEngine con proxy", () => {
-  it("proxy caído (config del repo a 20808, nada escucha): sigue sin proxy y avisa", async () => {
+  it("proxy configurado pero inalcanzable (puerto cerrado): sigue sin proxy y avisa", async () => {
+    // [#FASE6] Antes el test borraba SPOTIFY_PROXY_URL y dependía del
+    // config.json del repo (proxy a 20808) + que nada escuchara ahí.
+    // Eso es doble dependencia del entorno: en Fedora el config.json
+    // de Arturo tiene el proxy activado (v2rayN) y v2rayN escucha en
+    // 20808, así que el health-check pasaba y el test fallaba; en el
+    // sandbox pasaba por la razón contraria (proxy desactivado en el
+    // config de la copia). Ahora apunta a un puerto cerrado de verdad
+    // (freePort) vía SPOTIFY_PROXY_URL: ni el config del repo ni lo
+    // que escuche en 20808 deciden el resultado.
+    const deadPort = await freePort();
     const jobDir = fs.mkdtempSync(path.join(os.tmpdir(), "spo-proxy-off-"));
     try {
       const lines = [];
@@ -139,7 +149,7 @@ describe("realEngine con proxy", () => {
         return { exitCode: 0 };
       };
       const prev = process.env.SPOTIFY_PROXY_URL;
-      delete process.env.SPOTIFY_PROXY_URL;
+      process.env.SPOTIFY_PROXY_URL = `http://127.0.0.1:${deadPort}`;
       try {
         await realEngine({
           url: "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
