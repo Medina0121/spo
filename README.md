@@ -199,7 +199,7 @@ Para activarlo: `deezer.enabled=true` en `config.json` y `CLAVE_ARL` en el `.env
 pnpm test   # node:test + node:assert, sin dependencias nuevas
 ```
 
-Hay 156 tests: scoring de candidatos (anti-mix **y autoridad del uploader**, con los casos reales de la corrida del 2026-11-09: Clandestino, La Temperatura, El Perdedor…), re-etiquetado de metadatos con mutagen (opus/mp3), `SpotifyUrl`, `classifyYtDlpFailure` y TTL de la blacklist, `deepMerge`, `sanitizeFileName`, scoring y verificación de Deezer, la cola con `AbortSignal` (el timeout mata al hijo de verdad), y resolución del ejecutable de Python (`python3 → python → py` con fallback y error claro). La API web suma: ciclo crear → SSE → ZIP, `stripEmojis` (terminal cero emojis), seguridad (rate-limit, allowlist de URLs, validación de job id, headers, traversal, ZIP saneado) y proxy del servidor (resolución env/config, health-check, línea emitida por job). El script manual de Deezer sigue en `pnpm test-deezer` (requiere `CLAVE_ARL` real y descarga de verdad).
+Hay 262 tests (261 pass, 1 skipped sin herramientas externas; ver abajo): scoring de candidatos (anti-mix **y autoridad del uploader**, con los casos reales de la corrida del 2026-11-09: Clandestino, La Temperatura, El Perdedor…), re-etiquetado de metadatos con mutagen (opus/mp3), `SpotifyUrl`, `classifyYtDlpFailure` y TTL de la blacklist, `deepMerge`, `sanitizeFileName`, scoring y verificación de Deezer, la cola con `AbortSignal` (el timeout mata al hijo de verdad), y resolución del ejecutable de Python (`python3 → python → py` con fallback y error claro), robustez (cancelación con signal, timeout con piso, SIGKILL, config corrupta, exit codes), refactor del orchestrator (`run()` con deps inyectados, denylist de `yt_dlp_args`, redacción del logger, rotación de log), Config (ejemplo válido, defaults, archivo ausente) y empate en `selectBestCandidate`. La API web suma: ciclo crear → SSE → ZIP, `stripEmojis` (terminal cero emojis), seguridad (rate-limit, allowlist de URLs, validación de job id, headers, traversal, ZIP saneado) y proxy del servidor (resolución env/config, health-check, línea emitida por job). El script manual de Deezer sigue en `pnpm test-deezer` (requiere `CLAVE_ARL` real y descarga de verdad).
 
 Para que los tests existan, la config ya no se instancia al importar: `Config` se crea en `src/index.js` y se inyecta en `run()`. Los módulos puros no arrastran `config.json`.
 
@@ -286,6 +286,15 @@ SPO_TEST_LIVE=1 pnpm test  # + 1 track real por el pipeline completo (~1 min, ne
 ```
 
 Los tests de API levantan el servidor en un puerto efímero con un `dataDir` temporal y un engine falso que emite eventos y escribe archivos falsos: cubren crear → SSE (vivo + replay) → reporte → ZIP, 400/404/409, cola y limpieza.
+
+### Tests que se saltan según el entorno
+
+Un `skipped` no es un fallo: estos tests se saltan solos cuando el entorno no tiene lo que necesitan, y eso es el estado verde esperado.
+
+- `SPO_TEST_LIVE=1`: 1 test (`run()` en vivo en `test/orchestrator-progress.test.js`) descarga 1 track real de YouTube por el pipeline completo (~1 min, necesita red). Sin la variable, se salta.
+- Sin `ffmpeg`/`ffprobe`: se saltan los tests de verificación de audio (`test/audio-quality.test.js`) y las aserciones de ffprobe en `test/deezer.test.js`.
+- Sin `ffmpeg` + `python` con `mutagen`: se saltan los tests de re-etiquetado (`test/retag.test.js`).
+- Sin `spotdl` en PATH: los tests de `run()` usan deps inyectados y no lo necesitan; solo el test en vivo lo requiere de verdad.
 
 ## Archivos de estado (en `paths.log`)
 

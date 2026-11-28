@@ -10,7 +10,6 @@ import {
   isAcceptableCandidate,
   candidateRejectionReason,
   recentAudioMatches,
-  MIN_ACCEPT_SCORE,
   trackMatchesFile,
   tokenizeArgs,
   splitArtistTitle,
@@ -127,8 +126,23 @@ describe("isAcceptableCandidate", () => {
     assert.equal(isAcceptableCandidate(c, meta, s), false);
   });
 
-  it(`el umbral mínimo es ${MIN_ACCEPT_SCORE}`, () => {
-    assert.ok(MIN_ACCEPT_SCORE > 0);
+  it("umbral mínimo: un oficial con score 40 pasa y con 39 no", () => {
+    // [#FASE6-B10] Antes el test usaba la constante bajo test como
+    // expectativa (`MIN_ACCEPT_SCORE > 0`), así que pasaba aunque el
+    // valor cambiara. Los literales 40/80 fijan la decisión de Fase 2:
+    // si alguien cambia el umbral, este test debe cambiar con él.
+    const c = { title: "Bad Bunny - Dakiti", uploader: "Bad Bunny", duration: 205 };
+    assert.equal(candidateRejectionReason(c, meta, 40), null);
+    assert.match(candidateRejectionReason(c, meta, 39), /score 39 < 40/);
+  });
+
+  it("umbral no oficial: score 80 pasa y 79 no", () => {
+    const c = { title: "Bad Bunny - Dakiti", uploader: "RandomChannel", duration: 205 };
+    assert.equal(candidateRejectionReason(c, meta, 80), null);
+    assert.match(
+      candidateRejectionReason(c, meta, 79),
+      /score 79 < 80 para canal no oficial/,
+    );
   });
 });
 
