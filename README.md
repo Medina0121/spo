@@ -99,7 +99,7 @@ Los valores importantes:
 - `spotify.bitrate`: `"disable"` (pass-through, sin re-encode) o `"192k"`, `"320k"`. Se pasa tal cual a yt-dlp.
 - `spotify.use_spotdl_download`: `false` por defecto. Cuando es `false`, no se invoca `spotdl download` y **todas** las pistas se resuelven vía yt-dlp con búsqueda. Ahorra ~1:30–2 min por run cuando spotdl no aporta nada.
 - `spotify.sync_metadata`: `false` por defecto. Si es `true`, corre `spotdl meta` por archivo (20 s c/u). Tras 3 timeouts seguidos, el sync se deshabilita 7 días (ver `logs/meta-sync-failures.json`).
-- `spotify.yt_dlp_args`: argumentos extra para yt-dlp (cookies, fragmentos, etc.).
+- `spotify.yt_dlp_args`: argumentos extra para yt-dlp (cookies, fragmentos, etc.). Hay denylist: `--exec`, `--config-location`, `--batch-file`, `--cookies` (archivo), `--remote-components`, `--plugin-dirs`, `--postprocessor-args` y `--downloader-args` se rechazan con error de config. `--cookies-from-browser` y `--downloader`/`--external-downloader` (aria2c) sí están permitidos.
 - `spotify.force_ipv4`: `true` por defecto. Pasa `--force-ipv4` a yt-dlp en búsqueda, descarga y probeUrl. En redes con IPv6 roto (Infinitum) sin esto la búsqueda se cuelga 60 s y falla con 0 candidatos; ponlo en `false` solo si tu red tiene IPv6 sano y quieres desactivarlo.
 - `deezer.enabled`: `false` por defecto. Ver "Deezer".
 - `spotify.python_executable`: qué Python usar (`"python"` por defecto; en Fedora suele ser `python3`, se resuelve solo con fallback `python3 → python → py`).
@@ -295,6 +295,7 @@ Los tests de API levantan el servidor en un puerto efímero con un `dataDir` tem
 - `meta-sync-failures.json`: salud de `spotdl meta`. Con el sync apagado queda en `{"failures": 0}` (archivo base al arrancar, no un error).
 - `lyrics-providers.json`: qué proveedor dio cada `.lrc`.
 - `cookies.txt`: cookies de Firefox cacheadas (6 h). Son cookies de sesión: no las compartas ni las subas a ningún lado.
+- `spotify-dl.log`: log del CLI. Rota solo al arrancar si supera 10 MB (`spotify-dl.1.log`, `.2.log`, `.3.log`).
 
 Ninguno de estos archivos se commitea (están en `.gitignore`).
 

@@ -12,6 +12,8 @@ import {
 import AppError from "../errors/AppError.js";
 // [#11] sanitizador centralizado
 import { sanitizeFileName } from "../utils/files.js";
+// [#FASE5-M16] Sanitizador de secretos en strings (ARL en errores externos).
+import { sanitizeSecrets } from "../logger.js";
 // [#FIX-DEEZER-SCORE] Scoring de resultados y tope de calidad gratuita.
 import {
   scoreDeezerResult,
@@ -71,8 +73,11 @@ export default class DeezerDownloader {
       this.#logger.info("  🎧 Sesión de Deezer inicializada.");
       return this.#session;
     } catch (err) {
+      // [#FASE5-M16] El mensaje de gerdur-core puede traer el ARL: se
+      // sanitiza antes de interpolarlo (el AppError viaja al log y al
+      // reporte parcial; pino `redact` no cubre strings).
       throw new AppError(
-        `No se pudo crear la sesión de Deezer: ${err.message}`,
+        `No se pudo crear la sesión de Deezer: ${sanitizeSecrets(err.message)}`,
         "DEEZER_INIT_FAILED",
       );
     }

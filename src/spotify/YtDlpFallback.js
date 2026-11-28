@@ -8,6 +8,8 @@ import Process from "../utils/Process.js";
 import { resolvePythonExecutable } from "../utils/python.js";
 // [#11] Importamos el sanitizador central
 import { sanitizeFileName } from "../utils/files.js";
+// [#FASE5-M12] Tokenizador de argv (también lo usa Config).
+import { tokenizeArgs } from "../utils/args.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RETAG_SCRIPT = path.join(__dirname, "..", "utils", "retag.py");
@@ -16,30 +18,10 @@ const YTDLP_OUTPUT_TEMPLATE = "%(artist,uploader)s - %(title)s.%(ext)s";
 const AUDIO_EXTENSIONS = [".mp3", ".m4a", ".opus", ".ogg", ".flac", ".webm"];
 
 // ── Utilidades exportadas ───────────────────────────────────
-export function tokenizeArgs(str) {
-  const tokens = [];
-  let cur = "";
-  let quote = null;
-  for (let i = 0; i < str.length; i++) {
-    const c = str[i];
-    if (quote) {
-      if (c === quote) quote = null;
-      else if (c === "\\" && i + 1 < str.length) cur += str[++i];
-      else cur += c;
-    } else if (c === '"' || c === "'") {
-      quote = c;
-    } else if (/\s/.test(c)) {
-      if (cur) {
-        tokens.push(cur);
-        cur = "";
-      }
-    } else {
-      cur += c;
-    }
-  }
-  if (cur) tokens.push(cur);
-  return tokens;
-}
+// [#FASE5-M12] tokenizeArgs vive en utils/args.js (Config también lo
+// usa para validar yt_dlp_args). Se re-exporta para no romper los
+// imports existentes (test/scoring.test.js).
+export { tokenizeArgs } from "../utils/args.js";
 
 function shlexQuote(str) {
   return `"${String(str).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;

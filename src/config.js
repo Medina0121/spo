@@ -5,10 +5,30 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import AppError from "./errors/AppError.js";
 import { deepMerge } from "./utils/deepMerge.js";
+import { tokenizeArgs } from "./utils/args.js";
 import "dotenv/config";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = path.join(__dirname, "..", "config.json");
+
+// [#FASE5-M12] Flags prohibidos en spotify.yt_dlp_args: ejecución
+// arbitraria o lectura de archivos fuera del proyecto. --downloader /
+// --external-downloader NO están aquí (aria2c es una función soportada
+// explícitamente) y --cookies-from-browser tampoco (es como se leen las
+// cookies de Firefox/Chrome). --cookies (archivo) sí está prohibido:
+// usa --cookies-from-browser en su lugar.
+const YT_DLP_FORBIDDEN_FLAGS = Object.freeze([
+  "--exec",
+  "--exec-before-download",
+  "--exec-after-download",
+  "--config-location",
+  "--batch-file",
+  "--cookies",
+  "--remote-components",
+  "--plugin-dirs",
+  "--postprocessor-args",
+  "--downloader-args",
+]);
 
 const DEFAULTS = {
   concurrency: 2,
@@ -195,6 +215,27 @@ export class Config {
 
     if (this.#config.spotify.proxy.enabled && !this.#config.spotify.proxy.url)
       errors.push("proxy habilitado pero url vacía");
+
+    // [#FASE5-M12] spotify.yt_dlp_args es inyección de argv en yt-dlp
+    // por diseño: quien controle config.json puede meter --exec y
+    // ejecutar comandos. Se rechazan los flags peligrosos con error
+    // claro (no warn silencioso: un --exec accidental no debe pasar).
+    {
+      const rawArgs = this.#rawUser.spotify?.yt_dlp_args;
+      if (typeof rawArgs === "string" && rawArgs.trim() !== "") {
+        const bad = tokenizeArgs(rawArgs).filter((t) =>
+          YT_DLP_FORBIDDEN_FLAGS.some(
+            (f) => t === f || t.startsWith(`${f}=`),
+          ),
+        );
+        if (bad.length > 0) {
+          errors.push(
+            `spotify.yt_dlp_args usa flag(s) prohibido(s): ${[...new Set(bad)].join(", ")} ` +
+              `(ejecución arbitraria o archivos fuera del proyecto; quítalos de config.json)`,
+          );
+        }
+      }
+    }
 
     // [#FASE4-M13] Claves desconocidas: un typo (spotify.thread)
     // se aceptaba en silencio y el valor real nunca se aplicaba.

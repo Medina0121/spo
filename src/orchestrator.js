@@ -42,12 +42,65 @@ import LyricsProviderStore from "./utils/LyricsProviderStore.js";
 import { verifyReplacementFile } from "./deezer/verifyReplacement.js";
 import { effectiveQuality } from "./deezer/scoring.js";
 
-// [#FIX-TESTS] La config se instancia bajo demanda (getConfig) y
-// run() puede inyectar otra: antes el import eager de config.js
-// impedía testear cualquier módulo que la importara.
-let config = getConfig();
+// [#FASE5-C5] Sin config global mutable: antes `let config =
+// getConfig()` a nivel de módulo y run() lo reasignaba con el override,
+// así que dos run() seguidos (o un test y el run siguiente) compartían
+// y sobrescribían la config. Ahora cada run() recibe su config por
+// parámetro (o la crea dentro, con getConfig()) y las fases la reciben
+// también por parámetro. La instancia de Config es de solo lectura tras
+// construirse, así que compartirla entre runs es seguro; lo que se
+// eliminó fue la reasignación del global.
 
 const EMPTY_STATS = () => ({ downloaded: [], skipped: [], failed: [] });
+
+// [#FASE5-B9] Una sola numeración de fases: antes los comentarios decían
+// "Fase 8 = reporte" mientras run() hacía limpieza en "Fase 8", recálculo
+// en "Fase 9" y resumen en "Fase 10", y los emits SSE solo cubrían 7
+// fases. Cada fase tiene id, nombre (SSE) y etiqueta; comentarios y
+// emits usan esta tabla.
+export const PHASES = Object.freeze({
+  DOWNLOAD: { id: 1, name: "download", label: "Descarga principal" },
+  PRELIM_SUMMARY: { id: 2, name: "prelim-summary", label: "Resumen preliminar" },
+  URL_FALLBACK: { id: 3, name: "url-fallback", label: "Fallback por URL" },
+  SEARCH_FALLBACK: { id: 4, name: "search-fallback", label: "Fallback por búsqueda" },
+  DEEZER_UPGRADE: { id: 5, name: "deezer", label: "Upgrade de calidad con Deezer" },
+  LYRICS: { id: 6, name: "lyrics", label: "Letras" },
+  METADATA_SYNC: { id: 7, name: "metadata-sync", label: "Sync de metadatos" },
+  CLEANUP: { id: 8, name: "cleanup", label: "Limpieza" },
+  RECALC: { id: 9, name: "recalc", label: "Recálculo final" },
+  REPORT: { id: 10, name: "report", label: "Resumen y reporte" },
+});
+
+// [#FASE5-A8] Una sola forma de correr trabajo en cola: antes cada fase
+// repetía `new DownloadQueue(n, { signal })` + map + allSettled (6
+// veces). El task recibe (item, signal, index); timeoutMs es opcional
+// (sin él, la cola usa su default).
+export async function runInQueue(items, { concurrency, signal, timeoutMs, task }) {
+  const queue = new DownloadQueue(concurrency, { signal });
+  const tasks = items.map((item, index) =>
+    queue.add((s) => task(item, s, index), { timeoutMs }),
+  );
+  return Promise.allSettled(tasks);
+}
+
+// [#FASE5-A8] Artistas como array para el evento de pista y el
+// reporte: antes cada sitio repetía el ternario artists/artist/[].
+export function artistsOf(track) {
+  if (track?.artists?.length) return track.artists;
+  if (track?.artist) return [track.artist];
+  return [];
+}
+
+// [#FASE5-A8] Un solo constructor del evento de pista para el SSE:
+// antes cada fase armaba el objeto a mano (4 sitios con fallbacks
+// distintos). La fuente real la registra el emit wrapper de run()
+// (trackSources); aquí solo se construye el evento.
+export function trackEvent({ title, artists, status, source = "unknown", lyrics = false, file = null, reason = null }) {
+  return {
+    type: "track",
+    track: { title, artists, status, source, lyrics, file, reason },
+  };
+}
 
 // [#FASE3-A7/M1] Meta completa de Spotify para re-etiquetado: antes
 // solo viajaban album/date/track/cover; ISRC, albumartist, disco,
@@ -178,7 +231,7 @@ export function trackDisplayName(track) {
 // ─────────────────────────────────────────────
 async function downloadPhase(
   inputs,
-  { downloader, metadata, destination, concurrency, onProgress, signal },
+  { downloader, metadata, destination, concurrency, onProgress, signal, config },
 ) {
   const emit = createProgressEmitter(onProgress);
   // [#NEW-SPOTDL-SKIP] Leemos el flag una sola vez por run. Si está en
@@ -186,89 +239,86 @@ async function downloadPhase(
   // devolvemos stats vacíos. La fase 4 (fallback por búsqueda) verá
   // TODAS las pistas como "faltantes" y las resolverá vía yt-dlp.
   const useSpotdl = config.get("spotify.use_spotdl_download", false);
-  const queue = new DownloadQueue(concurrency, { signal });
 
   // [#FIX-URLS] `inputs` ya son SpotifyUrl validados en run()
   // (las inválidas se listaron y se ignoraron). La fuente es la URL
   // CANÓNICA (sin ?si=...): misma playlist, misma clave de caché.
-  const tasks = inputs.map((spotify) => {
-    const source = spotify.canonical();
+  return runInQueue(inputs, {
+    concurrency,
+    signal,
+    timeoutMs: DOWNLOAD_TASK_TIMEOUT_MS,
+    task: async (spotify, signal) => {
+      const source = spotify.canonical();
 
-    // [#FIX-QUEUE-TIMEOUT] Pasamos timeout explícito por tarea para que
-    // metadata.fetch (timeout interno 30 min) pueda terminar sin que el
-    // DownloadQueue lo mate a los 20 min. Ver constante arriba.
-    return queue.add(
-      async (signal) => {
-        logger.info(`▶ Procesando ${spotify.type}`, {
-          id: spotify.id,
-          url: source,
+      // [#FIX-QUEUE-TIMEOUT] Pasamos timeout explícito por tarea para que
+      // metadata.fetch (timeout interno 30 min) pueda terminar sin que el
+      // DownloadQueue lo mate a los 20 min. Ver constante arriba.
+      logger.info(`▶ Procesando ${spotify.type}`, {
+        id: spotify.id,
+        url: source,
+      });
+      emit({ type: "line", text: `▶ Procesando ${spotify.type}`, level: "info" });
+
+      // Metadata ANTES del download (para tener la lista de pistas
+      // aunque el download falle parcialmente). Esto sigue corriendo
+      // incluso si saltamos spotdl download: la necesitamos para la
+      // fase 4 y para el reporte final.
+      let metadataTracks = [];
+      let metadataOk = true;
+      try {
+        metadataTracks = await metadata.fetch(source, signal);
+        logger.info(`  ${metadataTracks.length} pista(s) detectada(s).`);
+        emit({ type: "line", text: `  ${metadataTracks.length} pista(s) detectada(s).`, level: "info" });
+      } catch (err) {
+        metadataOk = false;
+        logger.warn(`  No se pudieron leer metadatos: ${err.message}`);
+        emit({ type: "line", text: `  No se pudieron leer metadatos: ${err.message}`, level: "warn" });
+      }
+
+      // [#NEW-SPOTDL-SKIP] Camino rápido: no invocamos spotdl download.
+      // Devolvemos la forma esperada por summarizeResults (source +
+      // metadataTracks + stats) para no romper fases posteriores.
+      if (!useSpotdl) {
+        logger.info(
+          "  ⏭ spotdl download deshabilitado " +
+            "(spotify.use_spotdl_download=false). " +
+            "Se resolverán todas las pistas vía fallback yt-dlp (búsqueda).",
+        );
+        emit({
+          type: "line",
+          text: "  ⏭ spotdl download deshabilitado (spotify.use_spotdl_download=false). Se resolverán todas las pistas vía fallback yt-dlp (búsqueda).",
+          level: "info",
         });
-        emit({ type: "line", text: `▶ Procesando ${spotify.type}`, level: "info" });
+        return {
+          source,
+          metadataTracks,
+          metadataOk,
+          stats: EMPTY_STATS(),
+        };
+      }
 
-        // Metadata ANTES del download (para tener la lista de pistas
-        // aunque el download falle parcialmente). Esto sigue corriendo
-        // incluso si saltamos spotdl download: la necesitamos para la
-        // fase 4 y para el reporte final.
-        let metadataTracks = [];
-        let metadataOk = true;
-        try {
-          metadataTracks = await metadata.fetch(source, signal);
-          logger.info(`  ${metadataTracks.length} pista(s) detectada(s).`);
-          emit({ type: "line", text: `  ${metadataTracks.length} pista(s) detectada(s).`, level: "info" });
-        } catch (err) {
-          metadataOk = false;
-          logger.warn(`  No se pudieron leer metadatos: ${err.message}`);
-          emit({ type: "line", text: `  No se pudieron leer metadatos: ${err.message}`, level: "warn" });
-        }
-
-        // [#NEW-SPOTDL-SKIP] Camino rápido: no invocamos spotdl download.
-        // Devolvemos la forma esperada por summarizeResults (source +
-        // metadataTracks + stats) para no romper fases posteriores.
-        if (!useSpotdl) {
-          logger.info(
-            "  ⏭ spotdl download deshabilitado " +
-              "(spotify.use_spotdl_download=false). " +
-              "Se resolverán todas las pistas vía fallback yt-dlp (búsqueda).",
-          );
-          emit({
-            type: "line",
-            text: "  ⏭ spotdl download deshabilitado (spotify.use_spotdl_download=false). Se resolverán todas las pistas vía fallback yt-dlp (búsqueda).",
-            level: "info",
-          });
-          return {
-            source,
-            metadataTracks,
-            metadataOk,
-            stats: EMPTY_STATS(),
-          };
-        }
-
-        try {
-          const result = await downloader.download(source, destination, signal);
-          return { ...result, source, metadataTracks, metadataOk };
-        } catch (err) {
-          // [#FIX-CRITICAL] Antes, si downloader.download() lanzaba (timeout
-          // de spotdl, crash, etc.), perdíamos metadataTracks y TODAS las
-          // fases siguientes fallaban silenciosamente:
-          //   - no había allTracks → fase 4 no recuperaba por búsqueda
-          //   - recoveredFiles quedaba vacío → fase 7 no sincronizaba
-          // Ahora adjuntamos metadataTracks al error para preservar el
-          // pipeline. summarizeResults lo extrae de r.reason.
-          err.metadataTracks = metadataTracks;
-          err.metadataOk = metadataOk;
-          err.source = source;
-          throw err;
-        }
-      },
-      { timeoutMs: DOWNLOAD_TASK_TIMEOUT_MS },
-    );
+      try {
+        const result = await downloader.download(source, destination, signal);
+        return { ...result, source, metadataTracks, metadataOk };
+      } catch (err) {
+        // [#FIX-CRITICAL] Antes, si downloader.download() lanzaba (timeout
+        // de spotdl, crash, etc.), perdíamos metadataTracks y TODAS las
+        // fases siguientes fallaban silenciosamente:
+        //   - no había allTracks → fase 4 no recuperaba por búsqueda
+        //   - recoveredFiles quedaba vacío → fase 7 no sincronizaba
+        // Ahora adjuntamos metadataTracks al error para preservar el
+        // pipeline. summarizeResults lo extrae de r.reason.
+        err.metadataTracks = metadataTracks;
+        err.metadataOk = metadataOk;
+        err.source = source;
+        throw err;
+      }
+    },
   });
-
-  return Promise.allSettled(tasks);
 }
 
 // ─────────────────────────────────────────────
-// FASE 2: Resumen preliminar
+// [PHASES.PRELIM_SUMMARY] Resumen preliminar
 // ─────────────────────────────────────────────
 function summarizeResults(results) {
   let downloaded = 0;
@@ -322,25 +372,24 @@ function summarizeResults(results) {
 }
 
 // ─────────────────────────────────────────────
-// Helper: renombrado consistente para fallback por URL
+// [#FASE5-A8] Renombrado canónico ÚNICO. Antes había dos: renameForUrlFallback
+// (con .lrc) y un rename inline en searchFallbackPhase (sin .lrc, con
+// comportamiento distinto). El núcleo vive en renameFileTo (pista
+// conocida); renameToCanonical busca la pista por nombre de archivo
+// (fallback por URL) y delega en él.
 // ─────────────────────────────────────────────
-async function renameForUrlFallback(file, allTracks, destination) {
-  if (!file || !fs.existsSync(file)) return { file, track: null };
+export async function renameFileTo(file, track, destination) {
+  if (!file || !track || !fs.existsSync(file)) return file;
 
-  const filename = path.basename(file);
-  const match = allTracks.find((t) => trackMatchesFile(t, filename));
-  if (!match) return { file, track: null };
-
-  const artists = match.artists?.length
-    ? match.artists.join(", ")
-    : match.artist || "Unknown";
-  const expectedBase = sanitizeFileName(`${artists} - ${match.name}`);
+  const artists = track.artists?.length
+    ? track.artists.join(", ")
+    : track.artist || "Unknown";
+  const expectedBase = sanitizeFileName(`${artists} - ${track.name}`);
   const ext = path.extname(file);
   const expectedPath = path.join(destination, expectedBase + ext);
 
-  if (path.basename(file) === expectedBase + ext)
-    return { file, track: match };
-  if (fs.existsSync(expectedPath)) return { file, track: match };
+  if (path.basename(file) === expectedBase + ext) return file;
+  if (fs.existsSync(expectedPath)) return file;
 
   try {
     await renameWithRetry(file, expectedPath);
@@ -356,11 +405,22 @@ async function renameForUrlFallback(file, allTracks, destination) {
     }
 
     logger.info(`  📁 Renombrado → ${expectedBase}${ext}`);
-    return { file: expectedPath, track: match };
+    return expectedPath;
   } catch (err) {
     logger.warn(`  ⚠️ No se pudo renombrar: ${err.message}`);
-    return { file, track: match };
+    return file;
   }
+}
+
+export async function renameToCanonical(file, allTracks, destination) {
+  if (!file || !fs.existsSync(file)) return { file, track: null };
+
+  const filename = path.basename(file);
+  const match = allTracks.find((t) => trackMatchesFile(t, filename));
+  if (!match) return { file, track: null };
+
+  const renamed = await renameFileTo(file, match, destination);
+  return { file: renamed, track: match };
 }
 
 // ─────────────────────────────────────────────
@@ -380,6 +440,7 @@ async function urlFallbackPhase(
     knownFailedUrls,
     onProgress,
     signal,
+    config,
   },
 ) {
   const emit = createProgressEmitter(onProgress);
@@ -436,11 +497,15 @@ async function urlFallbackPhase(
     `↻ Reintentando ${toRetry.length} URL(s) con yt-dlp (concurrencia 2)...`,
   );
   emit({ type: "line", text: `↻ Reintentando ${toRetry.length} URL(s) con yt-dlp (concurrencia 2)...`, level: "info" });
-  const queue = new DownloadQueue(2, { signal });
 
-  const retryTasks = toRetry.map((entry) =>
-    queue.add(
-      async (signal) => {
+  const retryResults = await runInQueue(toRetry, {
+    concurrency: 2,
+    signal,
+    // [#FIX-QUEUE-TIMEOUT] Timeout explícito: 1 descarga yt-dlp son
+    // hasta 3 intentos × 5 min. Antes usaba el default de 20 min
+    // sin cancelar el trabajo real.
+    timeoutMs: 20 * 60_000,
+    task: async (entry, signal) => {
         const { url } = typeof entry === "string" ? { url: entry } : entry;
         // [#FASE2-A3] Scoring previo: antes se descargaba la URL a
         // ciegas. Ahora se sondea (yt-dlp --dump-json) y el candidato
@@ -485,15 +550,8 @@ async function urlFallbackPhase(
           const reason = classifyYtDlpFailure(err.tail || err.message || "");
           return { url, ok: false, error: err.message, reason };
         }
-      },
-      // [#FIX-QUEUE-TIMEOUT] Timeout explícito: 1 descarga yt-dlp son
-      // hasta 3 intentos × 5 min. Antes usaba el default de 20 min
-      // sin cancelar el trabajo real.
-      { timeoutMs: 20 * 60_000 },
-    ),
-  );
-
-  const retryResults = await Promise.allSettled(retryTasks);
+    },
+  });
   // [#FASE4-M7] Iterar con índice: si la tarea fue rechazada,
   // r.value no existe y antes se registraba "?" como URL fallida.
   // Ahora se usa la entrada original (toRetry[i]) como identidad.
@@ -506,7 +564,7 @@ async function urlFallbackPhase(
 
       if (r.value.file && fs.existsSync(r.value.file)) {
         const { file: finalFile, track: matchedTrack } =
-          await renameForUrlFallback(r.value.file, allTracks, destination);
+          await renameToCanonical(r.value.file, allTracks, destination);
         recoveredFiles.add(finalFile);
         // [#FIX2-METADATA] El fallback por URL descarga sin meta
         // (nombre y tags del video). Si se identificó la pista de
@@ -536,22 +594,13 @@ async function urlFallbackPhase(
           embedLyricsInTags(finalFile, matchedTrack, attachResult, fallback);
         }
         if (matchedTrack) {
-          emit({
-            type: "track",
-            track: {
-              title: matchedTrack.name,
-              artists: matchedTrack.artists?.length
-                ? matchedTrack.artists
-                : matchedTrack.artist
-                  ? [matchedTrack.artist]
-                  : [],
-              status: "ok",
-              source: "unknown",
-              lyrics: Boolean(attachResult?.provider),
-              file: path.basename(finalFile),
-              reason: null,
-            },
-          });
+          emit(trackEvent({
+            title: matchedTrack.name,
+            artists: artistsOf(matchedTrack),
+            status: "ok",
+            lyrics: Boolean(attachResult?.provider),
+            file: path.basename(finalFile),
+          }));
         }
       }
     } else {
@@ -579,7 +628,7 @@ async function urlFallbackPhase(
 }
 
 // ─────────────────────────────────────────────
-// FASE 4: Fallback por búsqueda
+// [PHASES.SEARCH_FALLBACK] Fallback por búsqueda
 // ─────────────────────────────────────────────
 async function searchFallbackPhase(
   missingTracks,
@@ -588,6 +637,12 @@ async function searchFallbackPhase(
   const emit = createProgressEmitter(onProgress);
   let recoveredBySearch = 0;
   const stillNotFoundTracks = [];
+  // [#FASE5-M7] El mapa se declara ANTES del early return: antes vivía
+  // después del allSettled y el return temprano lo referenciaba en TDZ
+  // (ReferenceError) cuando no había pistas faltantes (p. ej. re-correr
+  // una playlist ya descargada). Bug latente de Fase 4, nunca disparado
+  // en vivo porque siempre había pistas faltantes.
+  const notFoundReasons = new Map();
 
   if (missingTracks.length === 0) {
     return { recoveredBySearch, stillNotFoundTracks, notFoundReasons };
@@ -597,20 +652,22 @@ async function searchFallbackPhase(
     `🔍 Buscando ${missingTracks.length} pista(s) faltante(s) en YouTube...`,
   );
   emit({ type: "line", text: `🔍 Buscando ${missingTracks.length} pista(s) faltante(s) en YouTube...`, level: "info" });
-  const queue = new DownloadQueue(2, { signal });
 
-  const searchTasks = missingTracks.map((track) => {
-    const artists = track.artists?.length
-      ? track.artists.join(", ")
-      : track.artist || "Unknown";
-    const fullName = `${artists} - ${track.name}`;
-
+  const searchResults = await runInQueue(missingTracks, {
+    concurrency: 2,
+    signal,
     // [#FIX-QUEUE-TIMEOUT] Timeout explícito de 50 min: una
     // búsqueda puede tardar hasta ~48 min (3 queries × (búsqueda 60s +
     // 3 intentos yt-dlp × 5 min)). Antes usaba el default de 20 min y
     // el orquestador registraba "?" como pista no encontrada mientras
     // el proceso fantasma seguía descargando.
-    return queue.add(async (signal) => {
+    timeoutMs: 50 * 60_000,
+    task: async (track, signal) => {
+      const artists = track.artists?.length
+        ? track.artists.join(", ")
+        : track.artist || "Unknown";
+      const fullName = `${artists} - ${track.name}`;
+
       try {
         // [#FIX-MULTIARTIST] Pasamos también el array completo de artists
         // a `meta`. El #buildArgs de YtDlpFallback lo usa para construir
@@ -630,20 +687,7 @@ async function searchFallbackPhase(
         );
 
         if (result.file && fs.existsSync(result.file)) {
-          const ext = path.extname(result.file);
-          const expectedBase = sanitizeFileName(`${artists} - ${track.name}`);
-          const expectedPath = path.join(destination, expectedBase + ext);
-          const currentBase = path.basename(result.file, ext);
-
-          if (currentBase !== expectedBase && !fs.existsSync(expectedPath)) {
-            try {
-              await renameWithRetry(result.file, expectedPath);
-              result.file = expectedPath;
-              logger.info(`  📁 Renombrado → ${expectedBase}${ext}`);
-            } catch (err) {
-              logger.warn(`  ⚠️ No se pudo renombrar: ${err.message}`);
-            }
-          }
+          result.file = await renameFileTo(result.file, track, destination);
           recoveredFiles.add(result.file);
         }
         // [#WEB-PROGRESS] La autoridad del elegido viaja al evento de
@@ -653,14 +697,10 @@ async function searchFallbackPhase(
       } catch (err) {
         return { fullName, ok: false, track, error: err.message };
       }
-    }, { timeoutMs: 50 * 60_000 });
+    },
   });
-
-  const searchResults = await Promise.allSettled(searchTasks);
-  // [#FASE4-M7] Mapa fullName → motivo de fallo, para el reporte
-  // (missingTracks[].reason). Y se itera con índice: si la tarea fue
-  // rechazada, r.value no existe y antes se registraba "?" como pista.
-  const notFoundReasons = new Map();
+  // [#FASE4-M7] Se itera con índice: si la tarea fue rechazada,
+  // r.value no existe y antes se registraba "?" como pista.
   for (let i = 0; i < searchResults.length; i++) {
     const r = searchResults[i];
     if (r.status === "fulfilled" && r.value.ok) {
@@ -691,24 +731,20 @@ async function searchFallbackPhase(
         }
       }
       const st = r.value.track ?? null;
-      emit({
-        type: "track",
-        track: {
-          title: st?.name ?? title ?? r.value.fullName,
-          artists: st?.artists?.length
-            ? st.artists
-            : st?.artist
-              ? [st.artist]
-              : artist
-                ? [artist]
-                : [],
-          status: "ok",
-          source: sourceFromAuthority(r.value.authority),
-          lyrics: lyricsOk,
-          file: r.value.file ? path.basename(r.value.file) : null,
-          reason: null,
-        },
-      });
+      emit(trackEvent({
+        title: st?.name ?? title ?? r.value.fullName,
+        artists: st?.artists?.length
+          ? st.artists
+          : st?.artist
+            ? [st.artist]
+            : artist
+              ? [artist]
+              : [],
+        status: "ok",
+        source: sourceFromAuthority(r.value.authority),
+        lyrics: lyricsOk,
+        file: r.value.file ? path.basename(r.value.file) : null,
+      }));
     } else {
       const name = r.value?.fullName ?? trackDisplayName(missingTracks[i]);
       stillNotFoundTracks.push(name);
@@ -720,34 +756,26 @@ async function searchFallbackPhase(
           ? String(r.reason?.message ?? r.reason ?? "").split("\n")[0]
           : String(r.value?.error ?? "").split("\n")[0];
       notFoundReasons.set(name, reason || "sin match aceptable");
-      emit({
-        type: "track",
-        track: {
-          title: ft?.name ?? name,
-          artists: ft?.artists?.length
-            ? ft.artists
-            : ft?.artist
-              ? [ft.artist]
-              : [],
-          status: "failed",
-          source: "unknown",
-          lyrics: false,
-          file: null,
-          reason: reason || "sin match aceptable",
-        },
-      });
+      emit(trackEvent({
+        title: ft?.name ?? name,
+        artists: artistsOf(ft),
+        status: "failed",
+        lyrics: false,
+        file: null,
+        reason: reason || "sin match aceptable",
+      }));
     }
   }
 
-  return { recoveredBySearch, stillNotFoundTracks };
+  return { recoveredBySearch, stillNotFoundTracks, notFoundReasons };
 }
 
 // ─────────────────────────────────────────────
-// FASE 5: Upgrade a Deezer
+// [PHASES.DEEZER_UPGRADE] Upgrade a Deezer
 // ─────────────────────────────────────────────
 async function deezerUpgradePhase(
   allTracks,
-  { deezerDownloader, destination, lyricsMap, signal },
+  { deezerDownloader, destination, lyricsMap, signal, config },
 ) {
   if (!config.get("deezer.enabled", false)) {
     logger.debug("  ⏭ Deezer deshabilitado, saltando upgrade.");
@@ -763,14 +791,15 @@ async function deezerUpgradePhase(
 
   const audioFilesSnapshot = listAudioFiles(destination);
 
-  const queue = new DownloadQueue(2, { signal });
   let aborted = false;
   let upgraded = 0;
   let skipped = 0;
   let failed = 0;
 
-  const tasks = allTracks.map((track) =>
-    queue.add(async () => {
+  const results = await runInQueue(allTracks, {
+    concurrency: 2,
+    signal,
+    task: async (track) => {
       if (aborted) return { kind: "aborted" };
 
       const artists = track.artists?.length
@@ -857,10 +886,8 @@ async function deezerUpgradePhase(
         );
         return { kind: "fail" };
       }
-    }),
-  );
-
-  const results = await Promise.allSettled(tasks);
+    },
+  });
   for (const r of results) {
     if (r.status !== "fulfilled") {
       failed++;
@@ -887,7 +914,7 @@ async function deezerUpgradePhase(
 }
 
 // ─────────────────────────────────────────────
-// FASE 6: Letras (PARALELIZADA)
+// [PHASES.LYRICS] Letras (PARALELIZADA)
 // ─────────────────────────────────────────────
 async function lyricsPhase(
   allTracks,
@@ -929,10 +956,11 @@ async function lyricsPhase(
   );
   emit({ type: "line", text: `🎵 Buscando letras para ${pending.length} archivo(s) sin .lrc (concurrencia ${concurrency})...`, level: "info" });
 
-  const queue = new DownloadQueue(concurrency, { signal });
 
-  const tasks = pending.map((file) =>
-    queue.add(async () => {
+  const results = await runInQueue(pending, {
+    concurrency,
+    signal,
+    task: async (file) => {
       const lrcPath = path.join(destination, file.replace(/\.[^.]+$/, ".lrc"));
       if (fs.existsSync(lrcPath)) return { file, provider: null };
 
@@ -950,10 +978,8 @@ async function lyricsPhase(
         plain: attachResult?.plain ?? false,
         lyricsPath: attachResult?.path ?? null,
       };
-    }),
-  );
-
-  const results = await Promise.allSettled(tasks);
+    },
+  });
   for (const r of results) {
     if (r.status === "fulfilled" && r.value.provider) {
       if (r.value.plain) {
@@ -973,7 +999,7 @@ async function lyricsPhase(
 }
 
 // ─────────────────────────────────────────────
-// FASE 7: Sync metadatos
+// [PHASES.METADATA_SYNC] Sync metadatos
 // ─────────────────────────────────────────────
 // [#FIX-CREDS] `spotdl meta` corre SIN --client-id/--client-secret.
 // Motivo: spotdl tiene un bug interno y NO pasa las credenciales al
@@ -982,7 +1008,7 @@ async function lyricsPhase(
 // peligroso: el secret quedaba visible con `ps` para cualquier proceso
 // local. Las variables SPOTIFY_CLIENT_ID/SECRET se mantienen en config
 // por si la librería lo corrige, pero el proyecto no las usa.
-async function syncMetadataPhase(recoveredFiles, { processFactory, health, signal }) {
+async function syncMetadataPhase(recoveredFiles, { processFactory, health, signal, config }) {
   const useOfficial = config.get("spotify.use_official_api");
   // [#FIX] Flag para habilitar/deshabilitar el sync completo.
   const syncEnabled = config.get("spotify.sync_metadata", false);
@@ -1010,7 +1036,6 @@ async function syncMetadataPhase(recoveredFiles, { processFactory, health, signa
     `🔄 Sincronizando metadatos con Spotify para ${recoveredFiles.size} archivo(s)...`,
   );
 
-  const queue = new DownloadQueue(3, { signal });
   let okMeta = 0;
   let failMeta = 0;
   // [#FASE4-M15] Tareas saltadas por bailOut (timeout) o por archivo
@@ -1019,8 +1044,10 @@ async function syncMetadataPhase(recoveredFiles, { processFactory, health, signa
   let bailOut = false;
   let sawTimeout = false;
 
-  const tasks = [...recoveredFiles].map((filePath) =>
-    queue.add(async (signal) => {
+  await runInQueue([...recoveredFiles], {
+    concurrency: 3,
+    signal,
+    task: async (filePath, signal) => {
       if (bailOut) {
         skippedMeta++;
         return;
@@ -1055,10 +1082,8 @@ async function syncMetadataPhase(recoveredFiles, { processFactory, health, signa
           );
         }
       }
-    }),
-  );
-
-  await Promise.allSettled(tasks);
+    },
+  });
   logger.info(`✔ Metadatos: ${okMeta} OK, ${failMeta} con error, ${skippedMeta} saltados.`);
 
   if (okMeta > 0) {
@@ -1070,13 +1095,12 @@ async function syncMetadataPhase(recoveredFiles, { processFactory, health, signa
 }
 
 // ─────────────────────────────────────────────
-// FASE 8: Reporte
+// [PHASES.REPORT] Reporte
 // ─────────────────────────────────────────────
 // [#MEJORA-1] Escritura atómica: antes writeFileSync truncaba el archivo
 // y si el proceso moría a mitad (SIGKILL, disco lleno), last-run.json
 // quedaba corrupto y el siguiente run crasheaba al parsear.
-function writeReport(payload) {
-  const logDir = config.get("paths.log");
+function writeReport(payload, logDir) {
   const reportPath = path.join(logDir, "last-run.json");
   const tmpPath = path.join(logDir, `.last-run.${process.pid}.tmp`);
   try {
@@ -1181,12 +1205,86 @@ export function decideExitCode({
 // ─────────────────────────────────────────────
 // ORQUESTADOR PRINCIPAL
 // ─────────────────────────────────────────────
+
+// [#FASE5-A8] Chequeo de mutagen al arrancar: sin él no hay
+// re-etiquetado (los tags quedan con los del video de YouTube).
+// El run sigue, pero el reporte lo dice explícitamente (no un
+// warn-once por instancia que se pierde en el log).
+function checkMutagen(pythonExecutable) {
+  const mutagenCheck = spawnSync(
+    pythonExecutable,
+    ["-c", "import mutagen"],
+    { timeout: 10_000, stdio: "ignore" },
+  );
+  const mutagenAvailable = mutagenCheck.status === 0;
+  if (!mutagenAvailable) {
+    logger.warn(
+      "  ⚠️ mutagen NO disponible en Python: las descargas no se re-etiquetarán " +
+        "con los metadatos de Spotify (los tags quedarán con los del video). " +
+        "Instalalo con `pip install mutagen` (viene con spotdl/yt-dlp).",
+    );
+  }
+  return mutagenAvailable;
+}
+
+// [#FASE5-A8] run() ya no es un monolito: buildPipeline (wiring) ->
+// executePhases (Fase 1-9) -> finalize (reporte y exit code). La
+// persistencia en finally (Fase 4, A8) y el reporte parcial del
+// catch siguen aquí, porque son responsabilidad del run, no de
+// las fases.
 export async function run(
   inputs,
-  { config: configOverride, onProgress, signal } = {},
+  { config: configOverride, onProgress, signal, deps } = {},
 ) {
-  // [#FIX-TESTS] Config inyectable (tests y futuros callers).
-  if (configOverride) config = configOverride;
+  const ctx = await buildPipeline(inputs, {
+    config: configOverride,
+    onProgress,
+    signal,
+    deps,
+  });
+  let exitCode = 1;
+  try {
+    const outcome = await executePhases(ctx);
+    exitCode = finalize(ctx, outcome);
+  } catch (err) {
+    // [#FASE4-A8] Reporte parcial aunque el run lance: el runner web
+    // reconcilia contra last-run.json y sin reporte no sabe qué pasó.
+    // Best-effort: si ni el parcial se puede escribir, se ignora.
+    ctx.persistStateStores();
+    try {
+      writeReport({
+        version: 1,
+        partial: true,
+        startedAt: ctx.startedAtIso,
+        finishedAt: new Date().toISOString(),
+        durationMs: Date.now() - ctx.startedAt,
+        exitCode: 1,
+        timestamp: new Date().toISOString(),
+        error: err.message ?? String(err),
+      }, ctx.logDir);
+    } catch {
+      /* ignorar */
+    }
+    throw err;
+  } finally {
+    ctx.persistStateStores();
+  }
+  return { exitCode };
+}
+
+// [#FASE5-A8] Pipeline de un run: wiring y validaciones previas a
+// las fases. Antes todo esto vivía dentro de run() (monolito de
+// ~580 líneas). buildPipeline devuelve el ctx que consumen
+// executePhases y finalize; `deps` permite inyectar fakes en tests
+// (sin red ni procesos externos).
+async function buildPipeline(
+  inputs,
+  { config: configOverride, onProgress, signal, deps = {} },
+) {
+  // [#FASE5-C5] La config se crea aquí (o se inyecta): nunca más un
+  // global mutable. getConfig() es singleton de solo lectura, así que
+  // compartir la instancia entre runs es seguro.
+  const config = configOverride ?? getConfig();
 
   // [#FASE4-C2] El signal llega de fuera (CLI: Ctrl+C; web: cancelar
   // job). Si ya viene abortado, no arrancar nada.
@@ -1261,25 +1359,13 @@ export async function run(
     config.get("spotify.python_executable"),
     { logger },
   );
-  ensureSpotdl(pythonExecutable);
+  // [#FASE5-A8] En tests con deps inyectados no hay spotdl real:
+  // se saltan los chequeos de dependencias externas.
+  if (!deps.skipDependencyChecks) ensureSpotdl(pythonExecutable);
 
-  // [#FASE3-A18] Chequeo de mutagen al arrancar: sin él no hay
-  // re-etiquetado (los tags quedan con los del video de YouTube).
-  // El run sigue, pero el reporte lo dice explícitamente (no un
-  // warn-once por instancia que se pierde en el log).
-  const mutagenCheck = spawnSync(
-    pythonExecutable,
-    ["-c", "import mutagen"],
-    { timeout: 10_000, stdio: "ignore" },
-  );
-  const mutagenAvailable = mutagenCheck.status === 0;
-  if (!mutagenAvailable) {
-    logger.warn(
-      "  ⚠️ mutagen NO disponible en Python: las descargas no se re-etiquetarán " +
-        "con los metadatos de Spotify (los tags quedarán con los del video). " +
-        "Instalalo con `pip install mutagen` (viene con spotdl/yt-dlp).",
-    );
-  }
+  const mutagenAvailable = deps.skipDependencyChecks
+    ? true
+    : checkMutagen(pythonExecutable);
 
   // [#FIX-PROXY-HEALTH] Health-check del proxy local de letras antes
   // de arrancar: si no responde, QQMusic fallará en cada petición.
@@ -1297,18 +1383,24 @@ export async function run(
     }
   }
 
-  const processFactory = new ProcessFactory(pythonExecutable, ["-m", "spotdl"]);
+  const processFactory =
+    deps.processFactory ??
+    new ProcessFactory(pythonExecutable, ["-m", "spotdl"]);
 
   // [#MEJORA-CACHE] Cachés persistentes entre runs. Se crean ANTES de
   // instanciar SpotifyMetadata y YtDlpFallback para inyectarlos.
   const logDir = config.get("paths.log");
-  const metadataCache = new PersistentCache({
+  const metadataCache =
+    deps.metadataCache ??
+    new PersistentCache({
     filePath: path.join(logDir, "metadata-cache.json"),
     logger,
     ttlMs: config.get("spotify.metadata_cache_ttl_ms", 24 * 3600 * 1000),
     maxEntries: 200,
   });
-  const searchCache = new PersistentCache({
+  const searchCache =
+    deps.searchCache ??
+    new PersistentCache({
     filePath: path.join(logDir, "search-cache.json"),
     logger,
     ttlMs: config.get("spotify.search_cache_ttl_ms", 7 * 24 * 3600 * 1000),
@@ -1320,22 +1412,32 @@ export async function run(
     );
   }
 
-  const metadata = new SpotifyMetadata({
+  const metadata =
+    deps.metadata ??
+    new SpotifyMetadata({
     processFactory,
     logger,
     diskCache: metadataCache,
   });
-  const downloader = new SpotifyDownloader({ processFactory, config, logger });
-  const deezerDownloader = new DeezerDownloader({ config, logger });
-  const fallback = new YtDlpFallback({
+  const downloader =
+    deps.downloader ??
+    new SpotifyDownloader({ processFactory, config, logger });
+  const deezerDownloader =
+    deps.deezerDownloader ??
+    new DeezerDownloader({ config, logger });
+  const fallback =
+    deps.fallback ??
+    new YtDlpFallback({
     config,
     logger,
     diskCache: searchCache,
     pythonExecutable,
   });
-  const lyricsFetcher = new LyricsFetcher(logger, config);
+  const lyricsFetcher = deps.lyricsFetcher ?? new LyricsFetcher(logger, config);
 
-  const knownFailedUrls = new KnownFailedUrls({
+  const knownFailedUrls =
+    deps.knownFailedUrls ??
+    new KnownFailedUrls({
     logDir: config.get("paths.log"),
     logger,
     ttlMs: config.get(
@@ -1345,12 +1447,16 @@ export async function run(
     maxEntries: config.get("spotify.known_failed_urls_max", 500),
   });
   // [#FIX-META-HEALTH] Estado persistente de salud de `spotdl meta`.
-  const metaSyncHealth = new MetaSyncHealth({
+  const metaSyncHealth =
+    deps.metaSyncHealth ??
+    new MetaSyncHealth({
     logDir: config.get("paths.log"),
     logger,
   });
   // [#NEW-LYRICS-PROVIDERS] Mapping persistente basename → provider de letra.
-  const lyricsStore = new LyricsProviderStore({
+  const lyricsStore =
+    deps.lyricsStore ??
+    new LyricsProviderStore({
     logDir: config.get("paths.log"),
     logger,
   });
@@ -1408,359 +1514,453 @@ export async function run(
   const coverMap = new Map();
   const plainLyricsMap = new Map();
 
-  let exitCode = 1;
-  try {
-    // Fase 1: descarga principal (con las URLs ya validadas)
-    emit({ type: "phase", name: "download" });
-    const results = await downloadPhase(validInputs, {
-      downloader,
-      metadata,
+
+  return {
+    config,
+    signal,
+    emit,
+    trackSources,
+    validInputs,
+    startedAt,
+    startedAtIso,
+    logDir,
+    destination,
+    concurrency,
+    useSpotdlDownload,
+    mutagenAvailable,
+    processFactory,
+    metadata,
+    downloader,
+    deezerDownloader,
+    fallback,
+    lyricsFetcher,
+    knownFailedUrls,
+    metaSyncHealth,
+    lyricsStore,
+    metadataCache,
+    searchCache,
+    persistStateStores,
+    lyricsMap,
+    coverMap,
+    plainLyricsMap,
+  };
+}
+
+async function executePhases(ctx) {
+  const {
+    config,
+    signal,
+    emit,
+    validInputs,
+    destination,
+    concurrency,
+    downloader,
+    metadata,
+    deezerDownloader,
+    fallback,
+    lyricsFetcher,
+    knownFailedUrls,
+    metaSyncHealth,
+    lyricsStore,
+    processFactory,
+    lyricsMap,
+    coverMap,
+    plainLyricsMap,
+  } = ctx;
+
+  // [PHASES.DOWNLOAD] Descarga principal
+  emit({ type: "phase", name: PHASES.DOWNLOAD.name });
+  const results = await downloadPhase(validInputs, {
+    downloader,
+    metadata,
+    destination,
+    concurrency,
+    onProgress: emit,
+    signal,
+    config,
+  });
+
+  // [PHASES.PRELIM_SUMMARY] Resumen preliminar
+  const { downloaded, skipped, perJob, allFailedUrls, allTracks } =
+    summarizeResults(results);
+
+  const recoveredFiles = new Set();
+
+  // [PHASES.URL_FALLBACK] Fallback por URL (con auto-blacklist)
+  emit({ type: "phase", name: PHASES.URL_FALLBACK.name });
+  const { recovered, stillFailedUrls, skippedByBlacklist, autoBlacklisted } =
+    await urlFallbackPhase(allFailedUrls, {
+      fallback,
       destination,
-      concurrency,
+      allTracks,
+      lyricsFetcher,
+      recoveredFiles,
+      lyricsMap,
+      coverMap,
+      plainLyricsMap,
+      knownFailedUrls,
       onProgress: emit,
       signal,
+      config,
     });
 
-    // Fase 2: resumen preliminar
-    const { downloaded, skipped, perJob, allFailedUrls, allTracks } =
-      summarizeResults(results);
-
-    const recoveredFiles = new Set();
-
-    // Fase 3: fallback por URL (con auto-blacklist)
-    emit({ type: "phase", name: "url-fallback" });
-    const { recovered, stillFailedUrls, skippedByBlacklist, autoBlacklisted } =
-      await urlFallbackPhase(allFailedUrls, {
-        fallback,
-        destination,
-        allTracks,
-        lyricsFetcher,
-        recoveredFiles,
-        lyricsMap,
-        coverMap,
-        plainLyricsMap,
-        knownFailedUrls,
-        onProgress: emit,
-        signal,
-      });
-
-    // Fase 4: fallback por búsqueda
-    const audioFilesAfterUrl = listAudioFiles(destination);
-    const missingTracks = allTracks.filter(
-      (t) => !audioFilesAfterUrl.some((f) => trackMatchesFile(t, f)),
-    );
-    emit({ type: "phase", name: "search-fallback" });
-    const { recoveredBySearch, stillNotFoundTracks, notFoundReasons } =
-      await searchFallbackPhase(missingTracks, {
-        fallback,
-        destination,
-        lyricsFetcher,
-        recoveredFiles,
-        lyricsMap,
-        coverMap,
-        plainLyricsMap,
-        onProgress: emit,
-        signal,
-      });
-
-    // Fase 5: upgrade de calidad con Deezer
-    emit({ type: "phase", name: "deezer" });
-    const deezerStats = await deezerUpgradePhase(allTracks, {
-      deezerDownloader,
-      destination,
-      lyricsMap,
-      signal,
-    });
-
-    // Fase 6: letras (PARALELIZADA)
-    emit({ type: "phase", name: "lyrics" });
-    await lyricsPhase(allTracks, {
+  // [PHASES.SEARCH_FALLBACK] Fallback por búsqueda
+  const audioFilesAfterUrl = listAudioFiles(destination);
+  const missingTracks = allTracks.filter(
+    (t) => !audioFilesAfterUrl.some((f) => trackMatchesFile(t, f)),
+  );
+  emit({ type: "phase", name: PHASES.SEARCH_FALLBACK.name });
+  const { recoveredBySearch, stillNotFoundTracks, notFoundReasons } =
+    await searchFallbackPhase(missingTracks, {
+      fallback,
       destination,
       lyricsFetcher,
+      recoveredFiles,
       lyricsMap,
+      coverMap,
       plainLyricsMap,
-      fallback,
-      concurrency: 3,
       onProgress: emit,
       signal,
     });
 
-    // Fase 7: sync metadatos (async)
-    emit({ type: "phase", name: "metadata-sync" });
-    const metaSyncStats = await syncMetadataPhase(recoveredFiles, {
-      processFactory,
-      health: metaSyncHealth,
-      signal,
-    });
+  // [PHASES.DEEZER_UPGRADE] Upgrade de calidad con Deezer
+  emit({ type: "phase", name: PHASES.DEEZER_UPGRADE.name });
+  const deezerStats = await deezerUpgradePhase(allTracks, {
+    deezerDownloader,
+    destination,
+    lyricsMap,
+    signal,
+    config,
+  });
 
-    // Fase 8: limpieza AL FINAL
-    const cleaned = cleanOrphanThumbnails(destination);
-    if (cleaned > 0)
-      logger.info(`🧹 ${cleaned} miniatura(s) huérfana(s) eliminada(s)`);
-    // [#FASE4-M14] .part huérfanos de runs interrumpidos (los audios
-    // no son atómicos: spotdl/yt-dlp escriben directo en destino).
-    const cleanedParts = cleanOrphanPartFiles(destination);
-    if (cleanedParts > 0)
-      logger.info(`🧹 ${cleanedParts} archivo(s) .part huérfano(s) eliminado(s)`);
+  // [PHASES.LYRICS] Letras (PARALELIZADA)
+  emit({ type: "phase", name: PHASES.LYRICS.name });
+  await lyricsPhase(allTracks, {
+    destination,
+    lyricsFetcher,
+    lyricsMap,
+    plainLyricsMap,
+    fallback,
+    concurrency: 3,
+    onProgress: emit,
+    signal,
+  });
 
-    // Fase 9: recálculo final
-    const finalAudioFiles = listAudioFiles(destination);
-    const finalMissingTracks = allTracks.filter(
-      (t) => !finalAudioFiles.some((f) => trackMatchesFile(t, f)),
-    );
+  // [PHASES.METADATA_SYNC] Sync metadatos (async)
+  emit({ type: "phase", name: PHASES.METADATA_SYNC.name });
+  const metaSyncStats = await syncMetadataPhase(recoveredFiles, {
+    processFactory,
+    health: metaSyncHealth,
+    signal,
+    config,
+  });
 
-    const stillMissing = finalMissingTracks.length > 0;
-    const criticalFailedUrls = stillMissing ? stillFailedUrls : [];
-    const redundantFailedUrls = stillMissing ? [] : stillFailedUrls;
+  // [PHASES.CLEANUP] Limpieza AL FINAL
+  emit({ type: "phase", name: PHASES.CLEANUP.name });
+  const cleaned = cleanOrphanThumbnails(destination);
+  if (cleaned > 0)
+    logger.info(`🧹 ${cleaned} miniatura(s) huérfana(s) eliminada(s)`);
+  // [#FASE4-M14] .part huérfanos de runs interrumpidos (los audios
+  // no son atómicos: spotdl/yt-dlp escriben directo en destino).
+  const cleanedParts = cleanOrphanPartFiles(destination);
+  if (cleanedParts > 0)
+    logger.info(`🧹 ${cleanedParts} archivo(s) .part huérfano(s) eliminado(s)`);
 
-    const totalPistas = allTracks.length;
-    const totalOk = totalPistas - finalMissingTracks.length;
-    const totalFail = finalMissingTracks.length;
+  // [PHASES.RECALC] Recálculo final
+  emit({ type: "phase", name: PHASES.RECALC.name });
+  const finalAudioFiles = listAudioFiles(destination);
+  const finalMissingTracks = allTracks.filter(
+    (t) => !finalAudioFiles.some((f) => trackMatchesFile(t, f)),
+  );
 
-    // [#NEW-LYRICS-PROVIDERS] Snapshot post-run de letras + persistencia.
-    //   1) Construimos el snapshot desde el disco (no solo del run actual).
-    //   2) Podamos el store a los basenames vigentes (con .mp3 + .lrc).
-    //   3) Mergeamos los providers frescos de este run.
-    //   4) Guardamos.
-    const lyricsSnapshot = buildLyricsSnapshot(
-      destination,
-      lyricsMap,
-      lyricsStore,
-    );
-    lyricsStore.pruneTo(lyricsSnapshot.validKeys);
-    lyricsStore.setMany(lyricsMap);
+  const stillMissing = finalMissingTracks.length > 0;
+  const criticalFailedUrls = stillMissing ? stillFailedUrls : [];
+  const redundantFailedUrls = stillMissing ? [] : stillFailedUrls;
 
-    // [#FASE4-A8] La persistencia de los 5 archivos de estado vive en
-    // el finally de run(): aunque una fase lance, los cachés y la
-    // blacklist no pierden las actualizaciones de este run.
+  const totalPistas = allTracks.length;
+  const totalOk = totalPistas - finalMissingTracks.length;
+  const totalFail = finalMissingTracks.length;
 
-    // [#WEB-PROGRESS] Estado final por pista + resumen. El reporte en
-    // disco (last-run.json) se escribe después de este emit y el runner
-    // lo lee cuando run() resuelve; los stores se persisten en el
-    // finally. La fuente es 'unknown' aquí: el runner conserva la
-    // fuente real que ya llegó por los eventos de búsqueda.
-    emit({ type: "phase", name: "report" });
-    for (const t of allTracks) {
-      const artists = t.artists?.length
-        ? t.artists
-        : t.artist
-          ? [t.artist]
-          : [];
-      const file = finalAudioFiles.find((f) => trackMatchesFile(t, f)) ?? null;
-      const ok = file !== null;
-      emit({
-        type: "track",
-        track: {
-          title: t.name,
-          artists,
-          status: ok ? "ok" : "failed",
-          source: "unknown",
-          lyrics: file ? Boolean(lyricsSnapshot.snapshot[file]) : false,
-          file,
-          // reason null: si una fase anterior ya explicó el fallo (p. ej.
-          // "Sin match aceptable"), esa razón sobrevive en el runner; si
-          // no hay ninguna, el runner pone "sin archivo".
-          reason: null,
-        },
-      });
-    }
-    const official = [...trackSources.values()].filter(
-      (s) => s === "official",
-    ).length;
-    const reuploads = [...trackSources.values()].filter(
-      (s) => s === "reupload",
-    ).length;
-    emit({
-      type: "summary",
-      summary: {
-        total: totalPistas,
-        ok: totalOk,
-        failed: totalFail,
-        withLyrics: lyricsSnapshot.count,
-        official,
-        reuploads,
-      },
-    });
-    emit({ type: "line", text: `Pistas totales:              ${totalPistas}`, level: "info" });
-    emit({ type: "line", text: `Pistas con archivo:          ${totalOk}`, level: "info" });
-    emit({ type: "line", text: `Pistas sin archivo:          ${totalFail}`, level: "info" });
-    emit({ type: "line", text: `Letras en disco (.lrc):      ${lyricsSnapshot.count}/${totalOk}`, level: "info" });
+  // [#NEW-LYRICS-PROVIDERS] Snapshot post-run de letras + persistencia.
+  //   1) Construimos el snapshot desde el disco (no solo del run actual).
+  //   2) Podamos el store a los basenames vigentes (con .mp3 + .lrc).
+  //   3) Mergeamos los providers frescos de este run.
+  //   4) Guardamos.
+  const lyricsSnapshot = buildLyricsSnapshot(
+    destination,
+    lyricsMap,
+    lyricsStore,
+  );
+  lyricsStore.pruneTo(lyricsSnapshot.validKeys);
+  lyricsStore.setMany(lyricsMap);
 
-    // Fase 10: resumen
-    logger.info("─────────── OPERACIONES ───────────");
-    // [#NEW-SPOTDL-SKIP] Si spotdl download está deshabilitado, mostrarlo
-    // explícitamente en lugar de "Descargadas (spotdl): 0" (que induce a
-    // error: parece que spotdl falló, cuando en realidad se saltó).
-    if (useSpotdlDownload) {
-      logger.info(`✔ Descargadas (spotdl):      ${downloaded}`);
-      logger.info(`⏭ Ya existían:               ${skipped}`);
-    } else {
-      logger.info(
-        `⏭ Descargadas (spotdl):      deshabilitado (use_spotdl_download=false)`,
-      );
-    }
-    logger.info(`↻ Recuperadas por URL:       ${recovered}`);
-    logger.info(`🔍 Recuperadas por búsqueda: ${recoveredBySearch}`);
-    if (config.get("deezer.enabled", false)) {
-      logger.info(
-        `🎧 Upgrade Deezer:           ${deezerStats.upgraded} mejoradas`,
-      );
-      if (deezerStats.aborted)
-        logger.warn(`⚠️ Deezer abortado por licencia insuficiente`);
-    }
-    logger.info(`✖ URLs fallidas con yt-dlp:  ${stillFailedUrls.length}`);
-    if (skippedByBlacklist.length > 0)
-      logger.info(`⏭ URLs saltadas (blacklist): ${skippedByBlacklist.length}`);
-    if (autoBlacklisted.length > 0) {
-      logger.info(`🚫 Auto-blacklisteadas este run: ${autoBlacklisted.length}`);
-      for (const { url, reason } of autoBlacklisted)
-        logger.info(`  - ${extractVideoId(url)} (${reason})`);
-    }
+  // [#FASE4-A8] La persistencia de los 5 archivos de estado vive en
+  // el finally de run(): aunque una fase lance, los cachés y la
+  // blacklist no pierden las actualizaciones de este run.
 
-    logger.info("──────── ESTADO POR PISTA ────────");
-    logger.info(`Pistas totales:              ${totalPistas}`);
-    logger.info(`Pistas con archivo:          ${totalOk}`);
-    logger.info(`Pistas sin archivo:          ${totalFail}`);
-    // [#NEW-LYRICS-PROVIDERS] Visibilidad explícita del estado de letras
-    // (post-run, no "descargadas este run").
-    logger.info(
-      `Letras en disco (.lrc):      ${lyricsSnapshot.count}/${totalOk}`,
-    );
+  // [#WEB-PROGRESS] Estado final por pista + resumen. El reporte en
+  // disco (last-run.json) se escribe después de este emit y el runner
+  // lo lee cuando run() resuelve; los stores se persisten en el
+  // finally. La fuente es 'unknown' aquí: el runner conserva la
+  // fuente real que ya llegó por los eventos de búsqueda.
 
-    if (redundantFailedUrls.length > 0) {
-      logger.info(
-        `ℹ️ ${redundantFailedUrls.length} URL(s) fallaron pero su pista ya se recuperó por otra vía:`,
-      );
-      for (const u of redundantFailedUrls) logger.info(`  - ${u}`);
-    }
-    if (criticalFailedUrls.length > 0) {
-      logger.warn("URLs irrecuperables (pista sin archivo):");
-      for (const u of criticalFailedUrls) logger.warn(`  - ${u}`);
-    }
-    if (stillNotFoundTracks.length > 0) {
-      logger.warn("Pistas sin encontrar:");
-      for (const t of stillNotFoundTracks) logger.warn(`  - ${t}`);
-    }
+// [#FIX-EXIT-CODE] Si la metadata falló en TODAS las entradas,
+// allTracks queda vacío y totalFail es 0: antes el run reportaba
+// éxito con "✔ Todas las pistas tienen archivo" y exit code 0,
+// aunque no se descargó nada (spotdl save falló para todo). Ahora
+// es un error explícito con exit code 1.
+// [#FASE4-A13] Playlist con metadata OK pero 0 pistas → exit 2
+// (vacía, no es éxito). La decisión vive en decideExitCode().
+const metadataFailedEverywhere =
+  validInputs.length > 0 &&
+  totalPistas === 0 &&
+  perJob.every((j) => j.metadataOk === false);
 
-    // [#FIX-EXIT-CODE] Si la metadata falló en TODAS las entradas,
-    // allTracks queda vacío y totalFail es 0: antes el run reportaba
-    // éxito con "✔ Todas las pistas tienen archivo" y exit code 0,
-    // aunque no se descargó nada (spotdl save falló para todo). Ahora
-    // es un error explícito con exit code 1.
-    // [#FASE4-A13] Playlist con metadata OK pero 0 pistas → exit 2
-    // (vacía, no es éxito). La decisión vive en decideExitCode().
-    const metadataFailedEverywhere =
-      validInputs.length > 0 &&
-      totalPistas === 0 &&
-      perJob.every((j) => j.metadataOk === false);
-    exitCode = decideExitCode({
-      validInputs,
-      totalPistas,
-      totalFail,
-      metadataFailedEverywhere,
-    });
+return {
+  downloaded,
+  skipped,
+  perJob,
+  allTracks,
+  recovered,
+  stillFailedUrls,
+  skippedByBlacklist,
+  autoBlacklisted,
+  recoveredBySearch,
+  stillNotFoundTracks,
+  notFoundReasons,
+  deezerStats,
+  metaSyncStats,
+  finalMissingTracks,
+  finalAudioFiles,
+  lyricsSnapshot,
+  totalPistas,
+  totalOk,
+  totalFail,
+  metadataFailedEverywhere,
+  stillMissing,
+  criticalFailedUrls,
+  redundantFailedUrls,
+};
+}
 
-    writeReport({
-      version: 1,
-      partial: false,
-      startedAt: startedAtIso,
-      finishedAt: new Date().toISOString(),
-      durationMs: Date.now() - startedAt,
-      exitCode,
-      timestamp: new Date().toISOString(),
-      summary: {
-        downloaded,
-        skipped,
-        recovered,
-        recoveredBySearch,
-        deezerUpgraded: deezerStats.upgraded,
-        deezerFailed: deezerStats.failed,
-        deezerAborted: deezerStats.aborted,
-        // [#FASE4-M15] Sync de metadata (spotdl meta): ok/failed/skipped.
-        metaSync: metaSyncStats,
-        totalPistas,
-        totalOk,
-        totalFail,
-        failedUrls: stillFailedUrls.length,
-        redundantFailedUrls: redundantFailedUrls.length,
-        skippedByBlacklist: skippedByBlacklist.length,
-        autoBlacklisted: autoBlacklisted.length,
-        // [#NEW-LYRICS-PROVIDERS] Ahora refleja "archivos con .lrc en disco"
-        // (snapshot post-run), no "letras descargadas este run".
-        lyricsWithProvider: lyricsSnapshot.count,
-        // [#FASE3-M9] Letras planas (sin sincronizar): no cuentan como
-        // .lrc y van en su propio mapa (plainLyricsByFile).
-        plainLyrics: plainLyricsMap.size,
-        // [#FASE3-A18] Si mutagen falta, el reporte lo dice: el run
-        // siguió, pero sin re-etiquetado.
-        mutagenAvailable,
-        // [#NEW-SPOTDL-SKIP] Marca explícita para que quien lea el JSON
-        // entienda por qué `downloaded=0` y `recoveredBySearch` es alto.
-        spotdlDownloadSkipped: !useSpotdlDownload,
-      },
-      stillFailedUrls,
-      criticalFailedUrls,
-      skippedByBlacklist,
-      autoBlacklisted: autoBlacklisted.map(({ url, reason }) => ({
-        url,
-        videoId: extractVideoId(url),
-        reason,
-      })),
-      stillNotFoundTracks,
-      // [#NEW-LYRICS-PROVIDERS] Snapshot completo (run actual + persistidos).
-      lyricsByFile: lyricsSnapshot.snapshot,
-      // [#FASE3-M9] Letras planas por archivo (basename -> proveedor).
-      plainLyricsByFile: Object.fromEntries(plainLyricsMap),
-      // [#FASE3-M10] Estado de la portada por archivo: "spotify",
-      // "kept-youtube-thumbnail" o "none".
-      coverByFile: Object.fromEntries(coverMap),
-      missingTracks: finalMissingTracks.map((t) => ({
-        name: t.name,
-        artists: t.artists,
-        // [#FASE4-M7] Motivo del último intento (búsqueda); null si la
-        // pista no llegó a la fase de búsqueda.
-        reason: notFoundReasons.get(trackDisplayName(t)) ?? null,
-      })),
-      perJob,
-    });
+function finalize(ctx, outcome) {
+  const {
+    config,
+    emit,
+    trackSources,
+    validInputs,
+    startedAt,
+    startedAtIso,
+    logDir,
+    useSpotdlDownload,
+    mutagenAvailable,
+    coverMap,
+    plainLyricsMap,
+  } = ctx;
+  const {
+    downloaded,
+    skipped,
+    perJob,
+    allTracks,
+    recovered,
+    stillFailedUrls,
+    skippedByBlacklist,
+    autoBlacklisted,
+    recoveredBySearch,
+    stillNotFoundTracks,
+    notFoundReasons,
+    deezerStats,
+    metaSyncStats,
+    finalMissingTracks,
+    finalAudioFiles,
+    lyricsSnapshot,
+    totalPistas,
+    totalOk,
+    totalFail,
+    metadataFailedEverywhere,
+    stillMissing,
+    criticalFailedUrls,
+    redundantFailedUrls,
+  } = outcome;
 
-    if (metadataFailedEverywhere) {
-      logger.error(
-        "No se pudo leer la metadata de ninguna entrada (spotdl save falló para todas). Nada que descargar.",
-      );
-      emit({ type: "line", text: "No se pudo leer la metadata de ninguna entrada (spotdl save falló para todas). Nada que descargar.", level: "error" });
-    } else if (totalFail > 0) {
-      logger.error(`Terminado con ${totalFail} pista(s) sin archivo.`);
-      emit({ type: "line", text: `Terminado con ${totalFail} pista(s) sin archivo.`, level: "error" });
-    } else if (exitCode === 2) {
-      logger.error("Playlist vacía: la metadata se leyó bien pero no trae pistas. Nada que descargar.");
-      emit({ type: "line", text: "Playlist vacía: la metadata se leyó bien pero no trae pistas. Nada que descargar.", level: "error" });
-    } else {
-      logger.info("✔ Todas las pistas tienen archivo.");
-      emit({ type: "line", text: "✔ Todas las pistas tienen archivo.", level: "info" });
-    }
-  } catch (err) {
-    // [#FASE4-A8] Reporte parcial aunque el run lance: el runner web
-    // reconcilia contra last-run.json y sin reporte no sabe qué pasó.
-    // Best-effort: si ni el parcial se puede escribir, se ignora.
-    persistStateStores();
-    try {
-      writeReport({
-        version: 1,
-        partial: true,
-        startedAt: startedAtIso,
-        finishedAt: new Date().toISOString(),
-        durationMs: Date.now() - startedAt,
-        exitCode: 1,
-        timestamp: new Date().toISOString(),
-        error: err.message ?? String(err),
-      });
-    } catch {
-      /* ignorar */
-    }
-    throw err;
-  } finally {
-    persistStateStores();
+  emit({ type: "phase", name: PHASES.REPORT.name });
+  for (const t of allTracks) {
+    const file = finalAudioFiles.find((f) => trackMatchesFile(t, f)) ?? null;
+    const ok = file !== null;
+    emit(trackEvent({
+      title: t.name,
+      artists: artistsOf(t),
+      status: ok ? "ok" : "failed",
+      // reason null: si una fase anterior ya explicó el fallo (p. ej.
+      // "Sin match aceptable"), esa razón sobrevive en el runner; si
+      // no hay ninguna, el runner pone "sin archivo".
+      lyrics: file ? Boolean(lyricsSnapshot.snapshot[file]) : false,
+      file,
+    }));
   }
-  return { exitCode };
+  const official = [...trackSources.values()].filter(
+    (s) => s === "official",
+  ).length;
+  const reuploads = [...trackSources.values()].filter(
+    (s) => s === "reupload",
+  ).length;
+  emit({
+    type: "summary",
+    summary: {
+      total: totalPistas,
+      ok: totalOk,
+      failed: totalFail,
+      withLyrics: lyricsSnapshot.count,
+      official,
+      reuploads,
+    },
+  });
+  emit({ type: "line", text: `Pistas totales:              ${totalPistas}`, level: "info" });
+  emit({ type: "line", text: `Pistas con archivo:          ${totalOk}`, level: "info" });
+  emit({ type: "line", text: `Pistas sin archivo:          ${totalFail}`, level: "info" });
+  emit({ type: "line", text: `Letras en disco (.lrc):      ${lyricsSnapshot.count}/${totalOk}`, level: "info" });
+
+  // [PHASES.REPORT] Resumen
+  logger.info("─────────── OPERACIONES ───────────");
+  // [#NEW-SPOTDL-SKIP] Si spotdl download está deshabilitado, mostrarlo
+  // explícitamente en lugar de "Descargadas (spotdl): 0" (que induce a
+  // error: parece que spotdl falló, cuando en realidad se saltó).
+  if (useSpotdlDownload) {
+    logger.info(`✔ Descargadas (spotdl):      ${downloaded}`);
+    logger.info(`⏭ Ya existían:               ${skipped}`);
+  } else {
+    logger.info(
+      `⏭ Descargadas (spotdl):      deshabilitado (use_spotdl_download=false)`,
+    );
+  }
+  logger.info(`↻ Recuperadas por URL:       ${recovered}`);
+  logger.info(`🔍 Recuperadas por búsqueda: ${recoveredBySearch}`);
+  if (config.get("deezer.enabled", false)) {
+    logger.info(
+      `🎧 Upgrade Deezer:           ${deezerStats.upgraded} mejoradas`,
+    );
+    if (deezerStats.aborted)
+      logger.warn(`⚠️ Deezer abortado por licencia insuficiente`);
+  }
+  logger.info(`✖ URLs fallidas con yt-dlp:  ${stillFailedUrls.length}`);
+  if (skippedByBlacklist.length > 0)
+    logger.info(`⏭ URLs saltadas (blacklist): ${skippedByBlacklist.length}`);
+  if (autoBlacklisted.length > 0) {
+    logger.info(`🚫 Auto-blacklisteadas este run: ${autoBlacklisted.length}`);
+    for (const { url, reason } of autoBlacklisted)
+      logger.info(`  - ${extractVideoId(url)} (${reason})`);
+  }
+
+  logger.info("──────── ESTADO POR PISTA ────────");
+  logger.info(`Pistas totales:              ${totalPistas}`);
+  logger.info(`Pistas con archivo:          ${totalOk}`);
+  logger.info(`Pistas sin archivo:          ${totalFail}`);
+  // [#NEW-LYRICS-PROVIDERS] Visibilidad explícita del estado de letras
+  // (post-run, no "descargadas este run").
+  logger.info(
+    `Letras en disco (.lrc):      ${lyricsSnapshot.count}/${totalOk}`,
+  );
+
+  if (redundantFailedUrls.length > 0) {
+    logger.info(
+      `ℹ️ ${redundantFailedUrls.length} URL(s) fallaron pero su pista ya se recuperó por otra vía:`,
+    );
+    for (const u of redundantFailedUrls) logger.info(`  - ${u}`);
+  }
+  if (criticalFailedUrls.length > 0) {
+    logger.warn("URLs irrecuperables (pista sin archivo):");
+    for (const u of criticalFailedUrls) logger.warn(`  - ${u}`);
+  }
+  if (stillNotFoundTracks.length > 0) {
+    logger.warn("Pistas sin encontrar:");
+    for (const t of stillNotFoundTracks) logger.warn(`  - ${t}`);
+  }
+
+  const exitCode = decideExitCode({
+    validInputs,
+    totalPistas,
+    totalFail,
+    metadataFailedEverywhere,
+  });
+
+  writeReport({
+    version: 1,
+    partial: false,
+    startedAt: startedAtIso,
+    finishedAt: new Date().toISOString(),
+    durationMs: Date.now() - startedAt,
+    exitCode,
+    timestamp: new Date().toISOString(),
+    summary: {
+      downloaded,
+      skipped,
+      recovered,
+      recoveredBySearch,
+      deezerUpgraded: deezerStats.upgraded,
+      deezerFailed: deezerStats.failed,
+      deezerAborted: deezerStats.aborted,
+      // [#FASE4-M15] Sync de metadata (spotdl meta): ok/failed/skipped.
+      metaSync: metaSyncStats,
+      totalPistas,
+      totalOk,
+      totalFail,
+      failedUrls: stillFailedUrls.length,
+      redundantFailedUrls: redundantFailedUrls.length,
+      skippedByBlacklist: skippedByBlacklist.length,
+      autoBlacklisted: autoBlacklisted.length,
+      // [#NEW-LYRICS-PROVIDERS] Ahora refleja "archivos con .lrc en disco"
+      // (snapshot post-run), no "letras descargadas este run".
+      lyricsWithProvider: lyricsSnapshot.count,
+      // [#FASE3-M9] Letras planas (sin sincronizar): no cuentan como
+      // .lrc y van en su propio mapa (plainLyricsByFile).
+      plainLyrics: plainLyricsMap.size,
+      // [#FASE3-A18] Si mutagen falta, el reporte lo dice: el run
+      // siguió, pero sin re-etiquetado.
+      mutagenAvailable,
+      // [#NEW-SPOTDL-SKIP] Marca explícita para que quien lea el JSON
+      // entienda por qué `downloaded=0` y `recoveredBySearch` es alto.
+      spotdlDownloadSkipped: !useSpotdlDownload,
+    },
+    stillFailedUrls,
+    criticalFailedUrls,
+    skippedByBlacklist,
+    autoBlacklisted: autoBlacklisted.map(({ url, reason }) => ({
+      url,
+      videoId: extractVideoId(url),
+      reason,
+    })),
+    stillNotFoundTracks,
+    // [#NEW-LYRICS-PROVIDERS] Snapshot completo (run actual + persistidos).
+    lyricsByFile: lyricsSnapshot.snapshot,
+    // [#FASE3-M9] Letras planas por archivo (basename -> proveedor).
+    plainLyricsByFile: Object.fromEntries(plainLyricsMap),
+    // [#FASE3-M10] Estado de la portada por archivo: "spotify",
+    // "kept-youtube-thumbnail" o "none".
+    coverByFile: Object.fromEntries(coverMap),
+    missingTracks: finalMissingTracks.map((t) => ({
+      name: t.name,
+      artists: t.artists,
+      // [#FASE4-M7] Motivo del último intento (búsqueda); null si la
+      // pista no llegó a la fase de búsqueda.
+      reason: notFoundReasons.get(trackDisplayName(t)) ?? null,
+    })),
+    perJob,
+  }, logDir);
+
+  if (metadataFailedEverywhere) {
+    logger.error(
+      "No se pudo leer la metadata de ninguna entrada (spotdl save falló para todas). Nada que descargar.",
+    );
+    emit({ type: "line", text: "No se pudo leer la metadata de ninguna entrada (spotdl save falló para todas). Nada que descargar.", level: "error" });
+  } else if (totalFail > 0) {
+    logger.error(`Terminado con ${totalFail} pista(s) sin archivo.`);
+    emit({ type: "line", text: `Terminado con ${totalFail} pista(s) sin archivo.`, level: "error" });
+  } else if (exitCode === 2) {
+    logger.error("Playlist vacía: la metadata se leyó bien pero no trae pistas. Nada que descargar.");
+    emit({ type: "line", text: "Playlist vacía: la metadata se leyó bien pero no trae pistas. Nada que descargar.", level: "error" });
+  } else {
+    logger.info("✔ Todas las pistas tienen archivo.");
+    emit({ type: "line", text: "✔ Todas las pistas tienen archivo.", level: "info" });
+  }
+  return exitCode;
 }
