@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import AppError from "./errors/AppError.js";
 import { deepMerge } from "./utils/deepMerge.js";
 import { tokenizeArgs } from "./utils/args.js";
+import { detectSystemMusicDir } from "./utils/musicDir.js";
 import "dotenv/config";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -118,8 +119,18 @@ export class Config {
   // silenciosa los tape, y avisos de claves desconocidas.
   #rawUser = {};
   #warnings = [];
+  // [#PUBLICA-MUSICA] Deps inyectables para la detección de la carpeta
+  // de música (tests). Por defecto, el sistema real.
+  #detectDeps = null;
 
-  constructor({ configPath = CONFIG_PATH, env = process.env } = {}) {
+  constructor({ configPath = CONFIG_PATH, env = process.env, detectDeps = null } = {}) {
+    this.#detectDeps = detectDeps ?? {
+      homedir: os.homedir(),
+      platform: process.platform,
+      env,
+      existsSync: fs.existsSync,
+      readFileSync: (p, enc) => fs.readFileSync(p, enc),
+    };
     this.#load(configPath);
     this.#applyEnvOverrides(env);
     this.#normalizeTypes();
@@ -343,8 +354,42 @@ export class Config {
     }
   }
 
+  // [#PUBLICA-MUSICA] Resuelve paths.music y paths.log.
+  // Música: el config explícito manda siempre; si el usuario no pone
+  // nada, se detecta la carpeta real del sistema (XDG/localizada/
+  // Termux, ver src/utils/musicDir.js) y se usa <detectada>/Spotify;
+  // si no se detecta ninguna, el default ~/Music/Spotify.
+  // Antes se creaba el default con mkdirSync sin mirar nada, y en un
+  // sistema con locale español aparecía un ~/Music nuevo junto al
+  // ~/Música real del usuario.
+  // Logs: el config explícito manda; si no, <music>/logs, anclado a la
+  // raíz compartida (nunca dentro de una subcarpeta por playlist).
   #normalizePaths() {
+    const rawPaths = this.#rawUser.paths ?? {};
+
+    let music;
+    if (typeof rawPaths.music === "string" && rawPaths.music.trim() !== "") {
+      music = expandPath(rawPaths.music);
+    } else {
+      const detected = detectSystemMusicDir(this.#detectDeps);
+      music = detected
+        ? path.join(detected, "Spotify")
+        : path.join(this.#detectDeps.homedir, "Music", "Spotify");
+    }
+    fs.mkdirSync(music, { recursive: true });
+    this.#config.paths.music = music;
+
+    let log;
+    if (typeof rawPaths.log === "string" && rawPaths.log.trim() !== "") {
+      log = expandPath(rawPaths.log);
+    } else {
+      log = path.join(music, "logs");
+    }
+    fs.mkdirSync(log, { recursive: true });
+    this.#config.paths.log = log;
+
     for (const key of Object.keys(this.#config.paths)) {
+      if (key === "music" || key === "log") continue;
       const resolved = expandPath(this.#config.paths[key]);
       fs.mkdirSync(resolved, { recursive: true });
       this.#config.paths[key] = resolved;

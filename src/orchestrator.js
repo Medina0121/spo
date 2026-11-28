@@ -277,6 +277,31 @@ async function downloadPhase(
         emit({ type: "line", text: `  No se pudieron leer metadatos: ${err.message}`, level: "warn" });
       }
 
+      // [#PUBLICA-NOMBRE] Nombre real de la colección para la
+      // subcarpeta (paso 3). Fuente 1: `list_name`, que spotdl save ya
+      // trae en cada pista (verificado en spotdl/types/song.py).
+      // Fuente 2: oEmbed de Spotify, solo si las pistas no lo traen.
+      // Track suelto no lo necesita: queda plano en base.
+      // fetchCollectionName nunca lanza (null si falla) y el typeof
+      // cubre fakes viejos sin el método: un nombre ausente no bloquea
+      // ninguna descarga.
+      let collectionName = null;
+      const named = metadataTracks.find(
+        (t) => typeof t?.list_name === "string" && t.list_name.trim() !== "",
+      );
+      if (named) {
+        collectionName = named.list_name.trim();
+      } else if (
+        !spotify.isSingle &&
+        typeof metadata.fetchCollectionName === "function"
+      ) {
+        collectionName = await metadata.fetchCollectionName(source, signal);
+      }
+      if (collectionName) {
+        logger.info(`  Colección: "${collectionName}" (${spotify.type}).`);
+        emit({ type: "line", text: `  Colección: "${collectionName}" (${spotify.type}).`, level: "info" });
+      }
+
       // [#NEW-SPOTDL-SKIP] Camino rápido: no invocamos spotdl download.
       // Devolvemos la forma esperada por summarizeResults (source +
       // metadataTracks + stats) para no romper fases posteriores.
@@ -295,13 +320,14 @@ async function downloadPhase(
           source,
           metadataTracks,
           metadataOk,
+          collectionName,
           stats: EMPTY_STATS(),
         };
       }
 
       try {
         const result = await downloader.download(source, destination, signal);
-        return { ...result, source, metadataTracks, metadataOk };
+        return { ...result, source, metadataTracks, metadataOk, collectionName };
       } catch (err) {
         // [#FIX-CRITICAL] Antes, si downloader.download() lanzaba (timeout
         // de spotdl, crash, etc.), perdíamos metadataTracks y TODAS las
@@ -313,6 +339,7 @@ async function downloadPhase(
         err.metadataTracks = metadataTracks;
         err.metadataOk = metadataOk;
         err.source = source;
+        err.collectionName = collectionName;
         throw err;
       }
     },

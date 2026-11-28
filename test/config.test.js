@@ -67,3 +67,59 @@ describe("Config: ejemplo y defaults", () => {
     assert.equal(config.get("spotify.client_id"), "id-de-prueba-123");
   });
 });
+
+describe("Config: detección de carpeta de música (fase pública)", () => {
+  // config.json tal cual, sin paths explícitos: la detección decide.
+  function tempConfigRaw(content) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "spo-config-"));
+    const configPath = path.join(dir, "config.json");
+    fs.writeFileSync(configPath, JSON.stringify(content));
+    return configPath;
+  }
+
+  function detectDeps(home) {
+    return {
+      homedir: home,
+      platform: "linux",
+      env: {},
+      existsSync: fs.existsSync,
+      readFileSync: fs.readFileSync,
+    };
+  }
+
+  it("sin paths explícitos, detecta ~/Música y cuelga Spotify y logs ahí", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "spo-home-"));
+    fs.mkdirSync(path.join(home, "Música"), { recursive: true });
+    const config = new Config({
+      configPath: tempConfigRaw({}),
+      detectDeps: detectDeps(home),
+    });
+    assert.equal(config.get("paths.music"), path.join(home, "Música", "Spotify"));
+    assert.equal(config.get("paths.log"), path.join(home, "Música", "Spotify", "logs"));
+    assert.equal(fs.existsSync(path.join(home, "Música", "Spotify", "logs")), true);
+  });
+
+  it("sin paths explícitos y sin carpeta detectada: default ~/Music/Spotify", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "spo-home-"));
+    const config = new Config({
+      configPath: tempConfigRaw({}),
+      detectDeps: detectDeps(home),
+    });
+    assert.equal(config.get("paths.music"), path.join(home, "Music", "Spotify"));
+    assert.equal(config.get("paths.log"), path.join(home, "Music", "Spotify", "logs"));
+  });
+
+  it("paths explícitos mandan sobre la detección", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "spo-home-"));
+    fs.mkdirSync(path.join(home, "Música"), { recursive: true });
+    const custom = path.join(home, "mi-musica");
+    const config = new Config({
+      configPath: tempConfigRaw({
+        paths: { music: custom, log: path.join(custom, "mis-logs") },
+      }),
+      detectDeps: detectDeps(home),
+    });
+    assert.equal(config.get("paths.music"), custom);
+    assert.equal(config.get("paths.log"), path.join(custom, "mis-logs"));
+  });
+});

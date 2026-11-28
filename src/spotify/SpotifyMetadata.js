@@ -5,6 +5,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import AppError from "../errors/AppError.js";
 import SpotifyUrl from "./SpotifyUrl.js";
+import fetch from "node-fetch";
 
 // [#FASE7-CACHE] Tipo de recurso Spotify para decidir el disco-caché.
 // null si la URL no se puede clasificar (comportamiento anterior: cacheable).
@@ -25,11 +26,14 @@ export default class SpotifyMetadata {
   // Persiste entre runs para evitar `spotify save` repetido en la misma
   // playlist. Si no se inyecta, comportamiento idéntico al anterior.
   #diskCache;
+  // [#PUBLICA-NOMBRE] Fetch inyectable (tests): por defecto node-fetch.
+  #fetchFn;
 
-  constructor({ processFactory, logger, diskCache = null }) {
+  constructor({ processFactory, logger, diskCache = null, fetchFn = null }) {
     this.processFactory = processFactory;
     this.logger = logger;
     this.#diskCache = diskCache;
+    this.#fetchFn = fetchFn ?? fetch;
   }
 
   #setCache(url, value) {
@@ -125,6 +129,34 @@ export default class SpotifyMetadata {
       return result;
     } finally {
       fs.rmSync(tmpFile, { force: true });
+    }
+  }
+
+  // [#PUBLICA-NOMBRE] Nombre real de la colección (playlist/álbum/
+  // artista) vía oEmbed de Spotify, sin auth. Es el RESPALDO: la fuente
+  // principal es `list_name`, que spotdl save ya trae en cada pista
+  // (verificado en spotdl/types/song.py, campo Optional con default
+  // None); oEmbed solo se usa cuando las pistas no lo traen (metadata
+  // fallida o lista sin nombre). Nunca lanza: sin red, HTTP != 200,
+  // JSON inválido o sin título → null y el caller sigue en plano
+  // (sin subcarpeta).
+  // Verificado en vivo 2026-11-28: playlist 6d5KMZKSzfxRhST1KQre0H →
+  // "Comunes", álbum 4aawyAB9vmqN3uQ7FjRGTy → "Global Warming".
+  async fetchCollectionName(url, signal = null) {
+    try {
+      const endpoint = `https://open.spotify.com/oembed?url=${encodeURIComponent(url)}`;
+      const timeout = AbortSignal.timeout(5000);
+      const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      const res = await this.#fetchFn(endpoint, { signal: combined });
+      if (!res.ok) return null;
+      const data = await res.json();
+      const title = typeof data?.title === "string" ? data.title.trim() : "";
+      return title === "" ? null : title;
+    } catch (err) {
+      this.logger.debug(
+        `  No se pudo resolver el nombre de la colección (${url}): ${err.message}`,
+      );
+      return null;
     }
   }
 }
