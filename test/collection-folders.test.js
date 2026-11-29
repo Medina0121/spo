@@ -128,7 +128,7 @@ describe("run(): subcarpeta por colección", () => {
     return { dir, musicDir, logDir, config: new Config({ configPath }) };
   }
 
-  function fakeDeps({ tracksByUrl, spotdlDownloader = null }) {
+  function fakeDeps({ tracksByUrl, spotdlDownloader = null, fallbackDownload = null }) {
     const metadata = {
       fetch: async (url) => tracksByUrl(url),
     };
@@ -149,6 +149,13 @@ describe("run(): subcarpeta por colección", () => {
         return { file, authority: 2, cover: null };
       },
       probeUrl: async () => null,
+      // Descarga por URL (urlFallbackPhase): escribe en base, el
+      // orquestador la renombra y la mueve a la subcarpeta.
+      download: fallbackDownload
+        ? async (url, destination) => fallbackDownload(url, destination)
+        : async () => {
+            throw new Error("fallback.download no debe llamarse");
+          },
       // embedLyricsInTags lo llama cuando hay letra; el fake no re-etiqueta.
       retagAudio: () => ({}),
     };
@@ -275,6 +282,48 @@ describe("run(): subcarpeta por colección", () => {
     assert.deepEqual(
       fs.readdirSync(musicDir).filter((f) => f.endsWith(".opus")),
       [],
+    );
+  });
+
+  it("urlFallback: la URL fallida de spotdl se recupera y se mueve a la subcarpeta", async () => {
+    const { musicDir, logDir, config } = makeJobDir({ useSpotdl: true });
+    const deps = fakeDeps({
+      tracksByUrl: () => [makeTrack("Go Pato", "Pato Banton", "Comunes")],
+      // spotdl no descarga nada: la URL queda como fallida.
+      spotdlDownloader: async () => ({
+        stats: {
+          downloaded: [],
+          skipped: [],
+          failed: [],
+          failedUrls: ["https://www.youtube.com/watch?v=abc123xyz"],
+        },
+      }),
+      // El fallback por URL descarga en base con el nombre del video;
+      // el orquestador la renombra y la mueve a Comunes/.
+      fallbackDownload: async (url, destination) => {
+        const file = path.join(destination, "Pato Banton - Go Pato (Video).opus");
+        fs.writeFileSync(file, "");
+        return { file };
+      },
+    });
+    const { exitCode } = await run([PLAYLIST_B], { config, deps });
+    assert.equal(exitCode, 0);
+    assert.equal(
+      fs.existsSync(path.join(musicDir, "Comunes", "Pato Banton - Go Pato.opus")),
+      true,
+    );
+    assert.equal(
+      fs.existsSync(path.join(musicDir, "Comunes", "Pato Banton - Go Pato.lrc")),
+      true,
+    );
+    assert.deepEqual(
+      fs.readdirSync(musicDir).filter((f) => f.endsWith(".opus")),
+      [],
+    );
+    const report = JSON.parse(fs.readFileSync(path.join(logDir, "last-run.json"), "utf8"));
+    assert.equal(
+      report.lyricsByFile[path.join("Comunes", "Pato Banton - Go Pato.opus")],
+      "lrclib",
     );
   });
 });

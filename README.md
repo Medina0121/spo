@@ -65,6 +65,36 @@ copy config.example.json config.json
 El ejecutable de Python se resuelve solo (`py` es el último fallback).
 Node.js 22.13+ se descarga desde nodejs.org.
 
+### Instalación en Termux (Android)
+
+```bash
+pkg install nodejs python ffmpeg
+pip install -r requirements.txt
+pnpm install
+cp config.example.json config.json
+```
+
+Notas:
+- En Termux el ejecutable de Python es `python` (así viene por defecto en `spotify.python_executable`).
+- La música va a la carpeta compartida de Android: corre `termux-setup-storage` una vez y deja que spo detecte `~/storage/music` (ver "Dónde cae cada descarga"). Sin eso, la música cae en la carpeta de la app.
+- Si `pkg` no trae `pnpm`, instálalo con `npm i -g pnpm`.
+
+### Instalación en Kali / Debian / Ubuntu
+
+```bash
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt install nodejs python3-pip ffmpeg
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r requirements.txt
+pnpm install
+cp config.example.json config.json
+```
+
+Notas:
+- El `nodejs` de apt en Debian estable es viejo y no cumple el mínimo (22.13+): por eso se instala Node 22 desde NodeSource. Otra opción es `nvm`.
+- `pip install` directo en el sistema pide `--break-system-packages`; mejor usa el venv como arriba.
+
 ## Uso
 
 ```bash
@@ -106,13 +136,34 @@ Los valores importantes:
 - `spotify.force_ipv4`: `true` por defecto. Pasa `--force-ipv4` a yt-dlp en búsqueda, descarga y probeUrl. En redes con IPv6 roto (Infinitum) sin esto la búsqueda se cuelga 60 s y falla con 0 candidatos; ponlo en `false` solo si tu red tiene IPv6 sano y quieres desactivarlo.
 - `deezer.enabled`: `false` por defecto. Ver "Deezer".
 - `spotify.python_executable`: qué Python usar (`"python"` por defecto; en Fedora suele ser `python3`, se resuelve solo con fallback `python3 → python → py`).
-- `paths.music` / `paths.log`: dónde van la música y los logs/estado.
+- `paths.music` / `paths.log`: dónde van la música y los logs/estado. Si no pones nada (o dejas los valores del ejemplo), spo detecta la carpeta real de música del sistema y los logs van a `<music>/logs`. Ver "Dónde cae cada descarga".
 
 `config.json` no se commitea (está en `.gitignore`): copia `config.example.json` como punto de partida. El ARL de Deezer **no** va en `config.json`: usa la variable de entorno `CLAVE_ARL`.
 
 ### Concurrencia real
 
 El número de `concurrency` **no** es el número de descargas simultáneas: cada tarea de la fase 1 corre spotdl con `threads` hilos, y yt-dlp usa sus propios fragmentos (`-N 4` en `yt_dlp_args`). Con `concurrency: 4` y `threads: 8` son hasta 32 descargas simultáneas contra YouTube. El run lo loguea al arrancar para que no haya sorpresas. Si te rate-limitean, baja `concurrency` y `threads` antes que tocar otra cosa.
+
+## Dónde cae cada descarga
+
+La música se organiza sola por colección:
+
+- **Playlist / álbum / artista** → `<music>/Spotify/<Nombre>/` con todas sus pistas y sus `.lrc` al lado del audio. Dos playlists en un mismo run van a dos carpetas, sin mezclarse.
+- **Track suelto** → plano en `<music>/Spotify/`, sin subcarpeta.
+- El nombre de la carpeta es el nombre real de la playlist (sale de `spotdl save`; si las pistas no lo traen, se consulta el oEmbed de Spotify sin auth) sanitizado para Windows (`<>:\"/\\|?*` → `_`, máx. 100 caracteres).
+- **Los logs, los cachés y el reporte** quedan en la raíz compartida (`<music>/Spotify/logs`), nunca dentro de una subcarpeta: `last-run.json`, `metadata-cache.json`, `search-cache.json`, `known-failed-urls.json`, `lyrics-providers.json`, `cookies.txt`, `spotify-dl.log`.
+- En el reporte (`last-run.json`), cada archivo se registra con su ruta relativa (`"In/Big Metra - Desnudate.opus"`) y cada job con su `collectionName`.
+
+### Cómo se resuelve la carpeta de música
+
+Si no pones `paths.music` en `config.json` (o lo dejas con el valor del ejemplo), spo detecta la carpeta real de música del sistema y usa `<detectada>/Spotify`:
+
+1. `XDG_MUSIC_DIR` de `~/.config/user-dirs.dirs` (Linux).
+2. La primera que exista: `~/Music`, `~/Música`, `~/Musica`, `~/music`.
+3. En Termux: `~/storage/music` (requiere `termux-setup-storage`).
+4. En Windows: `%USERPROFILE%\Music`.
+
+En Fedora con locale español eso es `~/Música/Spotify`, no un `~/Music` nuevo. Si `paths.music` trae una ruta distinta al ejemplo, esa manda siempre. **Ojo:** los valores del ejemplo (`~/Music/Spotify` y `~/Music/Spotify/logs`) se tratan como "no puestos": copiar el ejemplo sin editarlo no te fija esas rutas. Y `paths.log`, si es el del ejemplo, sigue a la música resuelta en vez de recrear `~/Music` solo para los logs.
 
 ## La pista correcta (anti-mix)
 
@@ -206,11 +257,7 @@ Para activarlo: `deezer.enabled=true` en `config.json` y `CLAVE_ARL` en el `.env
 pnpm test   # node:test + node:assert, sin dependencias nuevas
 ```
 
-<<<<<<< HEAD
-Hay 268 tests: scoring de candidatos (anti-mix **y autoridad del uploader**, con los casos reales de la corrida del 2026-11-09: Clandestino, La Temperatura, El Perdedor…), re-etiquetado de metadatos con mutagen (opus/mp3), `SpotifyUrl`, `classifyYtDlpFailure` y TTL de la blacklist, `deepMerge`, `sanitizeFileName`, scoring y verificación de Deezer, la cola con `AbortSignal` (el timeout mata al hijo de verdad), y resolución del ejecutable de Python (`python3 → python → py` con fallback y error claro). La API web suma: ciclo crear → SSE → ZIP, `stripEmojis` (terminal cero emojis), seguridad (rate-limit, allowlist de URLs, validación de job id, headers, traversal, ZIP saneado) y proxy del servidor (resolución env/config, health-check, línea emitida por job). La Fase 7 suma: caché de metadatos por tipo de recurso (las listas de playlist/artist no usan disco-caché; `--refresh` fuerza re-fetch) y clasificación SABR-only de yt-dlp (`YTDLP_SABR_ONLY` con pista de nightly). El script manual de Deezer sigue en `pnpm test-deezer` (requiere `CLAVE_ARL` real y descarga de verdad).
-=======
-Hay 262 tests (261 pass, 1 skipped sin herramientas externas; ver abajo): scoring de candidatos (anti-mix **y autoridad del uploader**, con los casos reales de la corrida del 2026-11-09: Clandestino, La Temperatura, El Perdedor…), re-etiquetado de metadatos con mutagen (opus/mp3), `SpotifyUrl`, `classifyYtDlpFailure` y TTL de la blacklist, `deepMerge`, `sanitizeFileName`, scoring y verificación de Deezer, la cola con `AbortSignal` (el timeout mata al hijo de verdad), y resolución del ejecutable de Python (`python3 → python → py` con fallback y error claro), robustez (cancelación con signal, timeout con piso, SIGKILL, config corrupta, exit codes), refactor del orchestrator (`run()` con deps inyectados, denylist de `yt_dlp_args`, redacción del logger, rotación de log), Config (ejemplo válido, defaults, archivo ausente) y empate en `selectBestCandidate`. La API web suma: ciclo crear → SSE → ZIP, `stripEmojis` (terminal cero emojis), seguridad (rate-limit, allowlist de URLs, validación de job id, headers, traversal, ZIP saneado) y proxy del servidor (resolución env/config, health-check, línea emitida por job). El script manual de Deezer sigue en `pnpm test-deezer` (requiere `CLAVE_ARL` real y descarga de verdad).
->>>>>>> master
+Hay 317 tests (316 pass, 1 skipped sin herramientas externas; ver abajo): scoring de candidatos (anti-mix **y autoridad del uploader**, con los casos reales de la corrida del 2026-11-09: Clandestino, La Temperatura, El Perdedor…), re-etiquetado de metadatos con mutagen (opus/mp3), `SpotifyUrl`, `classifyYtDlpFailure` y TTL de la blacklist, `deepMerge`, `sanitizeFileName`, scoring y verificación de Deezer, la cola con `AbortSignal` (el timeout mata al hijo de verdad), y resolución del ejecutable de Python (`python3 → python → py` con fallback y error claro), robustez (cancelación con signal, timeout con piso, SIGKILL, config corrupta, exit codes), refactor del orchestrator (`run()` con deps inyectados, denylist de `yt_dlp_args`, redacción del logger, rotación de log), Config (ejemplo válido, defaults, archivo ausente, detección de carpeta de música y valores del ejemplo) y empate en `selectBestCandidate`. La fase pública suma: detección de la carpeta de música del sistema, nombre real de la playlist (`list_name` de spotdl + oEmbed de respaldo), subcarpetas por colección (playlist/álbum/artista, `.lrc` junto al audio, track suelto plano) y `collectionName` en el reporte. La API web suma: ciclo crear → SSE → ZIP, `stripEmojis` (terminal cero emojis), seguridad (rate-limit, allowlist de URLs, validación de job id, headers, traversal, ZIP saneado), proxy del servidor (resolución env/config, health-check, línea emitida por job) y `buildJobReport` con subcarpetas. La Fase 7 suma: caché de metadatos por tipo de recurso (las listas de playlist/artist no usan disco-caché; `--refresh` fuerza re-fetch) y clasificación SABR-only de yt-dlp (`YTDLP_SABR_ONLY` con pista de nightly). El script manual de Deezer sigue en `pnpm test-deezer` (requiere `CLAVE_ARL` real y descarga de verdad).
 
 Para que los tests existan, la config ya no se instancia al importar: `Config` se crea en `src/index.js` y se inyecta en `run()`. Los módulos puros no arrastran `config.json`.
 
@@ -248,7 +295,7 @@ pnpm --dir web dev      # http://localhost:5173
 ### Cómo funciona por dentro
 
 - **Cola de 1 en 1**: solo un job del motor corre a la vez; los demás esperan en `queued` con su `position`. Cada job tiene su carpeta en `server/data/jobs/<id>/` (salida + logs + `state.json` + `config.json` propio).
-- **Config por job**: el `config.json` del repo fusionado con `paths.music` y `paths.log` apuntando a la carpeta del job, Deezer deshabilitado y el proxy del servidor cuando responde (ver "Proxy del servidor"). El motor (`src/orchestrator.js`) no se reescribe: se llama a `run([url], { config, onProgress })`.
+- **Config por job**: el `config.json` del repo fusionado con `paths.music` y `paths.log` apuntando a la carpeta del job, Deezer deshabilitado y el proxy del servidor cuando responde (ver "Proxy del servidor"). El motor (`src/orchestrator.js`) no se reescribe: se llama a `run([url], { config, onProgress })`. En un job de playlist, la subcarpeta `<Nombre>/` se crea dentro de la carpeta del job, igual que en el CLI, y el ZIP la incluye.
 - **Progreso**: `run()` acepta un `onProgress` opcional que emite `{ type: 'line'|'track'|'phase'|'summary' }`. Sin él, el CLI se comporta exactamente igual. Las líneas usan los mismos textos que el CLI loguea (sin emojis: la terminal web pasa por `stripEmojis` en `jobStore`); la fuente por pista (`official`/`reupload`) sale de la autoridad del uploader que ya calcula el scoring.
 - **Reporte**: al terminar, el reporte se reconstruye desde el `last-run.json` del job (fuente de verdad en disco) mezclado con las pistas de progreso.
 - **Limpieza**: al arrancar y tras cada job se conservan como máximo 20 jobs / 7 días; nunca se borra un job en curso. Si el servidor se reinicia a mitad de run, esos jobs quedan como `error` (el motor no tiene checkpoint para reanudar).
@@ -337,4 +384,4 @@ test/                 Tests con node:test
 
 ## Licencia
 
-ISC. Proyecto personal, 100% gratis.
+MIT (ver `LICENSE`). Proyecto personal, 100% gratis.

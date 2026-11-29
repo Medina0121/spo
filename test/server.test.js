@@ -407,6 +407,36 @@ describe("buildJobReport", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("encuentra audios dentro de la subcarpeta de la colección", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "spo-report-"));
+    try {
+      fs.mkdirSync(path.join(dir, "Comunes"));
+      fs.writeFileSync(path.join(dir, "Comunes", "A - Uno.opus"), "x");
+      fs.writeFileSync(path.join(dir, "Comunes", "A - Uno.lrc"), "[00:01.00] la\n");
+      fs.writeFileSync(
+        path.join(dir, "last-run.json"),
+        JSON.stringify({
+          lyricsByFile: { "Comunes/A - Uno.opus": "lrclib" },
+          perJob: [
+            {
+              metadataTracks: [{ name: "Uno", artists: ["A"] }],
+            },
+          ],
+        }),
+      );
+      const { tracks, summary } = buildJobReport(dir, [
+        { title: "Uno", artists: ["A"], status: "ok", source: "official", lyrics: true, file: "Comunes/A - Uno.opus", reason: null },
+      ]);
+      assert.equal(tracks.length, 1);
+      assert.equal(tracks[0].status, "ok");
+      assert.equal(tracks[0].file, path.join("Comunes", "A - Uno.opus"));
+      assert.equal(tracks[0].lyrics, true);
+      assert.deepEqual(summary, { total: 1, ok: 1, failed: 0, withLyrics: 1, official: 1, reuploads: 0 });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("jobStore.prune", () => {
