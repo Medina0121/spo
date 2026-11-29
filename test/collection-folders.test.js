@@ -198,6 +198,8 @@ describe("run(): subcarpeta por colección", () => {
       report.lyricsByFile[path.join("Comunes", "Pato Banton - Go Pato.opus")],
       "lrclib",
     );
+    // Y el nombre de la colección viaja al reporte (antes quedaba en null).
+    assert.equal(report.perJob[0].collectionName, "Comunes");
   });
 
   it("dos playlists en un run → dos carpetas, sin mezclar", async () => {

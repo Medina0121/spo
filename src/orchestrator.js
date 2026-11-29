@@ -376,7 +376,8 @@ function summarizeResults(results) {
   for (const r of results) {
     let stats,
       source = null,
-      metadataTracks = [];
+      metadataTracks = [],
+      collectionName = null;
 
     let metadataOk = true;
     if (r.status === "fulfilled") {
@@ -384,6 +385,7 @@ function summarizeResults(results) {
       source = r.value.source ?? null;
       metadataTracks = r.value.metadataTracks ?? [];
       metadataOk = r.value.metadataOk ?? true;
+      collectionName = r.value.collectionName ?? null;
     } else {
       stats = r.reason?.stats ?? EMPTY_STATS();
       // [#FIX-CRITICAL] Recuperar source y metadataTracks del error
@@ -392,6 +394,7 @@ function summarizeResults(results) {
       source = r.reason?.source ?? r.reason?.url ?? null;
       metadataTracks = r.reason?.metadataTracks ?? [];
       metadataOk = r.reason?.metadataOk ?? true;
+      collectionName = r.reason?.collectionName ?? null;
       logger.error(`✖ ${r.reason?.message ?? r.reason}`);
     }
 
@@ -399,7 +402,10 @@ function summarizeResults(results) {
     downloaded += stats.downloaded.length;
     skipped += stats.skipped.length;
 
-    perJob.push({ status: r.status, source, stats, metadataTracks, metadataOk });
+    // [#PUBLICA-CARPETA] El nombre resuelto viaja al reporte: sin esto
+    // perJob.collectionName quedaba en null aunque el log mostrara
+    // `Colección: "In"` (bug visto en el run 2026-11-28).
+    perJob.push({ status: r.status, source, stats, metadataTracks, metadataOk, collectionName });
   }
 
   const seenKeys = new Set();
@@ -1233,9 +1239,10 @@ function writeReport(payload, logDir) {
 // [#NEW-LYRICS-PROVIDERS] Snapshot post-run de lyricsByFile
 // ─────────────────────────────────────────────
 //
-// Recorre destination y arma el mapa basename(.mp3) → provider para TODOS
+// Recorre destination y arma el mapa ruta-relativa → provider para TODOS
 // los archivos que tienen .lrc en disco, sin importar en qué run se
-// generaron. Fuentes del provider, en orden de prioridad:
+// generaron (con subcarpetas, la clave es "Comunes/Artista - Título.opus";
+// en plano, el basename). Fuentes del provider, en orden de prioridad:
 //   1) lyricsMap   → el run actual acaba de escribirla (dato fresco)
 //   2) lyricsStore → mapping persistido de runs anteriores
 //   3) "unknown"   → el .lrc existe pero no sabemos de dónde salió
