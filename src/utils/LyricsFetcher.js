@@ -462,6 +462,18 @@ export default class LyricsFetcher {
     // duro sigue abriendo el circuito tras 3 seguidos.
     const variants = buildLyricsSearchVariants(artist, title);
     const downProviders = new Set();
+    // [#FASE0-SIN-LETRA] Resultado concluyente para el cache
+    // negativo: los proveedores principales configurados (qqmusic,
+    // lrclib) fueron consultados y respondieron (vacio, plano o
+    // invalido). Circuito abierto o error = no concluyente, se
+    // reintenta la proxima corrida. Netease no cuenta: esta
+    // degradado (0 exitos en logs reales) y esperarlo impediria
+    // cachear nunca.
+    const mainProviders = providers.filter(
+      (p) => p === "qqmusic" || p === "lrclib",
+    );
+    const consultedOk = new Set();
+    const failedProviders = new Set();
 
     for (const [variantIdx, variant] of variants.entries()) {
       if (winner) break;
@@ -473,6 +485,7 @@ export default class LyricsFetcher {
           this.#logger.debug(`  🔌 [${provider}] circuito abierto, saltando`);
           if (variantIdx === 0) errors.push(`${provider}: circuito abierto`);
           downProviders.add(provider);
+          failedProviders.add(provider);
           continue;
         }
         try {
@@ -491,8 +504,10 @@ export default class LyricsFetcher {
               if (variantIdx === 0)
                 errors.push(`${provider}: proveedor desconocido`);
               downProviders.add(provider);
+              failedProviders.add(provider);
               continue;
           }
+          consultedOk.add(provider);
 
           const text = result?.text ? String(result.text) : "";
           if (!text.trim()) {
@@ -525,16 +540,23 @@ export default class LyricsFetcher {
         } catch (err) {
           cb.recordHardFailure(err.message);
           downProviders.add(provider);
+          failedProviders.add(provider);
           errors.push(`${provider}: ${String(err.message).split("\n")[0]}`);
         }
       }
     }
 
+    const conclusive =
+      mainProviders.length > 0 &&
+      mainProviders.every(
+        (p) => consultedOk.has(p) && !failedProviders.has(p),
+      );
+
     if (winner) {
       const lrcPath = path.join(outputDir, `${audioBasename}.lrc`);
       fs.writeFileSync(lrcPath, winner.text, "utf8");
       this.#logger.info(`  📝 Letra (${winner.provider}): ${lrcPath}`);
-      return { provider: winner.provider, path: lrcPath, plain: false };
+      return { provider: winner.provider, path: lrcPath, plain: false, conclusive: true };
     }
 
     if (plainFallback) {
@@ -543,13 +565,13 @@ export default class LyricsFetcher {
       this.#logger.info(
         `  📝 Letra plana (${plainFallback.provider}, sin sincronizar): ${txtPath}`,
       );
-      return { provider: plainFallback.provider, path: txtPath, plain: true };
+      return { provider: plainFallback.provider, path: txtPath, plain: true, conclusive };
     }
 
     this.#logger.warn(
       `  ⚠️ Sin letra para "${artist} - ${title}": ${errors.join(" | ")}`,
     );
-    return { provider: null, path: null, plain: false };
+    return { provider: null, path: null, plain: false, conclusive };
   }
 
   // ─────────────────────────────────────────────────────────────

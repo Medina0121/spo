@@ -55,6 +55,10 @@ const DEFAULTS = {
       soft_threshold: 15,
       cooldown_ms: 5 * 60_000,
     },
+    // [#FASE0-SIN-LETRA] Cache negativo de letras: una busqueda
+    // concluyente sin .lrc (o solo plana) no se repite hasta que
+    // venza este TTL. 0 = deshabilitado (re-buscar cada corrida).
+    lyrics_missing_cache_ttl_ms: 30 * 24 * 3600 * 1000,
     yt_dlp_args: "",
     // [#FIX-IPV4] Forzar IPv4 en todas las llamadas a yt-dlp
     // (búsqueda, descarga, probeUrl). En redes con IPv6 roto
@@ -312,6 +316,7 @@ export class Config {
     rawNum("concurrency", { integer: true, min: 1, max: 8 });
     rawNum("spotify.threads", { integer: true, min: 1, max: 16 });
     rawNum("spotify.lyrics_timeout_ms", { min: 1 });
+    rawNum("spotify.lyrics_missing_cache_ttl_ms", { min: 0 });
     rawNum("spotify.spotdl_timeout_ms", { min: 1 });
     rawNum("spotify.ytdlp_timeout_ms", { min: 1 });
     rawNum("spotify.cookies_extract_timeout_ms", { min: 1 });
@@ -471,6 +476,13 @@ export class Config {
           ? Number(cb.cooldown_ms)
           : 5 * 60_000,
     };
+
+    // [#FASE0-SIN-LETRA] 0 es valido (deshabilitado); basura -> 30d.
+    const lmcTtl = Number(this.#config.spotify.lyrics_missing_cache_ttl_ms);
+    this.#config.spotify.lyrics_missing_cache_ttl_ms =
+      Number.isFinite(lmcTtl) && lmcTtl >= 0
+        ? lmcTtl
+        : 30 * 24 * 3600 * 1000;
 
     // [#NEW-OPT3] Normalizar TTL y max de known-failed-urls
     const kfuTtl = Number(this.#config.spotify.known_failed_urls_ttl_ms);

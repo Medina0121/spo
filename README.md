@@ -151,7 +151,7 @@ La música se organiza sola por colección:
 - **Playlist / álbum / artista** → `<music>/Spotify/<Nombre>/` con todas sus pistas y sus `.lrc` al lado del audio. Dos playlists en un mismo run van a dos carpetas, sin mezclarse.
 - **Track suelto** → plano en `<music>/Spotify/`, sin subcarpeta.
 - El nombre de la carpeta es el nombre real de la playlist (sale de `spotdl save`; si las pistas no lo traen, se consulta el oEmbed de Spotify sin auth) sanitizado para Windows (`<>:\"/\\|?*` → `_`, máx. 100 caracteres).
-- **Los logs, los cachés y el reporte** quedan en la raíz compartida (`<music>/Spotify/logs`), nunca dentro de una subcarpeta: `last-run.json`, `metadata-cache.json`, `search-cache.json`, `known-failed-urls.json`, `lyrics-providers.json`, `cookies.txt`, `spotify-dl.log`.
+- **Los logs, los cachés y el reporte** quedan en la raíz compartida (`<music>/Spotify/logs`), nunca dentro de una subcarpeta: `last-run.json`, `metadata-cache.json`, `search-cache.json`, `known-failed-urls.json`, `lyrics-providers.json`, `lyrics-missing.json`, `cookies.txt`, `spotify-dl.log`.
 - En el reporte (`last-run.json`), cada archivo se registra con su ruta relativa (`"In/Big Metra - Desnudate.opus"`) y cada job con su `collectionName`.
 
 ### Cómo se resuelve la carpeta de música
@@ -363,6 +363,7 @@ Un `skipped` no es un fallo: estos tests se saltan solos cuando el entorno no ti
 - `known-failed-urls.json`: URLs irreparables. Los fallos permanentes bloquean 30 días; los transitorios (p. ej. `age-restricted` por cookies expiradas) solo 1 día.
 - `meta-sync-failures.json`: salud de `spotdl meta`. Con el sync apagado queda en `{"failures": 0}` (archivo base al arrancar, no un error).
 - `lyrics-providers.json`: qué proveedor dio cada `.lrc`.
+- `lyrics-missing.json`: caché de sin-letra. Si qqmusic y lrclib fueron consultados y no hay `.lrc` sincronizado (o solo hay letra plana), la pista no se re-busca hasta que venza `spotify.lyrics_missing_cache_ttl_ms` (30 días por defecto; `0` lo deshabilita). Si un proveedor no se pudo consultar (circuito abierto, error de red, HTTP 429/5xx) no se cachea nada y se reintenta la próxima corrida; netease, degradado, no bloquea el caché. Si el audio cambia o aparece el `.lrc`, la entrada se invalida/poda.
 - `cookies.txt`: cookies de Firefox cacheadas (6 h). Son cookies de sesión: no las compartas ni las subas a ningún lado.
 - `spotify-dl.log`: log del CLI. Rota solo al arrancar si supera 10 MB (`spotify-dl.1.log`, `.2.log`, `.3.log`).
 
