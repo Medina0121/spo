@@ -19,6 +19,7 @@ last-run.json
 known-failed-urls.json
 meta-sync-failures.json
 lyrics-providers.json
+lyrics-missing.json
 test-deezer.mp3
 *.tmp
 

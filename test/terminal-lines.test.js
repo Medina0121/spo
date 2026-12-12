@@ -30,7 +30,7 @@ describe('classifyTerminalLine', () => {
       'ok'
     )
     assert.equal(
-      classifyTerminalLine('Letras en disco (.lrc):      80/81'),
+      classifyTerminalLine('Letras de esta corrida (.lrc): 80/81'),
       'ok'
     )
     assert.equal(

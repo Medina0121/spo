@@ -40,6 +40,10 @@ import MetaSyncHealth from "./utils/MetaSyncHealth.js";
 import PersistentCache from "./utils/PersistentCache.js";
 // [#NEW-LYRICS-PROVIDERS] Persistencia del proveedor de letras por archivo.
 import LyricsProviderStore from "./utils/LyricsProviderStore.js";
+// [#FASE0-SIN-LETRA] Cache negativo de letras concluyentes sin .lrc.
+import LyricsMissingCache, {
+  audioFingerprint,
+} from "./utils/LyricsMissingCache.js";
 // [#FIX-DEEZER-VERIFY] Verificación del reemplazo antes de borrar el original.
 import { verifyReplacementFile } from "./deezer/verifyReplacement.js";
 import { effectiveQuality } from "./deezer/scoring.js";
@@ -737,7 +741,7 @@ async function urlFallbackPhase(
 // ─────────────────────────────────────────────
 async function searchFallbackPhase(
   missingTracks,
-  { fallback, destination, lyricsFetcher, recoveredFiles, lyricsMap, coverMap, plainLyricsMap, onProgress, signal },
+  { fallback, destination, lyricsFetcher, lyricsMissingCache, recoveredFiles, lyricsMap, coverMap, plainLyricsMap, onProgress, signal },
 ) {
   const emit = createProgressEmitter(onProgress);
   let recoveredBySearch = 0;
@@ -834,6 +838,14 @@ async function searchFallbackPhase(
             { duration: r.value.track?.duration },
           )
           .catch(() => ({ provider: null, path: null }));
+        // [#FASE0-SIN-LETRA] Si la busqueda concluyo sin .lrc, que
+        // lyricsPhase no la repita en esta misma corrida.
+        recordLyricsMissing(
+          lyricsMissingCache,
+          destination,
+          r.value.file,
+          attachResult,
+        );
         if (attachResult?.provider && r.value.file) {
           if (attachResult.plain) {
             plainLyricsMap.set(path.relative(destination, r.value.file), attachResult.provider);
@@ -1030,12 +1042,32 @@ async function deezerUpgradePhase(
   return { upgraded, skipped, failed, aborted };
 }
 
+// [#FASE0-SIN-LETRA] Registra en el cache negativo solo resultados
+// concluyentes sin .lrc sincronizado (sin letra o solo plana). Con
+// .lrc nuevo, la entrada se borra. Sin cache inyectado, no-op.
+const recordLyricsMissing = (cache, destination, fileAbs, attachResult) => {
+  if (!cache || !fileAbs || !attachResult) return;
+  const rel = path.relative(destination, fileAbs);
+  if (attachResult.provider && !attachResult.plain) {
+    cache.remove(rel);
+    return;
+  }
+  if (!attachResult.conclusive) return;
+  let fingerprint = null;
+  try {
+    fingerprint = audioFingerprint(fs.statSync(fileAbs));
+  } catch {
+    /* sin huella: la clave relativa sigue sirviendo */
+  }
+  cache.record(rel, attachResult.plain ? "plain" : "missing", fingerprint);
+};
+
 // ─────────────────────────────────────────────
 // [PHASES.LYRICS] Letras (PARALELIZADA)
 // ─────────────────────────────────────────────
 async function lyricsPhase(
   allTracks,
-  { destination, lyricsFetcher, lyricsMap, plainLyricsMap, fallback, concurrency = 3, onProgress, signal },
+  { destination, lyricsFetcher, lyricsMissingCache, lyricsMap, plainLyricsMap, fallback, concurrency = 3, onProgress, signal },
 ) {
   const emit = createProgressEmitter(onProgress);
   const allFiles = listAudioFiles(destination);
@@ -1063,23 +1095,54 @@ async function lyricsPhase(
     }
   }
 
-  if (pending.length === 0) {
-    logger.debug("  ⏭ Todas las pistas ya tienen .lrc");
+  // [#FASE0-SIN-LETRA] Podar entradas con .lrc valido o sin audio, y
+  // saltar las vigentes: cero peticiones para lo ya concluyente.
+  lyricsMissingCache?.pruneTo(new Set(pending));
+  const toSearch = [];
+  const skippedByCache = [];
+  for (const file of pending) {
+    let fingerprint = null;
+    try {
+      fingerprint = audioFingerprint(
+        fs.statSync(path.join(destination, file)),
+      );
+    } catch {
+      /* sin huella: get() decide solo por TTL */
+    }
+    const cached = lyricsMissingCache?.get(file, fingerprint);
+    if (cached) skippedByCache.push({ file, expiresAt: cached.expiresAt });
+    else toSearch.push(file);
+  }
+  if (skippedByCache.length > 0) {
+    const nextRetry = skippedByCache
+      .map((e) => e.expiresAt)
+      .sort()[0]
+      ?.slice(0, 10);
+    const msg =
+      `⏭ Letras: ${skippedByCache.length} pista(s) sin .lrc saltadas ` +
+      `por caché de sin-letra (reintento desde ${nextRetry})`;
+    logger.info(msg);
+    emit({ type: "line", text: msg, level: "info" });
+  }
+
+  if (toSearch.length === 0) {
+    logger.debug("  ⏭ Todas las pistas ya tienen .lrc o caché vigente");
     return;
   }
 
   logger.info(
-    `🎵 Buscando letras para ${pending.length} archivo(s) sin .lrc (concurrencia ${concurrency})...`,
+    `🎵 Buscando letras para ${toSearch.length} archivo(s) sin .lrc (concurrencia ${concurrency})...`,
   );
-  emit({ type: "line", text: `🎵 Buscando letras para ${pending.length} archivo(s) sin .lrc (concurrencia ${concurrency})...`, level: "info" });
+  emit({ type: "line", text: `🎵 Buscando letras para ${toSearch.length} archivo(s) sin .lrc (concurrencia ${concurrency})...`, level: "info" });
 
 
-  const results = await runInQueue(pending, {
+  const results = await runInQueue(toSearch, {
     concurrency,
     signal,
     task: async (file) => {
-      const lrcPath = path.join(destination, file.replace(/\.[^.]+$/, ".lrc"));
-      if (fs.existsSync(lrcPath)) return { file, provider: null };
+      // [#FASE0-LRC] Sin early-return por existencia: pending ya
+      // incluye los .lrc invalidos en disco, y este return hacia que
+      // nunca se reintentaran. saveLrc sobrescribe el .lrc malo.
 
       const attachResult = await attachLyrics({
         filePath: path.join(destination, file),
@@ -1094,11 +1157,20 @@ async function lyricsPhase(
         file,
         provider: attachResult?.provider ?? null,
         plain: attachResult?.plain ?? false,
+        conclusive: attachResult?.conclusive ?? false,
         lyricsPath: attachResult?.path ?? null,
       };
     },
   });
   for (const r of results) {
+    if (r.status === "fulfilled") {
+      recordLyricsMissing(
+        lyricsMissingCache,
+        destination,
+        path.join(destination, r.value.file),
+        r.value,
+      );
+    }
     if (r.status === "fulfilled" && r.value.provider) {
       if (r.value.plain) {
         plainLyricsMap.set(r.value.file, r.value.provider);
@@ -1268,7 +1340,15 @@ function buildLyricsSnapshot(destination, lyricsMap, lyricsStore) {
     snapshot[audio] = fromStore || "unknown";
   }
 
-  return { snapshot, validKeys, count: Object.keys(snapshot).length };
+  return {
+    snapshot,
+    validKeys,
+    count: Object.keys(snapshot).length,
+    // [#FASE0-REPORTE] Total de audios en biblioteca: el denominador
+    // honesto de count (antes se dividia entre totalOk de la corrida
+    // y salia "278/57").
+    libraryAudioFiles: audioFiles.length,
+  };
 }
 
 // ─────────────────────────────────────────────
@@ -1580,6 +1660,17 @@ async function buildPipeline(
     logDir: config.get("paths.log"),
     logger,
   });
+  // [#FASE0-SIN-LETRA] Cache negativo persistente (TTL config, 0=off).
+  const lyricsMissingCache =
+    deps.lyricsMissingCache ??
+    new LyricsMissingCache({
+      logDir: config.get("paths.log"),
+      logger,
+      ttlMs: config.get(
+        "spotify.lyrics_missing_cache_ttl_ms",
+        30 * 24 * 3600 * 1000,
+      ),
+    });
 
   // [#FASE4-A8] Persistir los 5 archivos de estado. Antes solo se
   // guardaban al final del run: si una fase lanzaba, los cachés y la
@@ -1593,6 +1684,7 @@ async function buildPipeline(
       ["searchCache", searchCache],
       ["knownFailedUrls", knownFailedUrls],
       ["lyricsStore", lyricsStore],
+      ["lyricsMissingCache", lyricsMissingCache],
     ]) {
       try {
         store.save();
@@ -1658,6 +1750,7 @@ async function buildPipeline(
     knownFailedUrls,
     metaSyncHealth,
     lyricsStore,
+    lyricsMissingCache,
     metadataCache,
     searchCache,
     persistStateStores,
@@ -1684,6 +1777,7 @@ async function executePhases(ctx) {
     knownFailedUrls,
     metaSyncHealth,
     lyricsStore,
+    lyricsMissingCache,
     processFactory,
     lyricsMap,
     coverMap,
@@ -1738,6 +1832,7 @@ async function executePhases(ctx) {
       fallback,
       destination,
       lyricsFetcher,
+      lyricsMissingCache,
       recoveredFiles,
       lyricsMap,
       coverMap,
@@ -1761,10 +1856,13 @@ async function executePhases(ctx) {
   await lyricsPhase(allTracks, {
     destination,
     lyricsFetcher,
+    lyricsMissingCache,
     lyricsMap,
     plainLyricsMap,
     fallback,
-    concurrency: 3,
+    // [#FASE0-TERMUX] Concurrencia modesta de letras: 3 en paralelo
+    // disparaba HTTP 429 de lrclib en el celular.
+    concurrency: Math.min(concurrency || 2, 2),
     onProgress: emit,
     signal,
   });
@@ -1927,13 +2025,22 @@ function finalize(ctx, outcome) {
   const reuploads = [...trackSources.values()].filter(
     (s) => s === "reupload",
   ).length;
+  // [#FASE0-REPORTE] Letras de ESTA corrida (pistas del run con
+  // .lrc) vs biblioteca completa: antes un solo numero mezclaba
+  // ambas y el log decia "278/57".
+  const lyricsThisRun = allTracks.filter((t) => {
+    const file = finalAudioFiles.find((f) => trackMatchesFile(t, f));
+    return file && lyricsSnapshot.snapshot[file];
+  }).length;
+  const lyricsLibraryLine =
+    `Letras en biblioteca (.lrc): ${lyricsSnapshot.count}/${lyricsSnapshot.libraryAudioFiles ?? lyricsSnapshot.count}`;
   emit({
     type: "summary",
     summary: {
       total: totalPistas,
       ok: totalOk,
       failed: totalFail,
-      withLyrics: lyricsSnapshot.count,
+      withLyrics: lyricsThisRun,
       official,
       reuploads,
     },
@@ -1941,7 +2048,8 @@ function finalize(ctx, outcome) {
   emit({ type: "line", text: `Pistas totales:              ${totalPistas}`, level: "info" });
   emit({ type: "line", text: `Pistas con archivo:          ${totalOk}`, level: "info" });
   emit({ type: "line", text: `Pistas sin archivo:          ${totalFail}`, level: "info" });
-  emit({ type: "line", text: `Letras en disco (.lrc):      ${lyricsSnapshot.count}/${totalOk}`, level: "info" });
+  emit({ type: "line", text: `Letras de esta corrida (.lrc): ${lyricsThisRun}/${totalOk}`, level: "info" });
+  emit({ type: "line", text: lyricsLibraryLine, level: "info" });
 
   // [PHASES.REPORT] Resumen
   logger.info("─────────── OPERACIONES ───────────");
@@ -1980,9 +2088,8 @@ function finalize(ctx, outcome) {
   logger.info(`Pistas sin archivo:          ${totalFail}`);
   // [#NEW-LYRICS-PROVIDERS] Visibilidad explícita del estado de letras
   // (post-run, no "descargadas este run").
-  logger.info(
-    `Letras en disco (.lrc):      ${lyricsSnapshot.count}/${totalOk}`,
-  );
+  logger.info(`Letras de esta corrida (.lrc): ${lyricsThisRun}/${totalOk}`);
+  logger.info(lyricsLibraryLine);
 
   if (redundantFailedUrls.length > 0) {
     logger.info(
@@ -2033,7 +2140,9 @@ function finalize(ctx, outcome) {
       autoBlacklisted: autoBlacklisted.length,
       // [#NEW-LYRICS-PROVIDERS] Ahora refleja "archivos con .lrc en disco"
       // (snapshot post-run), no "letras descargadas este run".
-      lyricsWithProvider: lyricsSnapshot.count,
+      lyricsWithProvider: lyricsThisRun,
+      lyricsInLibrary: lyricsSnapshot.count,
+      libraryAudioFiles: lyricsSnapshot.libraryAudioFiles ?? null,
       // [#FASE3-M9] Letras planas (sin sincronizar): no cuentan como
       // .lrc y van en su propio mapa (plainLyricsByFile).
       plainLyrics: plainLyricsMap.size,
