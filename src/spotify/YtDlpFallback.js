@@ -314,6 +314,15 @@ const BAD_TERMS_RE =
 // en vez de la pista pedida. Un "1 Hour Mix" o un "Full Album" puede
 // tener el título exacto de la canción en el nombre y aun así NO ser
 // la pista correcta: es el bug principal del proyecto.
+// [#VERSION-ORIGINAL] Terminos de VERSION ALTERNA: otra grabacion de la
+// misma cancion (acustica, regrabada, tributo, "version solo" sin la
+// voz invitada...). A diferencia de BAD_TERMS, penalizan AUNQUE el
+// canal sea oficial: el artista puede subir su version acustica y
+// sigue sin ser la pista de Spotify pedida. Solo se salvan si el
+// titulo pedido ya trae el termino (el usuario pidio esa version).
+const VERSION_TERMS_RE =
+  /\b(versi[oó]n|version|ac[uú]stic[oa]|acoustic|re-?recorded|regrabad[oa]|tribut[eo]|unplugged|solo\s+version|versi[oó]n\s+solo|new\s+version|nueva\s+versi[oó]n)\b/i;
+
 const MIX_TERMS_RE =
   /\b(mix|mega\s*mix|megamix|dj\s*mix|continuous\s*mix|compilation|full\s*album|(?:\d+\s*hours?|one\s*hour)|playlist|nonstop|non-stop|greatest\s*hits|best\s*of|anthology|complete\s*collection)\b/i;
 
@@ -481,6 +490,23 @@ export function selectBestCandidate(scored, meta) {
   if (!best) return null;
   return { ...best, authority: uploaderAuthority(best.candidate, meta) };
 }
+
+// [#VERSION-ORIGINAL] Desempate entre candidatos casi iguales: a
+// score parecido gana la fuente mas oficial (Topic/canal propio) y
+// luego la duracion mas exacta. Antes el orden de busqueda decidia
+// empates, y un re-upload exacto podia quedar delante del Topic.
+export const compareScoredCandidates = (a, b, meta) => {
+  if (b.score !== a.score) return b.score - a.score;
+  const authDiff =
+    uploaderAuthority(b.candidate, meta) -
+    uploaderAuthority(a.candidate, meta);
+  if (authDiff !== 0) return authDiff;
+  const diffOf = (c) =>
+    meta?.duration && c.duration
+      ? Math.abs(c.duration - meta.duration)
+      : Number.POSITIVE_INFINITY;
+  return diffOf(a.candidate) - diffOf(b.candidate);
+};
 
 // [#FASE0-FALLBACK] Descarga con fallback entre candidatos
 // aceptables, en orden de score y con limite: si el elegido falla
@@ -851,7 +877,7 @@ export const buildSearchArgs = (
     // deprecado desde 2026.10.26 (ver yt-dlp#14198) y en el futuro será
     // error. Además ensuciaba stderr y tapaba el error real.
     "--print",
-    "%(id)s|||%(title)s|||%(duration)s|||%(uploader)s|||%(abr)s|||%(acodec)s",
+    "%(id)s|||%(title)s|||%(duration)s|||%(uploader)s|||%(abr)s|||%(acodec)s|||%(album)s|||%(artist)s",
     `ytsearch${count}:${query}`,
   ];
   if (cookiesPath) args.push("--cookies", cookiesPath);
@@ -966,7 +992,10 @@ export function scoreCandidate(candidate, meta) {
   const authority = uploaderAuthority(candidate, meta);
   if (authority === 3) score += 90;
   else if (authority === 2) {
-    if (TOPIC_RE.test(candidate.uploader || "")) score += 40;
+    // [#VERSION-ORIGINAL] Topic es el audio del album subido por el
+    // sello ("Provided to YouTube by"): la grabacion original, no un
+    // video ni una regrabacion. Pesa casi como el canal propio.
+    if (TOPIC_RE.test(candidate.uploader || "")) score += 75;
     else score += 25; // Vevo del artista
   } else if (authority === 1) score += 25;
 
@@ -986,6 +1015,46 @@ export function scoreCandidate(candidate, meta) {
       (f) => candFeats.includes(f) || candHaystack.includes(f),
     );
     if (!featFound) score -= 30;
+  }
+
+  // [#VERSION-ORIGINAL] Album esperado y sello de origen: si el
+  // candidato declara el mismo album de Spotify, o su descripcion
+  // dice "Provided to YouTube by" (subida del sello), es la grabacion
+  // del album. Solo puntua cuando yt-dlp trae el dato (probeUrl o
+  // busquedas no planas); ausente no penaliza.
+  if (meta.album && candidate.album) {
+    const wantAlbum = normalizeForMatch(meta.album);
+    const candAlbum = normalizeForMatch(candidate.album);
+    if (wantAlbum && (candAlbum === wantAlbum || candAlbum.includes(wantAlbum)))
+      score += 35;
+  }
+  if (/provided to youtube by/i.test(candidate.description || ""))
+    score += 35;
+  if (candidate.artist && artistNames.length > 0) {
+    const candArtist = normalizeForMatch(candidate.artist);
+    if (artistNames.some((a) => candArtist.includes(a))) score += 20;
+  }
+
+  // [#VERSION-ORIGINAL] Version alterna etiquetada: penaliza aunque
+  // el canal sea oficial (ver VERSION_TERMS_RE).
+  if (
+    VERSION_TERMS_RE.test(candidate.title || "") &&
+    !VERSION_TERMS_RE.test(meta.title || "")
+  )
+    score -= 70;
+
+  // [#VERSION-ORIGINAL] Invitado en la lista de artistas de Spotify
+  // (no solo en "(feat. X)" del titulo): si la pista es de dos
+  // artistas y el candidato solo nombra al primero, puede ser la
+  // version sin la voz invitada. Sin doble castigo si el feat del
+  // titulo ya penalizo arriba.
+  const secondaryArtists = (meta.artists || [])
+    .slice(1)
+    .map((a) => normalizeForMatch(a))
+    .filter((a) => a.length > 2);
+  if (secondaryArtists.length > 0 && featArtists.length === 0) {
+    const haystack = `${candTitle} ${candUploader} ${normalizeForMatch(candidate.artist || "")}`;
+    if (!secondaryArtists.some((a) => haystack.includes(a))) score -= 40;
   }
 
   // [#FIX2-LYRICS] Un vídeo de letras de un canal NO oficial es un
@@ -1903,7 +1972,8 @@ export default class YtDlpFallback {
       if (!trimmed || !trimmed.includes("|||")) continue;
       const parts = trimmed.split("|||");
       if (parts.length < 4) continue;
-      const [id, title, duration, uploader, abr, acodec] = parts;
+      const [id, title, duration, uploader, abr, acodec, album, artist] =
+        parts;
       candidates.push({
         id: id?.trim() || "",
         title: title?.trim() || "",
@@ -1914,6 +1984,11 @@ export default class YtDlpFallback {
         abr:
           abr === undefined || abr === "NA" ? null : parseFloat(abr) || null,
         acodec: acodec && acodec !== "NA" ? acodec.trim() : null,
+        // [#VERSION-ORIGINAL] Album/artista que yt-dlp conoce del
+        // candidato (en --flat-playlist suelen venir NA; en probeUrl
+        // si vienen). NA -> null, sin puntuar.
+        album: album && album.trim() !== "NA" ? album.trim() : null,
+        artist: artist && artist.trim() !== "NA" ? artist.trim() : null,
       });
     }
 
@@ -1958,6 +2033,10 @@ export default class YtDlpFallback {
 
     const queries = [
       `${clean} official audio`,
+      // [#VERSION-ORIGINAL] Query directa al Topic: el audio del
+      // album a veces no entra en el top-5 de las queries genericas
+      // y el pool se conformaba con un re-upload exacto.
+      `${effectiveMeta.artist || ""} ${effectiveMeta.title || clean} topic`.trim(),
       `${effectiveMeta.artist || ""} ${effectiveMeta.title || clean}`.trim(),
       clean,
     ];
@@ -1988,7 +2067,7 @@ export default class YtDlpFallback {
 
     for (const query of queries) {
       this.#logger.info(`  🔎 Buscando: "${query}"`);
-      const candidates = await this.#searchCandidates(query, 5, signal);
+      const candidates = await this.#searchCandidates(query, 8, signal);
 
       if (candidates.length === 0) {
         this.#logger.warn(`     ⚠️ 0 candidatos. Probando siguiente query.`);
@@ -2006,7 +2085,7 @@ export default class YtDlpFallback {
           candidate: c,
           score: this.#scoreCandidate(c, effectiveMeta),
         }))
-        .sort((a, b) => b.score - a.score);
+        .sort((a, b) => compareScoredCandidates(a, b, effectiveMeta));
 
       this.#logger.info(`     📋 ${pooled.size} candidatos acumulados:`);
       for (const { candidate, score } of scored.slice(0, 3)) {
@@ -2042,8 +2121,19 @@ export default class YtDlpFallback {
         continue;
       }
 
-      // Fuente oficial: no hace falta seguir buscando.
-      if (best.authority >= 2) break;
+      // [#VERSION-ORIGINAL] Solo se corta la busqueda con el Topic
+      // (audio del album) o canal propio con duracion casi exacta.
+      // Un video oficial/Vevo puede ser otra version (sin la voz
+      // invitada, intro distinto): se sigue buscando el Topic en las
+      // demas queries antes de conformarse.
+      const bestIsTopic =
+        best.authority === 2 && TOPIC_RE.test(best.candidate.uploader || "");
+      const bestExactOfficial =
+        best.authority === 3 &&
+        effectiveMeta.duration &&
+        best.candidate.duration &&
+        Math.abs(best.candidate.duration - effectiveMeta.duration) <= 2;
+      if (bestIsTopic || bestExactOfficial) break;
 
       // Mejor aceptable no oficial: seguir buscando el oficial en la
       // siguiente query antes de conformarse con este.
@@ -2060,7 +2150,7 @@ export default class YtDlpFallback {
         candidate: c,
         score: this.#scoreCandidate(c, effectiveMeta),
       }))
-      .sort((a, b) => b.score - a.score);
+      .sort((a, b) => compareScoredCandidates(a, b, effectiveMeta));
     let cacheInvalidated = false;
     const outcome = await downloadWithCandidateFallback(
       finalScored,
@@ -2084,7 +2174,7 @@ export default class YtDlpFallback {
           );
           if (this.#diskCache && !cacheInvalidated) {
             cacheInvalidated = true;
-            for (const q of queries) this.#diskCache.delete(`search::5::${q}`);
+            for (const q of queries) this.#diskCache.delete(`search::8::${q}`);
           }
           pooled.delete(candidate.id);
         },
@@ -2110,7 +2200,7 @@ export default class YtDlpFallback {
     // con el motivo real: sin candidatos o sin match aceptable (el
     // motivo es el del mejor candidato que quedó en el pool).
     for (const q of queries) {
-      this.#diskCache.delete(`search::5::${q}`);
+      this.#diskCache.delete(`search::8::${q}`);
     }
     // [#FASE7-SABR] El mejor candidato era el correcto pero su vídeo es
     // SABR-only: el motivo real no es "sin match".
@@ -2123,7 +2213,7 @@ export default class YtDlpFallback {
         candidate: c,
         score: this.#scoreCandidate(c, effectiveMeta),
       }))
-      .sort((a, b) => b.score - a.score)[0];
+      .sort((a, b) => compareScoredCandidates(a, b, effectiveMeta))[0];
     const rejection = topLeft
       ? candidateRejectionReason(topLeft.candidate, effectiveMeta, topLeft.score)
       : null;
@@ -2165,6 +2255,9 @@ export default class YtDlpFallback {
       uploader: info.uploader ?? "",
       abr: typeof info.abr === "number" ? info.abr : null,
       acodec: info.acodec ?? null,
+      album: info.album ?? null,
+      artist: info.artist ?? null,
+      description: info.description ?? null,
     };
   }
 }
