@@ -70,7 +70,7 @@ function weapiEncrypt(payload) {
 // ─────────────────────────────────────────────────────────────
 // Circuit breaker por proveedor
 // ─────────────────────────────────────────────────────────────
-class CircuitBreaker {
+export class CircuitBreaker {
   #name;
   #logger;
   #hardThreshold;
@@ -123,11 +123,15 @@ class CircuitBreaker {
   }
 
   recordEmptyResult() {
-    if (this.#halfOpenProbe) return this.#trip("probe devolvió vacío");
+    // [#FASE0-CIRCUIT] "Sin resultado" NO es un fallo del proveedor:
+    // es la respuesta correcta para musica sin letra publicada
+    // (guaracha/electronica). Antes 15 vacios abrian el circuito 5
+    // min y las pistas siguientes ni se consultaban: 32 pistas sin
+    // letra generaron 159 avisos, la mayoria "circuito abierto".
+    // El proveedor respondio, asi que ademas limpia fallos duros.
     this.#softFailures++;
-    if (this.#softFailures >= this.#softThreshold) {
-      this.#trip(`${this.#softFailures} respuestas vacías consecutivas`);
-    }
+    this.#hardFailures = 0;
+    this.#halfOpenProbe = false;
   }
 
   #trip(reason) {
@@ -223,9 +227,99 @@ export const validateLrc = (text, duration = null) => {
       return { ok: false, reason: "timestamps no crecientes", lines: stamps.length, lastTimestamp: stamps.at(-1) };
   }
   const last = stamps.at(-1);
+  // [#FASE0-LRC] Cobertura minima en pistas largas: una letra de
+  // otra version (radio edit contra album) o truncada termina muy
+  // antes que la pista. Umbral leniente (45%) para no castigar
+  // outros instrumentales largos.
+  if (duration != null && duration >= 90) {
+    if (stamps.length < 8)
+      return { ok: false, reason: `solo ${stamps.length} líneas para una pista de ${duration}s`, lines: stamps.length, lastTimestamp: last };
+    if (last < duration * 0.45)
+      return { ok: false, reason: `cobertura insuficiente: última línea ${last.toFixed(0)}s en pista de ${duration}s`, lines: stamps.length, lastTimestamp: last };
+  }
   if (duration != null && last > duration + LRC_LAST_TIMESTAMP_TOLERANCE_S)
     return { ok: false, reason: `último timestamp ${last.toFixed(2)}s > duración ${duration}s + 15s`, lines: stamps.length, lastTimestamp: last };
   return { ok: true, reason: null, lines: stamps.length, lastTimestamp: last };
+};
+
+// [#FASE0-LRC] Repara un .lrc en vez de descartarlo entero:
+// ordena timestamps, expande lineas con varios timestamps, fusiona
+// duplicados del mismo instante, descarta lineas rotas/vacias y
+// conserva metadatos [ti:]/[ar:]... Devuelve null si no hay ninguna
+// linea con timestamp (eso es letra plana, no sincronizada).
+const LRC_LINE_RE = /^((?:\[\d{2}:\d{2}(?:\.\d{2,3})?\])+)\s*(.*)$/;
+const LRC_META_RE = /^\[(ti|ar|al|by|offset|length):/i;
+export const repairLrc = (text) => {
+  const meta = [];
+  const entries = [];
+  for (const raw of String(text ?? "").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (LRC_META_RE.test(line)) { meta.push(line); continue; }
+    const m = line.match(LRC_LINE_RE);
+    if (!m) continue;
+    const lyric = m[2].trim();
+    if (!lyric) continue;
+    for (const stamp of m[1].matchAll(/\[(\d{2}):(\d{2})(?:\.(\d{2,3}))?\]/g)) {
+      const seconds =
+        Number(stamp[1]) * 60 + Number(stamp[2]) +
+        (stamp[3] ? Number(stamp[3]) / (stamp[3].length === 3 ? 1000 : 100) : 0);
+      entries.push({ seconds, lyric });
+    }
+  }
+  if (entries.length === 0) return null;
+  entries.sort((a, b) => a.seconds - b.seconds);
+  const merged = [];
+  for (const e of entries) {
+    const prev = merged.at(-1);
+    if (prev && Math.abs(prev.seconds - e.seconds) < 0.01) {
+      if (!prev.lyric.includes(e.lyric)) prev.lyric = `${prev.lyric} / ${e.lyric}`;
+    } else merged.push({ ...e });
+  }
+  const fmt = (s) => {
+    const mm = String(Math.floor(s / 60)).padStart(2, "0");
+    const ss = (s % 60).toFixed(2).padStart(5, "0");
+    return `[${mm}:${ss}]`;
+  };
+  const out = [...meta, ...merged.map((e) => `${fmt(e.seconds)}${e.lyric}`)].join("\n");
+  return { text: out, lines: merged.length, changed: out !== String(text).trim() };
+};
+
+// [#FASE0-LRC] Variantes de busqueda de letras, acotadas y en orden
+// de precision: original, artista principal + titulo limpio (sin
+// feat./remaster/radio edit), alias corto + titulo limpio. Maximo 4,
+// secuenciales en saveLrc: en Termux no se disparan peticiones.
+export const buildLyricsSearchVariants = (artist, title) => {
+  const cleanTitle = String(title ?? "")
+    .replace(/\((?:feat|ft)\.?[^)]*\)/gi, "")
+    .replace(/\([^)]*(?:remaster|radio edit|single version|version)[^)]*\)/gi, "")
+    .replace(/\s*-\s*(?:remaster\w*|radio edit|single version).*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const primaryArtist = String(artist ?? "")
+    .split(/\s*(?:,|&|\bfeat\.?\b|\bft\.?\b)\s*/i)[0]
+    .trim();
+  const deMatch = primaryArtist.match(/^(.+?)\s+de\s+.+$/i);
+  const aliasArtist =
+    deMatch && deMatch[1].trim().split(/\s+/).length >= 2
+      ? deMatch[1].trim()
+      : null;
+  const variants = [
+    { artist: String(artist ?? ""), title: String(title ?? "") },
+    { artist: primaryArtist, title: cleanTitle },
+    ...(aliasArtist ? [{ artist: aliasArtist, title: cleanTitle }] : []),
+    { artist: String(artist ?? ""), title: cleanTitle },
+  ];
+  const seen = new Set();
+  return variants
+    .filter((v) => v.artist && v.title)
+    .filter((v) => {
+      const key = `${v.artist.toLowerCase()}|${v.title.toLowerCase()}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .slice(0, 4);
 };
 
 export default class LyricsFetcher {
@@ -324,7 +418,21 @@ export default class LyricsFetcher {
   // transitorios (timeout, connection reset, etc.). Backoff 500ms.
   async #fetchWithTimeout(url, options = {}, provider = null) {
     try {
-      return await this.#fetchOnce(url, options, provider);
+      const res = await this.#fetchOnce(url, options, provider);
+      // [#FASE0-LRC] 429 (lrclib en logs reales: 17 veces): esperar
+      // Retry-After acotado a 3s y reintentar una vez, en vez de
+      // contar fallo duro y abrir el circuito del mejor proveedor.
+      if (res.status === 429) {
+        const retryAfter = Number(res.headers?.get?.("retry-after"));
+        const waitMs = Math.min(
+          Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 1000,
+          3000,
+        );
+        this.#logger.debug(`  ⏳ [${provider ?? "fetch"}] HTTP 429, reintentando en ${waitMs}ms`);
+        await new Promise((r) => setTimeout(r, waitMs));
+        return this.#fetchOnce(url, options, provider);
+      }
+      return res;
     } catch (err) {
       if (!TRANSIENT_ERROR_RE.test(String(err?.message || ""))) throw err;
       this.#logger.debug(
@@ -344,66 +452,81 @@ export default class LyricsFetcher {
     ]);
 
     const errors = [];
-    let winner = null; // { provider, text, synced }
-    let plainFallback = null; // letra plana guardada solo si no hay sincronizada
+    let winner = null;
+    let plainFallback = null;
+    // [#FASE0-LRC] Variantes secuenciales (ver
+    // buildLyricsSearchVariants). Un proveedor con fallo duro no se
+    // reintenta en variantes; netease solo va en la primera: en los
+    // logs reales dio 0 exitos y API code=50000005 siempre, asi que
+    // multiplicarlo por variantes solo retrasa en Termux. Su fallo
+    // duro sigue abriendo el circuito tras 3 seguidos.
+    const variants = buildLyricsSearchVariants(artist, title);
+    const downProviders = new Set();
 
-    for (const provider of providers) {
-      const cb = this.#getBreaker(provider);
-      if (cb.isOpen()) {
-        this.#logger.debug(`  🔌 [${provider}] circuito abierto, saltando`);
-        errors.push(`${provider}: circuito abierto`);
-        continue;
-      }
+    for (const [variantIdx, variant] of variants.entries()) {
+      if (winner) break;
+      for (const provider of providers) {
+        if (downProviders.has(provider)) continue;
+        if (provider === "netease" && variantIdx > 0) continue;
+        const cb = this.#getBreaker(provider);
+        if (cb.isOpen()) {
+          this.#logger.debug(`  🔌 [${provider}] circuito abierto, saltando`);
+          if (variantIdx === 0) errors.push(`${provider}: circuito abierto`);
+          downProviders.add(provider);
+          continue;
+        }
+        try {
+          let result = null;
+          switch (provider) {
+            case "qqmusic":
+              result = await this.fetchQQMusic(variant.title, variant.artist, duration);
+              break;
+            case "lrclib":
+              result = await this.fetchLrc(variant.artist, variant.title, duration);
+              break;
+            case "netease":
+              result = await this.fetchNetease(variant.title, variant.artist, duration);
+              break;
+            default:
+              if (variantIdx === 0)
+                errors.push(`${provider}: proveedor desconocido`);
+              downProviders.add(provider);
+              continue;
+          }
 
-      try {
-        let result = null;
-        switch (provider) {
-          case "qqmusic":
-            result = await this.fetchQQMusic(title, artist, duration);
-            break;
-          case "lrclib":
-            result = await this.fetchLrc(artist, title, duration);
-            break;
-          case "netease":
-            result = await this.fetchNetease(title, artist, duration);
-            break;
-          default:
-            errors.push(`${provider}: proveedor desconocido`);
+          const text = result?.text ? String(result.text) : "";
+          if (!text.trim()) {
+            cb.recordEmptyResult();
+            if (variantIdx === variants.length - 1)
+              errors.push(`${provider}: sin resultado`);
             continue;
-        }
+          }
 
-        const text = result?.text ? String(result.text) : "";
-        if (!text.trim()) {
-          cb.recordEmptyResult();
-          errors.push(`${provider}: sin resultado`);
-          continue;
-        }
-
-        // [#FASE3-M9] Letra plana: no es .lrc. Se guarda como fallback
-        // explícito y se sigue buscando una sincronizada en el resto de
-        // proveedores antes de conformarse con ella.
-        if (!result.synced) {
-          if (!plainFallback) plainFallback = { provider, text };
+          // [#FASE0-LRC] Reparar antes de juzgar: timestamps no
+          // crecientes ya no descartan la letra entera. Si no hay
+          // timestamps, es letra plana (fallback explicito).
+          const repaired = repairLrc(text);
+          if (!repaired) {
+            if (!plainFallback) plainFallback = { provider, text };
+            cb.recordSuccess();
+            if (variantIdx === variants.length - 1)
+              errors.push(`${provider}: solo letra plana`);
+            continue;
+          }
+          const check = validateLrc(repaired.text, duration);
+          if (!check.ok) {
+            cb.recordEmptyResult();
+            errors.push(`${provider}: letra inválida (${check.reason})`);
+            continue;
+          }
           cb.recordSuccess();
-          errors.push(`${provider}: solo letra plana`);
-          continue;
+          winner = { provider, text: repaired.text, synced: true };
+          break;
+        } catch (err) {
+          cb.recordHardFailure(err.message);
+          downProviders.add(provider);
+          errors.push(`${provider}: ${String(err.message).split("\n")[0]}`);
         }
-
-        // [#FASE3-A5] La letra "sincronizada" se valida antes de
-        // escribirla: un .lrc roto no debe quedar en disco como válido.
-        const check = validateLrc(text, duration);
-        if (!check.ok) {
-          cb.recordEmptyResult();
-          errors.push(`${provider}: letra inválida (${check.reason})`);
-          continue;
-        }
-
-        cb.recordSuccess();
-        winner = { provider, text, synced: true };
-        break;
-      } catch (err) {
-        cb.recordHardFailure(err.message);
-        errors.push(`${provider}: ${String(err.message).split("\n")[0]}`);
       }
     }
 
@@ -484,7 +607,7 @@ export default class LyricsFetcher {
 
       const lyricData = await lyricRes.json();
       if (lyricData?.code !== 0) throw new Error(`lyric code=${lyricData?.code}`);
-      if (!lyricData?.lyric) return null;
+      if (!lyricData?.lyric) continue; // [#FASE0-LRC] probar siguiente candidato
 
       const text = lyricData.lyric
         .replace(/&apos;/g, "'")
@@ -501,6 +624,7 @@ export default class LyricsFetcher {
   // LRCLIB
   // ─────────────────────────────────────────────────────────────
   async fetchLrc(artist, title, duration) {
+    let plainFallback = null;
     if (duration) {
       const exact = await this.#fetchWithTimeout(
         `${this.#baseUrl}/get?artist_name=${encodeURIComponent(
@@ -514,10 +638,15 @@ export default class LyricsFetcher {
 
       if (exact.ok) {
         const data = await exact.json();
-        if (data.syncedLyrics) return { text: data.syncedLyrics, synced: true };
-        // [#FASE3-M9] plainLyrics ya no se ignora: es el fallback
-        // explícito si ningún proveedor trae letra sincronizada.
-        if (data.plainLyrics) return { text: data.plainLyrics, synced: false };
+        // [#FASE0-LRC] Exacto invalido o solo plano: no conformarse,
+        // la busqueda puede traer la sincronizada de otra entrada.
+        if (data.syncedLyrics) {
+          const repaired = repairLrc(data.syncedLyrics);
+          if (repaired && validateLrc(repaired.text, duration).ok)
+            return { text: repaired.text, synced: true };
+        }
+        if (data.plainLyrics)
+          plainFallback = { text: data.plainLyrics, synced: false };
       } else if (exact.status >= 500) {
         throw new Error(`HTTP ${exact.status}`);
       }
@@ -534,8 +663,7 @@ export default class LyricsFetcher {
     const results = await res.json();
     // [#FASE3-C4] Antes se tomaba el primer resultado con syncedLyrics
     // sin verificar que fuera la canción pedida.
-    let plainFallback = null;
-    for (const r of results.slice(0, 3)) {
+    for (const r of results.slice(0, 5)) {
       const match = matchLyricsCandidate(
         { title: r.trackName, artist: r.artistName, duration: r.duration },
         { title, artist, duration },

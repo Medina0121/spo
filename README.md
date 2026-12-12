@@ -197,11 +197,13 @@ Además la búsqueda ya no se queda con la primera query que devuelve algo acept
 
 Ejemplo real (corrida del 2026-11-09, antes → después): `Shakira, Maluma - Clandestino`: GOD LYRICS 135 → 55; audio oficial de Shakira 120 → 210; video oficial 117 → 207. El audio ahora viene del canal oficial.
 
-Los mixes no se descargan por diseño: si de una pista solo existen versiones mix (p. ej. Alu Mix / Ñero Sessions), queda como no encontrada y se reintenta en la próxima corrida.
+Los mixes no se descargan por diseño: si de una pista solo existen versiones mix/compilación, queda como no encontrada y se reintenta en la próxima corrida. Ojo: si "mix" es parte del nombre del artista (Alu Mix, Uzielito Mix), no se veta: el nombre del artista se quita del título antes de juzgar.
 
 ## Letras y el proxy local
 
-Las letras se buscan en qqmusic → lrclib → netease, con circuit breaker por proveedor (3 fallos duros o 15 vacíos = circuito abierto 5 min).
+Las letras se buscan en qqmusic → lrclib → netease, con circuit breaker por proveedor (3 fallos duros seguidos = circuito abierto 5 min). Un "sin resultado" no abre el circuito: es la respuesta correcta para música sin letra publicada, y castigarlo dejaba pistas sin consultar. Si la primera búsqueda falla, se prueban variantes acotadas (artista principal, alias corto, título sin feat./remaster) de forma secuencial. El .lrc se repara (orden de timestamps, duplicados) y se valida contra la duración de la pista antes de guardarse como bueno.
+
+Netease hoy devuelve `API code=50000005` y 0 éxitos en los logs reales (dic 2026): queda último, solo se intenta en la primera variante y su circuito se abre tras 3 fallos duros, para que no bloquee ni retrase. Si vuelve a funcionar, entra solo.
 
 **El proxy:** QQMusic se caía en cada petición sin él. El proxy es un servicio **local que tú levantas** (por defecto `http://127.0.0.1:20808`, configurado en `spotify.proxy`) y solo se usa para qqmusic. Al arrancar, el programa hace un health-check TCP al proxy: si no responde, avisa con un mensaje claro y sigue (las letras intentan lrclib/netease). Si no tienes proxy, desactívalo en `config.json` (`spotify.proxy.enabled=false`) y quita `SPOTIFY_PROXY_URL` del `.env`.
 

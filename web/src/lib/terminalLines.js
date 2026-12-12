@@ -47,7 +47,7 @@ const OK_PATTERNS = [
   /completad/, // completada, completado
   /recuperad/, // recuperada, recuperado
   /letra(s)? (guardad|sincronizad|descargad)/, // "letra guardada", "letras descargadas"
-  /letras en disco/,
+  /letras (en disco|de esta corrida|en biblioteca)/,
   /todas las pistas tienen archivo/,
   /con archivo/,
   /exito/,

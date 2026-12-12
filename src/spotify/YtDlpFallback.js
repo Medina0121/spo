@@ -84,6 +84,72 @@ export function splitArtistNames(meta) {
   return out;
 }
 
+// [#FASE0-ALIAS] Variantes cortas del nombre del artista. Spotify usa
+// el nombre legal/largo ("Banda MS de Sergio Lizárraga") y YouTube el
+// corto ("BANDA MS", canal "BANDA MS" o sello "Lizos Music"): comparar
+// solo el nombre completo rechazaba candidatos correctos por "el
+// artista no coincide" (casos reales 4-6 dic 2026). Reglas generales,
+// sin hardcode por artista:
+//   - "<X> de <Nombre Propio>" -> también "<X>", solo si X tiene >=2
+//     tokens ("banda ms"); un solo token ("Juan de Dios" -> "juan")
+//     es demasiado común y aceptaría covers de cualquiera.
+//   - Se conserva siempre el nombre completo.
+// La protección anti-cover sigue en título+duración+score: el alias
+// solo deja de vetar, no acepta por sí solo.
+export const artistNameVariants = (meta) => {
+  const out = [];
+  for (const name of splitArtistNames(meta)) {
+    if (!out.includes(name)) out.push(name);
+    const deIdx = name.indexOf(" de ");
+    if (deIdx > 0) {
+      const short = name.slice(0, deIdx).trim();
+      if (short.split(" ").length >= 2 && !out.includes(short))
+        out.push(short);
+    }
+  }
+  return out;
+};
+
+// [#FASE0-TYPO] Distancia de edición acotada (Levenshtein con corte
+// temprano): títulos oficiales con typo ("BISCCOCHOLOGO" por
+// "BiSCOCHOLOGO") no deben perder contra el canal oficial. Solo se
+// usa con artista y duración fuertes (ver candidateRejectionReason).
+export const editDistanceAtMost = (a, b, max) => {
+  if (Math.abs(a.length - b.length) > max) return false;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(
+        prev[j] + 1,
+        cur[j - 1] + 1,
+        prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
+      );
+      rowMin = Math.min(rowMin, cur[j]);
+    }
+    if (rowMin > max) return false;
+    prev = cur;
+  }
+  return prev[b.length] <= max;
+};
+
+// ¿Cada palabra larga del título pedido tiene una palabra casi igual
+// (typo de 1-2 letras) en el candidato? Palabras cortas no cuentan:
+// un typo en "amor" es otra palabra, no un error de dedo verificable.
+export const titleTypoMatch = (meta, candidate) => {
+  const targetWords = normalizeForMatch(meta.title)
+    .split(" ")
+    .filter((w) => w.length >= 6);
+  if (targetWords.length === 0) return false;
+  const candWords = normalizeForMatch(candidate.title)
+    .split(" ")
+    .filter((w) => w.length >= 5);
+  return targetWords.every((w) =>
+    candWords.some((c) => c !== w && editDistanceAtMost(w, c, w.length >= 10 ? 2 : 1)),
+  );
+};
+
 export function trackMatchesFile(track, filename) {
   // [#PUBLICA-CARPETA] basename: con subcarpetas, filename puede ser
   // una ruta relativa ("Comunes/Artista - Título.opus"); el nombre
@@ -261,8 +327,14 @@ const hasMixTerms = (text, targetTitle = "") => {
 
 // ¿El candidato es un mix/compilación aunque el usuario NO pidió uno?
 // Si el título pedido ya contiene términos de mix, no se veta.
-export function isMixCandidate(candidateTitle, targetTitle = "") {
-  return hasMixTerms(candidateTitle, targetTitle);
+export function isMixCandidate(candidateTitle, targetTitle = "", meta = null) {
+  // [#FASE0-MIX] Con meta, el nombre del artista se quita antes de
+  // juzgar: "Alu Mix - Nostalgia (Visualizer)" no es un mix, el
+  // artista se apellida Mix. Un "(DJ Mix)" posterior sigue vetando.
+  const text = meta
+    ? stripArtistNames(candidateTitle || "", meta)
+    : candidateTitle;
+  return hasMixTerms(text, targetTitle);
 }
 
 // [#FASE2-A2] Cobertura del título objetivo en el candidato (0..1).
@@ -273,7 +345,7 @@ const titleCoverage = (meta, candidate) => {
     .filter((w) => w.length > 2);
   if (targetWords.length === 0) return 1;
   const candWords = new Set(
-    normalizeForMatch(candidate.title)
+    strippedCandidateTitle(candidate, meta)
       .split(" ")
       .filter((w) => w.length > 2),
   );
@@ -299,11 +371,27 @@ const extractFeatArtists = (title) => {
 // BAD/MIX contra el uploader vetaría al propio artista.
 const stripArtistNames = (text, meta) => {
   let out = ` ${normalizeForMatch(text)} `;
-  for (const a of splitArtistNames(meta)) {
+  // Nombre completo primero, alias despues (artistNameVariants):
+  // quitar "banda ms" antes que el nombre largo dejaria resto suelto.
+  for (const a of artistNameVariants(meta)) {
     out = out.split(a).join(" ");
   }
   return out.replace(/\s+/g, " ").trim();
 };
+
+// [#FASE0-ALIAS] Titulo candidato sin artista ni coletillas de video
+// ("letra", "official audio"...): "BANDA MS - A LO MEJOR (LETRA)" se
+// compara como "a lo mejor" contra el titulo pedido. Las
+// penalizaciones se siguen juzgando sobre el titulo crudo.
+const VIDEO_SUFFIX_WORDS = new Set([
+  "letra", "letras", "lyrics", "lyric", "official", "oficial",
+  "audio", "video", "visualizer", "hd", "hq",
+]);
+const strippedCandidateTitle = (candidate, meta) =>
+  stripArtistNames(candidate.title || "", meta)
+    .split(" ")
+    .filter((w) => w && !VIDEO_SUFFIX_WORDS.has(w))
+    .join(" ");
 
 const TOPIC_RE = /\s*-\s*Topic$/i;
 
@@ -335,7 +423,7 @@ const LYRICS_TERMS_RE = /\b(letra|letras|lyrics|lyric)\b/i;
 export function uploaderAuthority(candidate, meta) {
   const rawUploader = String(candidate.uploader || "");
   if (!rawUploader) return 0;
-  const artistNames = splitArtistNames(meta);
+  const artistNames = artistNameVariants(meta);
   if (artistNames.length === 0) return 0;
   const uploader = normalizeForMatch(rawUploader);
   const squashed = uploader.replace(/\s+/g, "");
@@ -393,6 +481,42 @@ export function selectBestCandidate(scored, meta) {
   if (!best) return null;
   return { ...best, authority: uploaderAuthority(best.candidate, meta) };
 }
+
+// [#FASE0-FALLBACK] Descarga con fallback entre candidatos
+// aceptables, en orden de score y con limite: si el elegido falla
+// (SABR-only, formato, audio invalido), se prueba el siguiente en
+// vez de perder la pista. Rate-limit y abort NO prueban mas
+// candidatos (mismo muro para todos / usuario cancelo). El limite
+// evita quemar minutos en Termux probando todo el pool: cada intento
+// ya reintenta extractores dentro de #run.
+export const MAX_CANDIDATE_DOWNLOAD_ATTEMPTS = 3;
+export const downloadWithCandidateFallback = async (
+  scored,
+  meta,
+  downloadOne,
+  { limit = MAX_CANDIDATE_DOWNLOAD_ATTEMPTS, onFailure = null } = {},
+) => {
+  const acceptable = (scored || []).filter(({ candidate, score }) =>
+    isAcceptableCandidate(candidate, meta, score),
+  );
+  let attempts = 0;
+  let sabrFailure = null;
+  let lastError = null;
+  for (const entry of acceptable) {
+    if (attempts >= limit) break;
+    attempts++;
+    try {
+      const result = await downloadOne(entry, attempts);
+      return { result, entry, attempts, sabrFailure };
+    } catch (err) {
+      if (err?.rateLimited || err?.name === "AbortError") throw err;
+      lastError = err;
+      if (err?.sabrOnly) sabrFailure = err;
+      onFailure?.(entry, err, attempts);
+    }
+  }
+  return { result: null, entry: null, attempts, sabrFailure, lastError };
+};
 
 // [#FIX2-RATELIMIT] ¿Este error es un rate-limit de YouTube? Si lo es,
 // reintentar de inmediato solo quema intentos: hay que esperar y, si
@@ -784,8 +908,18 @@ export function scoreCandidate(candidate, meta) {
   if (candidate.acodec === "opus") score += 5;
 
   // [#FIX-SCORE] Similaridad palabra-a-palabra (Jaccard) en AMBOS sentidos.
+  const cleanCandTitle = strippedCandidateTitle(candidate, meta);
   score += wordSimilarity(normTitle, candTitle) * 40;
   score += wordSimilarity(candTitle, normTitle) * 20;
+  // [#FASE0-TYPO] Typo oficial con duracion clavada: no perder el
+  // candidato correcto por una letra de mas en el titulo de YouTube.
+  if (
+    meta.duration &&
+    candidate.duration &&
+    Math.abs(candidate.duration - meta.duration) <= 5 &&
+    titleTypoMatch(meta, candidate)
+  )
+    score += 40;
 
   // [#FIX-SCORE-COVERAGE] Bonus por cobertura COMPLETA del título
   // objetivo. El Jaccard divide por max(|A|,|B|), así que un candidato
@@ -802,7 +936,7 @@ export function scoreCandidate(candidate, meta) {
   const targetWords = normTitle.split(" ").filter((w) => w.length > 2);
   if (targetWords.length >= 2) {
     const candWordsSet = new Set(
-      candTitle.split(" ").filter((w) => w.length > 2),
+      cleanCandTitle.split(" ").filter((w) => w.length > 2),
     );
     const hits = targetWords.filter((w) => candWordsSet.has(w)).length;
     const coverage = hits / targetWords.length;
@@ -813,7 +947,7 @@ export function scoreCandidate(candidate, meta) {
   // [#FIX-SCORE] Artista: comprobar AMBOS sentidos, con cada artista
   // por separado (ver splitArtistNames). El bonus se da una vez por
   // dirección, no por artista, para no inflar temas multi-artista.
-  const artistNames = splitArtistNames(meta);
+  const artistNames = artistNameVariants(meta);
   if (artistNames.length > 0) {
     if (artistNames.some((a) => candTitle.includes(a))) score += 20;
     if (artistNames.some((a) => candUploader.includes(a))) score += 15;
@@ -857,11 +991,14 @@ export function scoreCandidate(candidate, meta) {
   // [#FIX2-LYRICS] Un vídeo de letras de un canal NO oficial es un
   // re-upload: -80. El lyric video DEL ARTISTA no se penaliza (su audio
   // es el correcto).
-  if (
-    LYRICS_TERMS_RE.test(candidate.title || "") ||
-    LYRICS_TERMS_RE.test(candidate.uploader || "")
-  ) {
-    if (authority < 2) score -= 80;
+  if (authority < 2) {
+    // [#FASE0-ALIAS] "(LETRA)" en el titulo de un canal sello
+    // (Lizos Music) no es lo mismo que un canal de letras
+    // (GOD LYRICS): el primero es el lanzamiento oficial del sello
+    // y no debe matar un match titulo+duracion fuerte (-40); el
+    // canal de letras suma otros -40 y sigue fuera.
+    if (LYRICS_TERMS_RE.test(candidate.title || "")) score -= 40;
+    if (LYRICS_TERMS_RE.test(candidate.uploader || "")) score -= 40;
   }
 
   // [#FIX-SCORE] BAD_TERMS: solo penalizar si el término NO está en el
@@ -876,7 +1013,7 @@ export function scoreCandidate(candidate, meta) {
   // [#FIX-MIX] Un mix/compilación con el título completo también
   // dispara el bonus de cobertura. Si el target NO es un mix, el
   // candidato mix se penaliza fuerte (-100) para que nunca gane.
-  if (isMixCandidate(candidate.title, meta.title)) score -= 100;
+  if (isMixCandidate(candidate.title, meta.title, meta)) score -= 100;
 
   // [#FASE2-M3] BAD/MIX también contra el uploader (canal "DJ Mix",
   // "Live Covers"...), con los nombres de los artistas quitados para
@@ -905,14 +1042,14 @@ export const MIN_ACCEPT_SCORE_NON_OFFICIAL = 80;
 export function candidateRejectionReason(candidate, meta, score) {
   if (!candidate) return "sin candidato";
   // 1) Nunca un mix/compilación salvo que el usuario lo pidiera.
-  if (isMixCandidate(candidate.title, meta.title)) return "es un mix/compilación";
+  if (isMixCandidate(candidate.title, meta.title, meta)) return "es un mix/compilación";
   // [#FASE2-M3] Tampoco un canal de mixes/compilaciones, aunque el
   // título del vídeo sea limpio (con los artistas quitados del nombre
   // del canal para no vetar al propio artista).
   if (hasMixTerms(stripArtistNames(candidate.uploader || "", meta), meta.title))
     return "es un mix/compilación";
   // 2) El artista debe aparecer en el título o en el uploader.
-  const artistNames = splitArtistNames(meta);
+  const artistNames = artistNameVariants(meta);
   if (artistNames.length > 0) {
     const candTitle = normalizeForMatch(candidate.title);
     const candUploader = normalizeForMatch(candidate.uploader || "");
@@ -952,10 +1089,20 @@ export function candidateRejectionReason(candidate, meta, score) {
     const coverage = titleCoverage(meta, candidate);
     const sim = wordSimilarity(
       normalizeForMatch(meta.title),
-      normalizeForMatch(candidate.title),
+      strippedCandidateTitle(candidate, meta),
     );
-    if (coverage < 0.5 && sim < 0.5)
-      return "el título no coincide lo suficiente";
+    if (coverage < 0.5 && sim < 0.5) {
+      // [#FASE0-TYPO] Excepcion acotada: typo en el titulo oficial
+      // solo pasa con canal del artista (autoridad >= 2) y duracion
+      // casi exacta. Un re-upload con titulo parecido sigue fuera.
+      const typoOk =
+        uploaderAuthority(candidate, meta) >= 2 &&
+        meta.duration &&
+        candidate.duration &&
+        Math.abs(candidate.duration - meta.duration) <= 5 &&
+        titleTypoMatch(meta, candidate);
+      if (!typoOk) return "el título no coincide lo suficiente";
+    }
   }
   // 4) Duración: diff > 30 s es otra versión (mix, live, extendido),
   // no la pista pedida. Excepción: canal propio (autoridad 3) con
@@ -1761,7 +1908,7 @@ export default class YtDlpFallback {
         id: id?.trim() || "",
         title: title?.trim() || "",
         duration: duration === "NA" ? null : parseFloat(duration) || null,
-        uploader: uploader?.trim() || "",
+        uploader: uploader?.trim() === "NA" ? "" : uploader?.trim() || "",
         // [#FASE2-M2] Bitrate/códec del stream cuando yt-dlp los
         // reporta ("NA" en --flat-playlist -> null, sin puntuar).
         abr:
@@ -1818,6 +1965,18 @@ export default class YtDlpFallback {
     // ("Fanática Sensual") cuyas 3 queries devuelven 0 candidatos.
     const titleOnly = (effectiveMeta.title || "").trim();
     if (titleOnly && titleOnly !== clean) queries.push(titleOnly);
+    // [#FASE0-ALIAS] Query con el alias corto ("Banda MS A Lo Mejor"):
+    // YouTube indexa el nombre corto, no el legal de Spotify. Solo se
+    // agrega si el alias difiere, y va antes de titleOnly en la
+    // practica porque el pool corta al encontrar oficial.
+    const alias = artistNameVariants(effectiveMeta).find(
+      (a) => a !== normalizeForMatch(effectiveMeta.artist || ""),
+    );
+    if (alias && effectiveMeta.title)
+      queries.splice(2, 0, `${alias} ${effectiveMeta.title}`);
+    const uniqueQueries = [...new Set(queries.filter(Boolean))];
+    queries.length = 0;
+    queries.push(...uniqueQueries);
 
     // [#FIX2-POOL] Pool de candidatos entre queries. Antes, la primera
     // query con un candidato aceptable ganaba aunque fuera un re-upload
@@ -1893,62 +2052,53 @@ export default class YtDlpFallback {
       );
     }
 
-    // Descargar el mejor del pool; si su descarga falla, probar el
-    // siguiente aceptable del pool antes de rendirse.
+    // [#FASE0-FALLBACK] Descargar el mejor del pool; si su descarga
+    // falla (SABR, formato, audio invalido), probar siguientes
+    // aceptables hasta el limite, en vez de perder la pista.
+    const finalScored = [...pooled.values()]
+      .map((c) => ({
+        candidate: c,
+        score: this.#scoreCandidate(c, effectiveMeta),
+      }))
+      .sort((a, b) => b.score - a.score);
     let cacheInvalidated = false;
-    // [#FASE7-SABR] Último fallo SABR-only (si lo hubo): es por vídeo,
-    // no global, así que se sigue probando el pool; si se agota, el
-    // error final dice SABR en vez de "sin match aceptable".
-    let sabrFailure = null;
-    while (best) {
-      this.#logger.info(
-        `     ✔ Elegido: "${best.candidate.title}" (score ${best.score.toFixed(0)})`,
-      );
-      const videoUrl = `https://www.youtube.com/watch?v=${best.candidate.id}`;
-      try {
-        const dl = await this.#run(
-          videoUrl,
+    const outcome = await downloadWithCandidateFallback(
+      finalScored,
+      effectiveMeta,
+      async ({ candidate, score }) => {
+        this.#logger.info(
+          `     ✔ Elegido: "${candidate.title}" (score ${score.toFixed(0)})`,
+        );
+        return this.#run(
+          `https://www.youtube.com/watch?v=${candidate.id}`,
           destination,
-          `search "${clean}" → ${best.candidate.id}`,
+          `search "${clean}" → ${candidate.id}`,
           effectiveMeta,
           signal,
         );
-        // [#WEB-PROGRESS] La autoridad del elegido viaja al orquestador
-        // para que el evento de progreso clasifique la fuente
-        // (official/reupload) sin re-puntuar.
-        return {
-          ...dl,
-          authority: best.authority,
-          uploader: best.candidate.uploader ?? null,
-        };
-      } catch (err) {
-        // [#FIX2-RATELIMIT] Con rate-limit no tiene sentido probar el
-        // siguiente candidato ni el último intento: todos chocan con
-        // el mismo muro. La pista queda para el próximo run.
-        if (err.rateLimited) throw err;
-        // [#FASE7-SABR] SABR-only es por vídeo: otro candidato (otro
-        // vídeo) sí puede descargar. Se anota y se sigue con el pool.
-        if (err.sabrOnly) sabrFailure = err;
-        this.#logger.warn(
-          `     ⚠️ Descarga del elegido falló: ${err.message.split("\n")[0]}. Probando siguiente aceptable del pool.`,
-        );
-        // [#MEJORA-CACHE] Invalidar el caché de estas queries: el
-        // video elegido ya no sirve, próximo run queremos re-elegir
-        // sin usar el caché.
-        if (this.#diskCache && !cacheInvalidated) {
-          cacheInvalidated = true;
-          for (const q of queries) this.#diskCache.delete(`search::5::${q}`);
-        }
-        pooled.delete(best.candidate.id);
-        const rescored = [...pooled.values()]
-          .map((c) => ({
-            candidate: c,
-            score: this.#scoreCandidate(c, effectiveMeta),
-          }))
-          .sort((a, b) => b.score - a.score);
-        best = selectBestCandidate(rescored, effectiveMeta);
-      }
+      },
+      {
+        onFailure: ({ candidate }, err, attempt) => {
+          this.#logger.warn(
+            `     ⚠️ Descarga del elegido falló (intento ${attempt}/${MAX_CANDIDATE_DOWNLOAD_ATTEMPTS}, ${candidate.id}): ${err.message.split("\n")[0]}. Probando siguiente aceptable del pool.`,
+          );
+          if (this.#diskCache && !cacheInvalidated) {
+            cacheInvalidated = true;
+            for (const q of queries) this.#diskCache.delete(`search::5::${q}`);
+          }
+          pooled.delete(candidate.id);
+        },
+      },
+    );
+    if (outcome.result) {
+      // [#WEB-PROGRESS] La autoridad del elegido viaja al orquestador.
+      return {
+        ...outcome.result,
+        authority: uploaderAuthority(outcome.entry.candidate, effectiveMeta),
+        uploader: outcome.entry.candidate.uploader ?? null,
+      };
     }
+    const sabrFailure = outcome.sabrFailure;
 
     // [#FASE2-M4] Antes aquí había un último intento que re-buscaba
     // `${clean} official audio` con count 1: la misma query que

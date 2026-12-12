@@ -1078,8 +1078,9 @@ async function lyricsPhase(
     concurrency,
     signal,
     task: async (file) => {
-      const lrcPath = path.join(destination, file.replace(/\.[^.]+$/, ".lrc"));
-      if (fs.existsSync(lrcPath)) return { file, provider: null };
+      // [#FASE0-LRC] Sin early-return por existencia: pending ya
+      // incluye los .lrc invalidos en disco, y este return hacia que
+      // nunca se reintentaran. saveLrc sobrescribe el .lrc malo.
 
       const attachResult = await attachLyrics({
         filePath: path.join(destination, file),
@@ -1268,7 +1269,15 @@ function buildLyricsSnapshot(destination, lyricsMap, lyricsStore) {
     snapshot[audio] = fromStore || "unknown";
   }
 
-  return { snapshot, validKeys, count: Object.keys(snapshot).length };
+  return {
+    snapshot,
+    validKeys,
+    count: Object.keys(snapshot).length,
+    // [#FASE0-REPORTE] Total de audios en biblioteca: el denominador
+    // honesto de count (antes se dividia entre totalOk de la corrida
+    // y salia "278/57").
+    libraryAudioFiles: audioFiles.length,
+  };
 }
 
 // ─────────────────────────────────────────────
@@ -1764,7 +1773,9 @@ async function executePhases(ctx) {
     lyricsMap,
     plainLyricsMap,
     fallback,
-    concurrency: 3,
+    // [#FASE0-TERMUX] Concurrencia modesta de letras: 3 en paralelo
+    // disparaba HTTP 429 de lrclib en el celular.
+    concurrency: Math.min(concurrency || 2, 2),
     onProgress: emit,
     signal,
   });
@@ -1927,13 +1938,22 @@ function finalize(ctx, outcome) {
   const reuploads = [...trackSources.values()].filter(
     (s) => s === "reupload",
   ).length;
+  // [#FASE0-REPORTE] Letras de ESTA corrida (pistas del run con
+  // .lrc) vs biblioteca completa: antes un solo numero mezclaba
+  // ambas y el log decia "278/57".
+  const lyricsThisRun = allTracks.filter((t) => {
+    const file = finalAudioFiles.find((f) => trackMatchesFile(t, f));
+    return file && lyricsSnapshot.snapshot[file];
+  }).length;
+  const lyricsLibraryLine =
+    `Letras en biblioteca (.lrc): ${lyricsSnapshot.count}/${lyricsSnapshot.libraryAudioFiles ?? lyricsSnapshot.count}`;
   emit({
     type: "summary",
     summary: {
       total: totalPistas,
       ok: totalOk,
       failed: totalFail,
-      withLyrics: lyricsSnapshot.count,
+      withLyrics: lyricsThisRun,
       official,
       reuploads,
     },
@@ -1941,7 +1961,8 @@ function finalize(ctx, outcome) {
   emit({ type: "line", text: `Pistas totales:              ${totalPistas}`, level: "info" });
   emit({ type: "line", text: `Pistas con archivo:          ${totalOk}`, level: "info" });
   emit({ type: "line", text: `Pistas sin archivo:          ${totalFail}`, level: "info" });
-  emit({ type: "line", text: `Letras en disco (.lrc):      ${lyricsSnapshot.count}/${totalOk}`, level: "info" });
+  emit({ type: "line", text: `Letras de esta corrida (.lrc): ${lyricsThisRun}/${totalOk}`, level: "info" });
+  emit({ type: "line", text: lyricsLibraryLine, level: "info" });
 
   // [PHASES.REPORT] Resumen
   logger.info("─────────── OPERACIONES ───────────");
@@ -1980,9 +2001,8 @@ function finalize(ctx, outcome) {
   logger.info(`Pistas sin archivo:          ${totalFail}`);
   // [#NEW-LYRICS-PROVIDERS] Visibilidad explícita del estado de letras
   // (post-run, no "descargadas este run").
-  logger.info(
-    `Letras en disco (.lrc):      ${lyricsSnapshot.count}/${totalOk}`,
-  );
+  logger.info(`Letras de esta corrida (.lrc): ${lyricsThisRun}/${totalOk}`);
+  logger.info(lyricsLibraryLine);
 
   if (redundantFailedUrls.length > 0) {
     logger.info(
@@ -2033,7 +2053,9 @@ function finalize(ctx, outcome) {
       autoBlacklisted: autoBlacklisted.length,
       // [#NEW-LYRICS-PROVIDERS] Ahora refleja "archivos con .lrc en disco"
       // (snapshot post-run), no "letras descargadas este run".
-      lyricsWithProvider: lyricsSnapshot.count,
+      lyricsWithProvider: lyricsThisRun,
+      lyricsInLibrary: lyricsSnapshot.count,
+      libraryAudioFiles: lyricsSnapshot.libraryAudioFiles ?? null,
       // [#FASE3-M9] Letras planas (sin sincronizar): no cuentan como
       // .lrc y van en su propio mapa (plainLyricsByFile).
       plainLyrics: plainLyricsMap.size,
