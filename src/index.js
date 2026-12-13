@@ -45,14 +45,26 @@ async function main() {
   // haya disco-caché (una playlist con canciones nuevas no espera al
   // TTL). Las playlists ya no usan disco-caché por defecto; el flag
   // cubre el caso de un track/álbum cuya metadata cambió.
-  const { audit, fix, fixQuality, refreshMetadata, inputs, unknownFlags } =
+  const {
+    audit,
+    fix,
+    fixQuality,
+    fixDurations,
+    fixDurationsAll,
+    fixLyrics,
+    refreshMetadata,
+    inputs,
+    unknownFlags,
+  } =
     parseCliArgs(args);
   if (unknownFlags.length > 0) {
     console.error(`Flag no reconocido: ${unknownFlags.join(", ")}`);
     process.exit(1);
   }
   if ((fix || fixQuality) && !audit) {
-    console.error("--fix/--fix-quality solo tienen sentido con --audit.");
+    console.error(
+      "--fix/--fix-durations/--fix-durations-all/--fix-lyrics/--fix-quality solo tienen sentido con --audit.",
+    );
     process.exit(1);
   }
   if (inputs.length === 0 && !audit) {
@@ -64,7 +76,9 @@ async function main() {
     console.error(
       "Ej:  node src/index.js --refresh https://open.spotify.com/playlist/XXXX",
     );
-    console.error("Auditoría: node src/index.js --audit [playlist-url ...] [--fix] [--fix-quality]");
+    console.error(
+      "Auditoría: node src/index.js --audit [playlist-url ...] [--fix] [--fix-durations] [--fix-durations-all] [--fix-lyrics] [--fix-quality]",
+    );
     process.exit(1);
   }
 
@@ -78,6 +92,9 @@ async function main() {
           refreshMetadata,
           fix,
           fixQuality,
+          fixDurations,
+          fixDurationsAll,
+          fixLyrics,
         })
       : await run(inputs, {
           config: getConfig(),
