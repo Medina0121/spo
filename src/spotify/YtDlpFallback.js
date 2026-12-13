@@ -374,6 +374,111 @@ const extractFeatArtists = (title) => {
     .filter((a) => a.length > 2);
 };
 
+// [#FEAT-NO-PEDIDO] Invitados que el candidato anuncia y Spotify NO
+// pide. Caso real 2026-12-13: "El Amor" (Spotify: solo Tito) bajo
+// como "El Amor (feat. Jenni Rivera)" del canal oficial, 248 s,
+// score 275: oficial + duracion exacta ganaban porque nadie
+// penalizaba a la invitada extra. Es otra grabacion, no la pedida.
+//
+// Extraccion conservadora para no inventar invitados:
+//   - "(feat./ft./featuring X)", "[feat. X]" y "feat. X" sin parentesis
+//     son marcadores explicitos: siempre cuentan.
+//   - "(con X)" / "(with X)" solo cuentan si X parece nombre propio
+//     (>=2 palabras o una con mayuscula inicial y no descriptor):
+//     "(con amor)" es una coletilla, no una invitada. Un "con" suelto
+//     en el titulo ("Bailando con Amor") nunca cuenta.
+//   - candidate.artist (yt-dlp) se separa en artistas; cualquiera que
+//     no sea de los esperados es invitado extra. Nombres con "con"
+//     pegado ("Conjunto Primavera") no se parten: el separador exige
+//     palabra completa, igual que en splitArtistNames.
+const GUEST_DESCRIPTOR_WORDS = new Set([
+  "amor", "love", "corazon", "heart", "pasion", "sentimiento",
+  "official", "oficial", "audio", "video", "letra", "lyrics",
+]);
+const GUEST_SUFFIX_WORDS = new Set([
+  "official", "oficial", "audio", "video", "visualizer", "hd", "hq",
+  "letra", "letras", "lyrics", "lyric",
+]);
+const splitGuestNames = (raw) =>
+  String(raw || "")
+    .split(/[,/&+]|\band\b|\by\b|\bcon\b|\bwith\b|\bx\b|\bvs\.?\b/i)
+    .map((a) => a.trim())
+    .filter(Boolean);
+const cleanGuestName = (raw) =>
+  normalizeForMatch(raw)
+    .split(" ")
+    .filter((w) => w && !GUEST_SUFFIX_WORDS.has(w))
+    .join(" ");
+const extractTitleGuests = (title) => {
+  const text = String(title || "");
+  const guests = [];
+  const push = (raw, explicit) => {
+    for (const part of splitGuestNames(raw)) {
+      const name = cleanGuestName(part);
+      if (name.length <= 2) continue;
+      if (!explicit) {
+        const words = name.split(" ");
+        const properSingle =
+          words.length === 1 &&
+          /^[A-ZÁÉÍÓÚÑÜ]/.test(part) &&
+          !GUEST_DESCRIPTOR_WORDS.has(name);
+        if (words.length < 2 && !properSingle) continue;
+        if (words.every((w) => GUEST_DESCRIPTOR_WORDS.has(w))) continue;
+      }
+      if (!guests.includes(name)) guests.push(name);
+    }
+  };
+  for (const m of text.matchAll(
+    /[([]\s*(feat|ft|featuring|with|con)\.?\s+([^)\]]+)[)\]]/gi,
+  )) {
+    push(m[2], /^(feat|ft|featuring)$/i.test(m[1]));
+  }
+  // "feat. X" sin parentesis, hasta el siguiente parentesis o el fin.
+  for (const m of text.matchAll(
+    /\b(?:feat|ft|featuring)\.?\s+([^\-–—()[\]]+?)(?=\s*(?:\(|\[|$))/gi,
+  )) {
+    push(m[1], true);
+  }
+  return guests;
+};
+const expectedArtistNames = (meta) => {
+  const out = [...artistNameVariants(meta)];
+  for (const f of extractFeatArtists(meta?.title)) {
+    if (!out.includes(f)) out.push(f);
+    // Alias corto del invitado pedido, misma regla que el principal.
+    const deIdx = f.indexOf(" de ");
+    if (deIdx > 0) {
+      const short = f.slice(0, deIdx).trim();
+      if (short.split(" ").length >= 2 && !out.includes(short))
+        out.push(short);
+    }
+  }
+  return out;
+};
+const guestMatchesExpected = (guest, expected) =>
+  expected.some((e) => {
+    if (guest === e) return true;
+    if (guest.length > 3 && e.includes(guest)) return true;
+    if (e.length > 3 && guest.includes(e)) return true;
+    const guestWords = new Set(guest.split(" "));
+    const expectedWords = new Set(e.split(" "));
+    return (
+      [...guestWords].every((w) => expectedWords.has(w)) ||
+      [...expectedWords].every((w) => guestWords.has(w))
+    );
+  });
+export const unexpectedFeatArtists = (candidate, meta) => {
+  const expected = expectedArtistNames(meta || {});
+  const guests = extractTitleGuests(candidate?.title);
+  if (candidate?.artist) {
+    for (const part of splitGuestNames(candidate.artist)) {
+      const name = cleanGuestName(part);
+      if (name.length > 2 && !guests.includes(name)) guests.push(name);
+    }
+  }
+  return guests.filter((g) => !guestMatchesExpected(g, expected));
+};
+
 // [#FASE2-M3] Quita los nombres de los artistas de un texto (p. ej.
 // el uploader "Uzielito Mix Tv" contiene "mix" porque el artista se
 // llama así: no es un canal de mixes). Sin esto, el chequeo de
@@ -484,9 +589,29 @@ export function uploaderAuthority(candidate, meta) {
 // authority } o null si ninguno pasa las reglas. Función pura para
 // poder testear la selección sin instanciar la clase ni tocar la red.
 export function selectBestCandidate(scored, meta) {
-  const best = (scored || []).find(({ candidate, score }) =>
+  const acceptableAll = (scored || []).filter(({ candidate, score }) =>
     isAcceptableCandidate(candidate, meta, score),
   );
+  // [#FEAT-NO-PEDIDO] Sin invitado extra primero (orden de score
+  // dentro de cada nivel); con invitado extra solo como ultimo
+  // recurso si los demas fallan o no existen.
+  const acceptable = [
+    ...acceptableAll.filter(
+      ({ candidate }) => unexpectedFeatArtists(candidate, meta).length === 0,
+    ),
+    ...acceptableAll.filter(
+      ({ candidate }) => unexpectedFeatArtists(candidate, meta).length > 0,
+    ),
+  ];
+  // [#FEAT-NO-PEDIDO] Dos niveles: cualquier version aceptable SIN
+  // invitado extra gana a una con invitado no pedido, aunque esta
+  // sea oficial y de duracion exacta. La de invitado extra solo se
+  // elige si es la unica opcion aceptable (mejor eso que nada; el
+  // log lo avisa al elegirla).
+  const best =
+    acceptable.find(
+      ({ candidate }) => unexpectedFeatArtists(candidate, meta).length === 0,
+    ) || acceptable[0];
   if (!best) return null;
   return { ...best, authority: uploaderAuthority(best.candidate, meta) };
 }
@@ -1016,6 +1141,14 @@ export function scoreCandidate(candidate, meta) {
     );
     if (!featFound) score -= 30;
   }
+
+  // [#FEAT-NO-PEDIDO] Invitado que Spotify no pide: otra grabacion
+  // (duo en vez de solo, o invitado distinto al pedido). -180 para
+  // que pierda contra la version solo aunque sea oficial y de
+  // duracion exacta (caso El Amor: 275 -> 95, bajo el oficial solo
+  // de 112). No es rechazo duro: si es el unico candidato aceptable
+  // sigue pasando el umbral y se descarga, con aviso en el log.
+  if (unexpectedFeatArtists(candidate, meta).length > 0) score -= 180;
 
   // [#VERSION-ORIGINAL] Album esperado y sello de origen: si el
   // candidato declara el mismo album de Spotify, o su descripcion
@@ -2095,14 +2228,17 @@ export default class YtDlpFallback {
           score,
         );
         const auth = uploaderAuthority(candidate, effectiveMeta);
+        const unexpected = unexpectedFeatArtists(candidate, effectiveMeta);
         const tag =
-          auth === 3
+          unexpected.length > 0
+            ? `feat no pedido: ${unexpected.join(", ")}`
+            : auth === 3
             ? "oficial"
-            : auth === 2
-              ? "topic/vevo"
-              : auth === 1
-                ? "artista?"
-                : "";
+              : auth === 2
+                ? "topic/vevo"
+                : auth === 1
+                  ? "artista?"
+                  : "";
         this.#logger.info(
           `       [${score.toFixed(0).padStart(4)}] ${candidate.title} — ${candidate.uploader || "?"} (${candidate.duration ?? "?"}s)${tag ? ` [${tag}]` : ""}${reason ? ` ✖ ${reason}` : ""}`,
         );
@@ -2133,7 +2269,12 @@ export default class YtDlpFallback {
         effectiveMeta.duration &&
         best.candidate.duration &&
         Math.abs(best.candidate.duration - effectiveMeta.duration) <= 2;
-      if (bestIsTopic || bestExactOfficial) break;
+      // [#FEAT-NO-PEDIDO] Un mejor con invitado extra no corta la
+      // busqueda: en las siguientes queries puede aparecer la
+      // version solo (Topic incluido).
+      const bestHasUnexpected =
+        unexpectedFeatArtists(best.candidate, effectiveMeta).length > 0;
+      if (!bestHasUnexpected && (bestIsTopic || bestExactOfficial)) break;
 
       // Mejor aceptable no oficial: seguir buscando el oficial en la
       // siguiente query antes de conformarse con este.
@@ -2159,6 +2300,12 @@ export default class YtDlpFallback {
         this.#logger.info(
           `     ✔ Elegido: "${candidate.title}" (score ${score.toFixed(0)})`,
         );
+        const unexpected = unexpectedFeatArtists(candidate, effectiveMeta);
+        if (unexpected.length > 0) {
+          this.#logger.warn(
+            `     ⚠️ El elegido trae invitado(s) que Spotify no pide (${unexpected.join(", ")}): no hubo version sin ese invitado entre los aceptables.`,
+          );
+        }
         return this.#run(
           `https://www.youtube.com/watch?v=${candidate.id}`,
           destination,
