@@ -997,7 +997,7 @@ export const ipv4Args = (forceIpv4 = true) => {
 export const buildSearchArgs = (
   query,
   count,
-  { cookiesPath = null, forceIpv4 = true } = {},
+  { cookiesPath = null, forceIpv4 = true, prefix = "ytsearch" } = {},
 ) => {
   const args = [
     ...ipv4Args(forceIpv4),
@@ -1008,7 +1008,7 @@ export const buildSearchArgs = (
     // error. Además ensuciaba stderr y tapaba el error real.
     "--print",
     "%(id)s|||%(title)s|||%(duration)s|||%(uploader)s|||%(abr)s|||%(acodec)s|||%(album)s|||%(artist)s",
-    `ytsearch${count}:${query}`,
+    `${prefix}${count}:${query}`,
   ];
   if (cookiesPath) args.push("--cookies", cookiesPath);
   return args;
@@ -1085,6 +1085,109 @@ export const formatCandidateQuality = (candidate) => {
     parts.push(`${Math.round(candidate.abr)} kbps`);
   if (candidate?.acodec) parts.push(String(candidate.acodec));
   return parts.length ? parts.join(" ") : null;
+};
+
+// [#PROBE-CALIDAD] Mejor formato de AUDIO real de un --dump-json:
+// solo audio (vcodec none/ausente), mayor abr (o tbr si no hay abr).
+// La busqueda plana no expone calidad; el probe si. Pura, testeable.
+export const pickBestAudioFormat = (formats) => {
+  const audio = (Array.isArray(formats) ? formats : []).filter((f) => {
+    const vcodec = String(f?.vcodec || "none").toLowerCase();
+    const acodec = String(f?.acodec || "").toLowerCase();
+    return (vcodec === "none" || vcodec === "") && acodec && acodec !== "none";
+  });
+  if (audio.length === 0) return null;
+  const abrOf = (f) =>
+    typeof f.abr === "number" && f.abr > 0
+      ? f.abr
+      : typeof f.tbr === "number" && f.tbr > 0
+        ? f.tbr
+        : 0;
+  const best = [...audio].sort((a, b) => abrOf(b) - abrOf(a))[0];
+  return {
+    abr: abrOf(best) || null,
+    acodec: best.acodec ?? null,
+    ext: best.ext ?? null,
+    formatId: best.format_id ?? null,
+  };
+};
+
+// [#PROBE-CALIDAD] Fusiona el probe en el candidato: calidad medida
+// y metadata que la busqueda plana no trae (album/artist/descripcion
+// "Provided to YouTube by"). No pisa titulo/uploader/duracion de la
+// busqueda salvo que falten.
+export const mergeProbeIntoCandidate = (candidate, probe) => {
+  if (!probe) return candidate;
+  return {
+    ...candidate,
+    abr: probe.abr ?? candidate.abr ?? null,
+    acodec: probe.acodec ?? candidate.acodec ?? null,
+    album: candidate.album || probe.album || null,
+    artist: candidate.artist || probe.artist || null,
+    description: candidate.description || probe.description || null,
+    duration: candidate.duration || probe.duration || null,
+    probed: true,
+  };
+};
+
+// [#PROBE-CALIDAD] Re-puntua con calidad medida. Solo se sondean
+// versiones correctas (aceptables, sin invitado extra, sin version
+// alterna): un duo con mejor abr sigue perdiendo por el -180.
+export const MAX_PROBE_CANDIDATES = 4;
+export const probeTopCandidates = async (
+  scored,
+  meta,
+  probeOne,
+  { limit = MAX_PROBE_CANDIDATES, concurrency = 2, onProbe = null } = {},
+) => {
+  const targets = (scored || [])
+    .filter(
+      ({ candidate, score }) =>
+        isAcceptableCandidate(candidate, meta, score) &&
+        unexpectedFeatArtists(candidate, meta).length === 0 &&
+        !(
+          VERSION_TERMS_RE.test(candidate.title || "") &&
+          !VERSION_TERMS_RE.test(meta?.title || "")
+        ),
+    )
+    .slice(0, limit);
+  if (targets.length < 2)
+    return { scored, probed: [], skipped: true };
+  const probes = new Map();
+  let index = 0;
+  const worker = async () => {
+    while (index < targets.length) {
+      const entry = targets[index++];
+      let probe = null;
+      try {
+        probe = await probeOne(entry.candidate);
+      } catch {
+        probe = null;
+      }
+      probes.set(entry.candidate.id, probe);
+      onProbe?.(entry, probe);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, targets.length) }, worker),
+  );
+  const reranked = (scored || [])
+    .map(({ candidate }) => {
+      const merged = mergeProbeIntoCandidate(
+        candidate,
+        probes.get(candidate.id),
+      );
+      return { candidate: merged, score: scoreCandidate(merged, meta) };
+    })
+    .sort((a, b) => compareScoredCandidates(a, b, meta));
+  return {
+    scored: reranked,
+    probed: targets.map(({ candidate }) => ({
+      candidate,
+      probe: probes.get(candidate.id) ?? null,
+    })),
+    skipped: false,
+  };
 };
 
 export function scoreCandidate(candidate, meta) {
@@ -1450,6 +1553,9 @@ export default class YtDlpFallback {
   #diskCache;
   #retagWarned = false;
   #pythonExecutable = null;
+  // [#YTMUSIC] ytmsearch puede no existir en yt-dlp viejos: si el
+  // extractor no lo conoce, se desactiva para esta instancia.
+  #ytmSearchSupported = true;
 
   constructor({ config, logger, diskCache = null, pythonExecutable = null }) {
     this.#config = config;
@@ -2129,9 +2235,9 @@ export default class YtDlpFallback {
    * buscó en los últimos N días, se devuelve el resultado cacheado sin
    * invocar yt-dlp.
    */
-  async #searchCandidates(query, count = 5, signal = null) {
+  async #searchCandidates(query, count = 5, signal = null, prefix = "ytsearch") {
     // [#MEJORA-CACHE] Chequear disco-caché primero.
-    const cacheKey = `search::${count}::${query}`;
+    const cacheKey = `search::${prefix}::${count}::${query}`;
     if (this.#diskCache) {
       const hit = this.#diskCache.get(cacheKey);
       if (hit) {
@@ -2143,6 +2249,7 @@ export default class YtDlpFallback {
     const args = buildSearchArgs(query, count, {
       cookiesPath: this.#getCookiesPath(),
       forceIpv4: this.#config.get("spotify.force_ipv4", true),
+      prefix,
     });
 
     let stdout;
@@ -2160,6 +2267,16 @@ export default class YtDlpFallback {
         .map((l) => l.trim())
         .filter((l) => l && !l.startsWith("Deprecated Feature"))
         .join(" | ");
+      if (
+        prefix === "ytmsearch" &&
+        /no suitable extractor|unsupported url|ytmsearch/i.test(msg)
+      ) {
+        this.#ytmSearchSupported = false;
+        this.#logger.warn(
+          "  ⚠️ ytmsearch no soportado por este yt-dlp: se sigue solo con ytsearch.",
+        );
+        return [];
+      }
       this.#logger.warn(
         `  ⚠️ Búsqueda de candidatos falló: ${msg || err}`,
       );
@@ -2237,6 +2354,13 @@ export default class YtDlpFallback {
     const plainArtist = String(effectiveMeta.artist || "").replace(/["“”]/g, "").trim();
     const plainTitle = String(effectiveMeta.title || clean).replace(/["“”]/g, "").trim();
     const queries = [
+      // [#YTMUSIC] YouTube Music primero: su catalogo es el audio
+      // del album (Topic), que ytsearch a veces no devuelve entre
+      // videos. Mismo scoring; si el extractor no existe en este
+      // yt-dlp, se desactiva y se sigue con ytsearch.
+      ...(this.#ytmSearchSupported
+        ? [{ query: `${plainArtist} ${plainTitle}`.trim(), prefix: "ytmsearch" }]
+        : []),
       `${plainArtist} ${plainTitle} official audio`.trim(),
       // [#VERSION-ORIGINAL] Query directa al Topic: el audio del
       // album a veces no entra en el top-5 de las queries genericas
@@ -2262,7 +2386,17 @@ export default class YtDlpFallback {
     );
     if (alias && effectiveMeta.title)
       queries.splice(2, 0, `${alias} ${effectiveMeta.title}`);
-    const uniqueQueries = [...new Set(queries.filter(Boolean))];
+    const seenQueries = new Set();
+    const uniqueQueries = [];
+    for (const item of queries) {
+      const entry =
+        typeof item === "string" ? { query: item, prefix: "ytsearch" } : item;
+      if (!entry.query) continue;
+      const key = `${entry.prefix}::${entry.query}`;
+      if (seenQueries.has(key)) continue;
+      seenQueries.add(key);
+      uniqueQueries.push(entry);
+    }
     queries.length = 0;
     queries.push(...uniqueQueries);
 
@@ -2274,9 +2408,11 @@ export default class YtDlpFallback {
     const pooled = new Map(); // videoId -> candidate
     let best = null; // { candidate, score, authority }
 
-    for (const query of queries) {
-      this.#logger.info(`  🔎 Buscando: "${query}"`);
-      const candidates = await this.#searchCandidates(query, 8, signal);
+    for (const { query, prefix } of queries) {
+      this.#logger.info(
+        `  🔎 Buscando${prefix === "ytmsearch" ? " en YouTube Music" : ""}: "${query}"`,
+      );
+      const candidates = await this.#searchCandidates(query, 8, signal, prefix);
 
       if (candidates.length === 0) {
         this.#logger.warn(`     ⚠️ 0 candidatos. Probando siguiente query.`);
@@ -2369,12 +2505,51 @@ export default class YtDlpFallback {
     // [#FASE0-FALLBACK] Descargar el mejor del pool; si su descarga
     // falla (SABR, formato, audio invalido), probar siguientes
     // aceptables hasta el limite, en vez de perder la pista.
-    const finalScored = [...pooled.values()]
+    let finalScored = [...pooled.values()]
       .map((c) => ({
         candidate: c,
         score: this.#scoreCandidate(c, effectiveMeta),
       }))
       .sort((a, b) => compareScoredCandidates(a, b, effectiveMeta));
+    // [#PROBE-CALIDAD] La busqueda plana no expone abr: sondear los
+    // mejores candidatos de version correcta y re-puntuar con la
+    // calidad real antes de descargar. Fallo de probe = orden
+    // actual, nunca rompe la descarga.
+    const probeOutcome = await probeTopCandidates(
+      finalScored,
+      effectiveMeta,
+      async (candidate) => {
+        const cacheKey = `probe::${candidate.id}`;
+        const hit = this.#diskCache?.get(cacheKey);
+        if (hit) return hit;
+        const probe = await this.probeUrl(
+          `https://www.youtube.com/watch?v=${candidate.id}`,
+          signal,
+          25_000,
+        ).catch(() => null);
+        if (probe && (probe.abr || probe.album || probe.description))
+          this.#diskCache?.set(cacheKey, probe);
+        return probe;
+      },
+      {
+        onProbe: ({ candidate, score }, probe) => {
+          const quality = probe
+            ? formatCandidateQuality(probe)
+            : null;
+          this.#logger.info(
+            `     🔬 Probe "${candidate.title}": ${quality || "sin calidad medida (probe falló o sin formatos de audio)"} (score plano ${score.toFixed(0)})`,
+          );
+        },
+      },
+    );
+    if (!probeOutcome.skipped) {
+      finalScored = probeOutcome.scored;
+      const top = finalScored[0];
+      if (top)
+        this.#logger.info(
+          `     🔬 Tras probe, mejor: "${top.candidate.title}" (score ${top.score.toFixed(0)}${formatCandidateQuality(top.candidate) ? `, ${formatCandidateQuality(top.candidate)}` : ""})`,
+        );
+    }
     let cacheInvalidated = false;
     const outcome = await downloadWithCandidateFallback(
       finalScored,
@@ -2405,7 +2580,7 @@ export default class YtDlpFallback {
           );
           if (this.#diskCache && !cacheInvalidated) {
             cacheInvalidated = true;
-            for (const q of queries) this.#diskCache.delete(`search::8::${q}`);
+            for (const q of queries) this.#diskCache.delete(`search::${q.prefix}::8::${q.query}`);
           }
           pooled.delete(candidate.id);
         },
@@ -2431,7 +2606,7 @@ export default class YtDlpFallback {
     // con el motivo real: sin candidatos o sin match aceptable (el
     // motivo es el del mejor candidato que quedó en el pool).
     for (const q of queries) {
-      this.#diskCache.delete(`search::8::${q}`);
+      this.#diskCache.delete(`search::${q.prefix}::8::${q.query}`);
     }
     // [#FASE7-SABR] El mejor candidato era el correcto pero su vídeo es
     // SABR-only: el motivo real no es "sin match".
@@ -2457,7 +2632,7 @@ export default class YtDlpFallback {
   // [#FASE2-A3] Sondea una URL de YouTube sin descargar: devuelve la
   // metadata mínima para puntuarla antes de bajarla (la usa
   // urlFallbackPhase en el orchestrator). null si no se pudo leer.
-  async probeUrl(youtubeUrl, signal = null) {
+  async probeUrl(youtubeUrl, signal = null, timeoutMs = 60_000) {
     const cookies = this.#getCookiesPath();
     const args = buildProbeArgs(youtubeUrl, {
       cookiesPath: cookies,
@@ -2467,8 +2642,12 @@ export default class YtDlpFallback {
     // instancia): probeUrl lanzaba TypeError siempre y el scoring
     // previo de urlFallbackPhase nunca sondeaba nada (fail-open
     // silencioso). Ahora instancia real, con timeout y señal.
-    const result = await new Process("yt-dlp", args).run({
-      timeoutMs: 60_000,
+    const result = await new Process(this.#python(), [
+      "-m",
+      "yt_dlp",
+      ...args,
+    ]).run({
+      timeoutMs,
       signal,
     });
     if (!result.stdout) return null;
@@ -2478,14 +2657,20 @@ export default class YtDlpFallback {
     } catch {
       return null;
     }
+    // [#PROBE-CALIDAD] Calidad real: mejor formato solo-audio del
+    // dump-json; info.abr de nivel superior suele ser null.
+    const bestFormat = pickBestAudioFormat(info.formats);
     return {
       id: info.id ?? null,
       title: info.title ?? "",
       duration:
         typeof info.duration === "number" ? info.duration : null,
       uploader: info.uploader ?? "",
-      abr: typeof info.abr === "number" ? info.abr : null,
-      acodec: info.acodec ?? null,
+      abr:
+        bestFormat?.abr ??
+        (typeof info.abr === "number" ? info.abr : null),
+      acodec: bestFormat?.acodec ?? info.acodec ?? null,
+      ext: bestFormat?.ext ?? null,
       album: info.album ?? null,
       artist: info.artist ?? null,
       description: info.description ?? null,
