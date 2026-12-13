@@ -1070,7 +1070,7 @@ const recordLyricsMissing = (cache, destination, fileAbs, attachResult) => {
 // ─────────────────────────────────────────────
 async function lyricsPhase(
   allTracks,
-  { destination, lyricsFetcher, lyricsMissingCache, lyricsMap, plainLyricsMap, fallback, concurrency = 3, onProgress, signal },
+  { destination, lyricsFetcher, lyricsMissingCache, lyricsMap, plainLyricsMap, fallback, concurrency = 3, onProgress, signal, forceLyricsFiles = [] },
 ) {
   const emit = createProgressEmitter(onProgress);
   const allFiles = listAudioFiles(destination);
@@ -1127,7 +1127,10 @@ async function lyricsPhase(
     } catch {
       /* sin huella: get() decide solo por TTL */
     }
-    const cached = lyricsMissingCache?.get(file, fingerprint);
+    // --fix-lyrics explícito: esas pistas se re-buscan aunque la
+    // caché de sin-letra las tenga marcadas; el resto la respeta.
+    const forced = forceLyricsFiles.includes(file);
+    const cached = forced ? null : lyricsMissingCache?.get(file, fingerprint);
     if (cached) skippedByCache.push({ file, expiresAt: cached.expiresAt });
     else toSearch.push(file);
   }
@@ -1451,7 +1454,7 @@ function checkMutagen(pythonExecutable) {
 // las fases.
 export async function run(
   inputs,
-  { config: configOverride, onProgress, signal, deps, refreshMetadata = false } = {},
+  { config: configOverride, onProgress, signal, deps, refreshMetadata = false, forceLyricsFiles = [] } = {},
 ) {
   const ctx = await buildPipeline(inputs, {
     config: configOverride,
@@ -1459,6 +1462,7 @@ export async function run(
     signal,
     deps,
     refreshMetadata,
+    forceLyricsFiles,
   });
   let exitCode = 1;
   try {
@@ -1497,7 +1501,7 @@ export async function run(
 // (sin red ni procesos externos).
 async function buildPipeline(
   inputs,
-  { config: configOverride, onProgress, signal, deps = {}, refreshMetadata = false },
+  { config: configOverride, onProgress, signal, deps = {}, refreshMetadata = false, forceLyricsFiles = [] },
 ) {
   // [#FASE5-C5] La config se crea aquí (o se inyecta): nunca más un
   // global mutable. getConfig() es singleton de solo lectura, así que
@@ -1758,6 +1762,7 @@ async function buildPipeline(
     concurrency,
     useSpotdlDownload,
     refreshMetadata,
+    forceLyricsFiles,
     mutagenAvailable,
     processFactory,
     metadata,
@@ -1796,6 +1801,7 @@ async function executePhases(ctx) {
     metaSyncHealth,
     lyricsStore,
     lyricsMissingCache,
+    forceLyricsFiles,
     processFactory,
     lyricsMap,
     coverMap,
@@ -1883,6 +1889,7 @@ async function executePhases(ctx) {
     concurrency: Math.min(concurrency || 2, 2),
     onProgress: emit,
     signal,
+    forceLyricsFiles,
   });
 
   // [PHASES.METADATA_SYNC] Sync metadatos (async)

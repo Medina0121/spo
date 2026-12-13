@@ -40,15 +40,19 @@ import {
 
 export const SEVERITY_ORDER = { alta: 3, media: 2, baja: 1, info: 0 };
 
-// Códigos que --fix puede autocorregir apartando el archivo a .bak
-// y re-descargando con el motor actual. La calidad pobre queda fuera
-// por defecto: re-descargar puede traer la misma fuente pobre y
-// solo quemar tiempo/datos en Termux; --fix-quality la incluye.
+// Códigos que --fix (base) autocorrige apartando el archivo a .bak
+// y re-descargando con el motor actual: solo lo accionable sin
+// ambigüedad. La duración distinta entra en base solo en alta
+// (>15 s); media/baja pueden ser intro de video legítimo y piden
+// bandera explícita (--fix-durations / --fix-durations-all). La
+// calidad pobre queda fuera por defecto: re-descargar puede traer
+// la misma fuente pobre y quemar tiempo/datos en Termux;
+// --fix-quality la incluye. La letra entra en base solo si es de
+// otra versión en alta; el resto pide --fix-lyrics.
 export const FIXABLE_AUDIO_CODES = new Set([
   "archivo-ausente",
   "posible-otra-cancion",
   "invitado-no-pedido",
-  "duracion-distinta",
   "mix-no-pedido",
   "archivo-corrupto",
 ]);
@@ -527,34 +531,114 @@ export const writeAuditReport = (report, logDir) => {
   return file;
 };
 
-// Plan de autocorrección: qué apartar a .bak antes de re-descargar.
-// Nunca borra. Calidad solo con fixQuality explícito.
-export const planFix = (report, { fixQuality = false } = {}) => {
+// Plan de autocorrección selectiva: qué apartar a .bak antes de
+// re-descargar. Nunca borra. Cada categoría ambigua pide su bandera:
+// - base (--fix): ausente, otra canción, invitado, mix, corrupto,
+//   duración alta y .lrc de otra versión en alta.
+// - fixDurations: suma duración media. fixDurationsAll: suma baja.
+// - fixLyrics: suma .lrc ausente/plana/inválida/otra versión en
+//   cualquier severidad, sin tocar el audio si el audio está bien.
+// - fixQuality: suma bitrate pobre.
+// El plan lleva `actions` con el motivo por pista para imprimir el
+// previo antes de tocar un solo archivo, y `lyricsFiles` con los
+// audios cuya letra se re-busca forzando la caché de sin-letra
+// (solo con fixLyrics explícito; sin la bandera la caché manda).
+export const planFix = (
+  report,
+  {
+    fixQuality = false,
+    fixDurations = false,
+    fixDurationsAll = false,
+    fixLyrics = false,
+  } = {},
+) => {
   const audioToBackup = new Set();
   const lyricsToBackup = new Set();
+  const lyricsFiles = new Set();
+  const actions = [];
   let missing = 0;
   for (const t of report.tracks) {
-    const codes = new Set(t.findings.map((f) => f.code));
-    if (codes.has("archivo-ausente")) missing++;
-    const audioBad = [...codes].some(
-      (c) =>
-        FIXABLE_AUDIO_CODES.has(c) && c !== "archivo-ausente",
-    );
-    const qualityBad = fixQuality && codes.has("bitrate-pobre");
-    const lyricsBad = [...codes].some((c) => FIXABLE_LYRICS_CODES.has(c));
-    if (t.file && (audioBad || qualityBad)) {
+    const byCode = new Map();
+    for (const f of t.findings) {
+      if (!byCode.has(f.code)) byCode.set(f.code, []);
+      byCode.get(f.code).push(f);
+    }
+    const has = (code, severities = null) =>
+      (byCode.get(code) || []).some(
+        (f) => !severities || severities.includes(f.severity),
+      );
+    const reasons = [];
+    if (has("archivo-ausente")) {
+      missing++;
+      actions.push({ name: t.name, file: null, kind: "descargar", reasons: ["archivo ausente"] });
+      continue;
+    }
+    if (!t.file) continue;
+    const audioReasons = [];
+    for (const code of FIXABLE_AUDIO_CODES) {
+      if (code !== "archivo-ausente" && has(code)) audioReasons.push(code);
+    }
+    if (has("duracion-distinta", ["alta"])) audioReasons.push("duracion-distinta (alta)");
+    if ((fixDurations || fixDurationsAll) && has("duracion-distinta", ["media"]))
+      audioReasons.push("duracion-distinta (media)");
+    if (fixDurationsAll && has("duracion-distinta", ["baja"]))
+      audioReasons.push("duracion-distinta (baja)");
+    if (fixQuality && has("bitrate-pobre")) audioReasons.push("bitrate-pobre");
+    const lyricsReasons = [];
+    if (has("lrc-otra-version", ["alta"])) lyricsReasons.push("lrc-otra-version (alta)");
+    if (fixLyrics) {
+      for (const code of FIXABLE_LYRICS_CODES) {
+        if (has(code) && !lyricsReasons.some((r) => r.startsWith(code)))
+          lyricsReasons.push(code);
+      }
+    }
+    if (audioReasons.length > 0) {
       audioToBackup.add(t.file);
       // La letra de la versión vieja no debe sobrevivir al audio nuevo.
       lyricsToBackup.add(t.file.replace(AUDIO_EXT_RE, ".lrc"));
-    } else if (t.file && lyricsBad) {
+      reasons.push(...audioReasons);
+      if (lyricsReasons.length > 0) reasons.push(...lyricsReasons);
+      actions.push({ name: t.name, file: t.file, kind: "audio", reasons });
+    } else if (lyricsReasons.length > 0) {
+      // Solo letra: el audio bueno no se toca. La plana también se
+      // aparta para que la búsqueda sincronizada no la dé por buena.
       lyricsToBackup.add(t.file.replace(AUDIO_EXT_RE, ".lrc"));
+      if (has("lrc-plana"))
+        lyricsToBackup.add(t.file.replace(AUDIO_EXT_RE, ".lyrics.txt"));
+      if (fixLyrics) lyricsFiles.add(t.file);
+      actions.push({ name: t.name, file: t.file, kind: "letra", reasons: lyricsReasons });
     }
   }
   return {
     audioToBackup: [...audioToBackup],
     lyricsToBackup: [...lyricsToBackup],
+    lyricsFiles: [...lyricsFiles],
+    actions,
     missing,
   };
+};
+
+// Previo legible del plan: se imprime ANTES de apartar nada, para
+// que el usuario vea exactamente qué se va a tocar y por qué.
+export const formatFixPlan = (plan) => {
+  const lines = [
+    `🛠️  Plan de autocorrección: ${plan.actions.length} pista(s), ` +
+      `${plan.audioToBackup.length} audio(s) a .bak, ` +
+      `${plan.lyricsToBackup.length} letra(s) a .bak, ` +
+      `${plan.missing} faltante(s) a descargar. Nada se borra.`,
+  ];
+  for (const a of plan.actions) {
+    const verb =
+      a.kind === "descargar"
+        ? "descargar"
+        : a.kind === "audio"
+          ? "apartar audio+letra a .bak y re-descargar"
+          : "apartar letra a .bak y re-buscar (audio intacto)";
+    lines.push(`  - ${a.name}: ${verb} [${a.reasons.join(", ")}]`);
+  }
+  if (plan.actions.length === 0)
+    lines.push("  (nada accionable con las banderas pedidas)");
+  return lines.join("\n");
 };
 
 const backupPath = (fullPath) => {

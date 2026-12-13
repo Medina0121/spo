@@ -114,12 +114,23 @@ node src/index.js --audit https://open.spotify.com/playlist/XXX
 # Varias playlists, o toda la carpeta configurada sin URLs
 node src/index.js --audit https://open.spotify.com/playlist/XXX https://open.spotify.com/playlist/YYY
 node src/index.js --audit
-# Autocorrección explícita: aparta lo sospechoso a .bak (nunca borra)
-# y re-descarga con el motor actual. --fix-quality incluye bitrate pobre.
+# Autocorrección explícita: aparta lo accionable a .bak (nunca borra)
+# y re-descarga con el motor actual. Antes de tocar nada imprime el
+# plan (qué se aparta/descarga y por qué); si la re-descarga falla,
+# el original queda en .bak y se reporta dónde.
 node src/index.js --audit --fix https://open.spotify.com/playlist/XXX
+# Selectiva por categoría (cada bandera implica --fix, exige --audit
+# y URLs; se pueden combinar):
+#   --fix-durations      duraciones distintas media y alta
+#   --fix-durations-all  también las baja (posibles intros de video)
+#   --fix-lyrics         .lrc ausente/plana/inválida/de otra versión,
+#                        sin tocar el audio si está bien; re-busca
+#                        aunque la caché de sin-letra la tenga marcada
+#   --fix-quality        bitrate pobre
+node src/index.js --audit --fix-durations --fix-lyrics https://open.spotify.com/playlist/XXX
 ```
 
-La auditoría compara la metadata esperada de Spotify contra los archivos en disco y reporta en consola y en `logs/audit-report.json`: archivo ausente, posible otra canción, invitado feat. no pedido, duración distinta, bitrate/códec pobre medido con ffprobe, mix no pedido y `.lrc` ausente/plano/inválido/de otra versión. Sin URLs audita toda la carpeta contra sí misma (calidad, letra, descalces nombre/tags), sin poder saber si un feat. era pedido. Código de salida de `--audit`: `0` sin hallazgos alta/media, `2` con hallazgos, `1` error fatal. Límite: nombre/tags re-etiquetados desde Spotify pueden esconder otra grabación con la misma duración; eso no se detecta sin escuchar el audio.
+La auditoría compara la metadata esperada de Spotify contra los archivos en disco y reporta en consola y en `logs/audit-report.json`: archivo ausente, posible otra canción, invitado feat. no pedido, duración distinta, bitrate/códec pobre medido con ffprobe, mix no pedido y `.lrc` ausente/plano/inválido/de otra versión. Sin URLs audita toda la carpeta contra sí misma (calidad, letra, descalces nombre/tags), sin poder saber si un feat. era pedido, y sin URLs no autocorrige nada. `--fix` solo corrige lo accionable sin ambigüedad (ausente, otra canción, invitado no pedido, mix, corrupto, duración alta, `.lrc` de otra versión en alta); duraciones media/baja, letras y bitrate pobre piden su bandera selectiva porque pueden ser legítimos (intro de video, instrumental sin letra, fuente pobre que re-descargar no mejora). Código de salida de `--audit`: `0` sin hallazgos alta/media, `2` con hallazgos, `1` error fatal. Límite: nombre/tags re-etiquetados desde Spotify pueden esconder otra grabación con la misma duración; eso no se detecta sin escuchar el audio.
 
 
 Códigos de salida: `0` = todas las pistas tienen archivo; `1` = alguna pista sin archivo, o no se pudo leer la metadata de ninguna entrada, o error fatal. Un run que no descarga nada **no** reporta éxito.

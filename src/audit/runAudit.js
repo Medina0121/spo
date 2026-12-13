@@ -1,9 +1,14 @@
-// Entrada CLI de la auditoría: --audit [urls...] [--fix] [--fix-quality]
+// Entrada CLI de la auditoría:
+//   --audit [urls...] [--fix] [--fix-durations] [--fix-durations-all]
+//                     [--fix-lyrics] [--fix-quality]
 // Sin URLs audita toda la carpeta configurada contra sí misma.
 // Con URLs lee la metadata esperada de Spotify (spotdl save, igual
 // que la descarga) y audita esas pistas contra disco.
-// --fix es explícito y separado: aparta a .bak lo sospechoso y
-// re-descarga con el motor actual vía run() del orchestrator.
+// --fix es explícito y separado: aparta a .bak lo accionable sin
+// ambigüedad y re-descarga con el motor actual vía run().
+// Las banderas --fix-* implican --fix (pedirlas ya es la orden
+// explícita) pero exigen --audit y URLs. Cada una suma su categoría:
+// duraciones media (all: también baja), letras, bitrate pobre.
 import path from "node:path";
 import logger from "../logger.js";
 import ProcessFactory from "../utils/ProcessFactory.js";
@@ -11,25 +16,44 @@ import PersistentCache from "../utils/PersistentCache.js";
 import { resolvePythonExecutable } from "../utils/python.js";
 import SpotifyMetadata from "../spotify/SpotifyMetadata.js";
 import SpotifyUrl from "../spotify/SpotifyUrl.js";
+import fs from "node:fs";
 import {
   applyFixBackups,
   auditExpectedTracks,
   auditWholeLibrary,
   formatAuditReport,
+  formatFixPlan,
   planFix,
   writeAuditReport,
 } from "./libraryAudit.js";
 
+export const FIX_FLAGS = [
+  "--fix",
+  "--fix-durations",
+  "--fix-durations-all",
+  "--fix-lyrics",
+  "--fix-quality",
+];
+
 export const parseCliArgs = (args) => {
   const flags = new Set(args.filter((a) => a.startsWith("--")));
+  const fixDurations = flags.has("--fix-durations");
+  const fixDurationsAll = flags.has("--fix-durations-all");
+  const fixLyrics = flags.has("--fix-lyrics");
+  const fixQuality = flags.has("--fix-quality");
   return {
     audit: flags.has("--audit"),
-    fix: flags.has("--fix"),
-    fixQuality: flags.has("--fix-quality"),
+    // Las banderas selectivas implican --fix: nombrar la categoría
+    // ya es la orden explícita de corregirla.
+    fix: flags.has("--fix") || fixDurations || fixDurationsAll || fixLyrics || fixQuality,
+    fixDurations,
+    fixDurationsAll,
+    fixLyrics,
+    fixQuality,
     refreshMetadata: flags.has("--refresh"),
     inputs: args.filter((a) => !a.startsWith("--")),
     unknownFlags: [...flags].filter(
-      (f) => !["--audit", "--fix", "--fix-quality", "--refresh"].includes(f),
+      (f) => !["--audit", "--refresh", ...FIX_FLAGS].includes(f),
     ),
   };
 };
@@ -90,8 +114,19 @@ const fetchExpectedTracks = async ({ inputs, config, signal, refreshMetadata, de
 // 2 con hallazgos (auditoría encontró trabajo), 1 error fatal.
 export const runAudit = async (
   inputs,
-  { config, signal, refreshMetadata = false, fix = false, fixQuality = false, deps = {} } = {},
+  {
+    config,
+    signal,
+    refreshMetadata = false,
+    fix = false,
+    fixQuality = false,
+    fixDurations = false,
+    fixDurationsAll = false,
+    fixLyrics = false,
+    deps = {},
+  } = {},
 ) => {
+  fix = fix || fixQuality || fixDurations || fixDurationsAll || fixLyrics;
   const musicDir = config.get("paths.music");
   const logDir = config.get("paths.log");
   const concurrency = Math.min(config.get("concurrency", 2) || 2, 4);
@@ -134,13 +169,48 @@ export const runAudit = async (
     report.summary.bySeverity.alta > 0 || report.summary.bySeverity.media > 0;
   if (!fix) return { exitCode: hasWork ? 2 : 0, report };
 
-  const plan = planFix(report, { fixQuality });
+  const plan = planFix(report, {
+    fixQuality,
+    fixDurations,
+    fixDurationsAll,
+    fixLyrics,
+  });
+  // Previo antes de tocar nada: qué se aparta, qué se descarga y
+  // por qué. Sin plan accionable no se mueve ni se re-descarga.
+  logger.info(formatFixPlan(plan));
+  if (plan.actions.length === 0) return { exitCode: hasWork ? 2 : 0, report, moved: [], plan };
   const moved = applyFixBackups(plan, musicDir);
   for (const m of moved) logger.info(`  📦 Apartado a .bak: ${m.from} → ${m.to}`);
   logger.info(
     `  Autocorrección: ${moved.length} archivo(s) apartado(s), ${plan.missing} faltante(s); re-descargando con el motor actual…`,
   );
   const rerun = deps.rerun ?? (await import("../orchestrator.js")).run;
-  const { exitCode } = await rerun(inputs, { config, signal, refreshMetadata });
-  return { exitCode, report, moved };
+  let exitCode = 1;
+  let rerunError = null;
+  try {
+    ({ exitCode } = await rerun(inputs, {
+      config,
+      signal,
+      refreshMetadata,
+      // --fix-lyrics explícito: re-buscar esas letras aunque la
+      // caché de sin-letra las tenga marcadas (instrumental incluida:
+      // si sigue sin haber, la caché se renueva y no se insiste más).
+      forceLyricsFiles: plan.lyricsFiles,
+    }));
+  } catch (err) {
+    rerunError = err;
+    logger.error(`  ✖ La re-descarga falló: ${err.message}`);
+  }
+  // Verificación honesta: lo apartado sigue en .bak pase lo que
+  // pase; si el reemplazo no llegó, se dice dónde quedó el original.
+  const notRestored = moved.filter(
+    (m) => !fs.existsSync(path.join(musicDir, m.from)),
+  );
+  for (const m of notRestored) {
+    logger.warn(
+      `  ⚠️ Sin reemplazo todavía: ${m.from} quedó apartado en ${m.to} (renómbralo de vuelta si quieres restaurarlo).`,
+    );
+  }
+  if (rerunError) exitCode = 1;
+  return { exitCode, report, moved, plan, notRestored };
 };
