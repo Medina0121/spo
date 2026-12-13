@@ -95,12 +95,28 @@ export const qualityFinding = (probe) => {
   return null;
 };
 
+// Subtítulo entre paréntesis/corchetes no es otra canción:
+// "Loco" en disco contra "Loco (Tu Forma De Ser)" en Spotify (y al
+// revés) es la misma pista; el nombre de archivo además ya viene
+// sin paréntesis por splitArtistTitle/sanitizeQuery. Se quita de
+// AMBOS lados antes de comparar. El feat. entre paréntesis se sigue
+// juzgando aparte con el título crudo (invitado-no-pedido), y una
+// palabra extra fuera de paréntesis ("Llueve El Amor") sigue
+// descalificando igual que antes.
+const stripParentheticalSegments = (title) =>
+  String(title || "")
+    .replace(/\s*[([][^)\]]*[)\]]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
 const titleCoverageOf = (expectedTitle, actualTitle) => {
-  const words = normalizeForMatch(expectedTitle)
+  const words = normalizeForMatch(stripParentheticalSegments(expectedTitle))
     .split(" ")
     .filter((w) => w.length > 2);
   if (words.length === 0) return 1;
-  const actual = new Set(normalizeForMatch(actualTitle).split(" "));
+  const actual = new Set(
+    normalizeForMatch(stripParentheticalSegments(actualTitle)).split(" "),
+  );
   return words.filter((w) => actual.has(w)).length / words.length;
 };
 
@@ -130,7 +146,12 @@ export const auditTrack = ({ track, file = null, probe = null, lrcText = null, p
   ]) {
     if (!title) continue;
     const candidate = { title, artist };
-    const extra = extraTitleWords(candidate, meta);
+    // Palabras extra sobre el título núcleo (sin subtítulo entre
+    // paréntesis); invitado y mix se juzgan sobre el título crudo.
+    const extra = extraTitleWords(
+      { title: stripParentheticalSegments(title), artist },
+      meta,
+    );
     if (extra.length > 0) {
       findings.push(
         finding(
@@ -381,8 +402,17 @@ export const auditExpectedTracks = async ({
   concurrency = 2,
 }) => {
   const relativeFiles = fs.existsSync(musicDir) ? listAudioFiles(musicDir) : [];
-  const entries = await mapBounded(tracks, concurrency, async (track) => {
-    const { file, duplicates } = pickTrackFile(track, relativeFiles);
+  // Dos pasadas: primero el archivo principal de cada pista. Un
+  // "duplicado" que es el principal de OTRA pista esperada no es
+  // duplicado: "Desesperado" también calza con el archivo de
+  // "Desesperado - Revisitado", y "¿Y Qué?" calzaba con "El Amar y
+  // el Querer" (mismo artista, "que" dentro de "querer"). Solo es
+  // duplicado el calce extra que no es principal de ninguna pista.
+  const picks = tracks.map((track) => pickTrackFile(track, relativeFiles));
+  const primaryFiles = new Set(picks.map((p) => p.file).filter(Boolean));
+  const entries = await mapBounded(tracks, concurrency, async (track, i) => {
+    const { file } = picks[i];
+    const duplicates = picks[i].duplicates.filter((f) => !primaryFiles.has(f));
     if (!file) return auditTrack({ track, file: null });
     const full = path.join(musicDir, file);
     const probe = await probeFile(full);
