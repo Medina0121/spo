@@ -102,11 +102,15 @@ describe("probe real de calidad", () => {
     assert.notEqual(selectBestCandidate(after, elAmor).candidate.id, "duo");
   });
 
-  it("ytmsearch entra como prefijo de busqueda", () => {
+  it("YouTube Music entra como URL de busqueda #songs", () => {
     const args = buildSearchArgs("Tito El Bambino El Amor", 8, {
-      prefix: "ytmsearch",
+      source: "ytmusic",
     });
-    assert.ok(args.includes("ytmsearch8:Tito El Bambino El Amor"));
+    assert.ok(
+      args.includes(
+        "https://music.youtube.com/search?q=Tito%20El%20Bambino%20El%20Amor#songs",
+      ),
+    );
     const plain = buildSearchArgs("x", 8);
     assert.ok(plain.includes("ytsearch8:x"));
   });

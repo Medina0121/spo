@@ -1046,21 +1046,34 @@ export const ipv4Args = (forceIpv4 = true) => {
   return off ? [] : ["--force-ipv4"];
 };
 
+// [#YTMUSIC] yt-dlp NO tiene esquema de busqueda Music tipo
+// ytsearch: el extractor real es youtube:music:search_url y acepta
+// la URL de busqueda con seccion #songs. Verificado en vivo con
+// yt-dlp 2026.12.12: en --flat-playlist esa busqueda solo trae
+// id/titulo (duracion/canal/album/abr en NA), asi que Music va sin
+// flat y con --playlist-end: cada resultado se extrae completo y
+// el scoring recibe duracion, canal, album, artista y abr reales.
+export const buildYtMusicSearchUrl = (query) =>
+  `https://music.youtube.com/search?q=${encodeURIComponent(query)}#songs`;
+
 export const buildSearchArgs = (
   query,
   count,
-  { cookiesPath = null, forceIpv4 = true, prefix = "ytsearch" } = {},
+  { cookiesPath = null, forceIpv4 = true, source = "ytsearch" } = {},
 ) => {
+  const isMusic = source === "ytmusic";
   const args = [
     ...ipv4Args(forceIpv4),
-    "--flat-playlist",
+    ...(isMusic
+      ? ["--playlist-end", String(count), "--skip-download"]
+      : ["--flat-playlist"]),
     "--no-warnings",
     // [#FIX-YTDLP-NCH] Se quitó "--no-call-home": yt-dlp lo marca como
     // deprecado desde 2026.10.26 (ver yt-dlp#14198) y en el futuro será
     // error. Además ensuciaba stderr y tapaba el error real.
     "--print",
     "%(id)s|||%(title)s|||%(duration)s|||%(uploader)s|||%(abr)s|||%(acodec)s|||%(album)s|||%(artist)s",
-    `${prefix}${count}:${query}`,
+    isMusic ? buildYtMusicSearchUrl(query) : `ytsearch${count}:${query}`,
   ];
   if (cookiesPath) args.push("--cookies", cookiesPath);
   return args;
@@ -1621,9 +1634,9 @@ export default class YtDlpFallback {
   #diskCache;
   #retagWarned = false;
   #pythonExecutable = null;
-  // [#YTMUSIC] ytmsearch puede no existir en yt-dlp viejos: si el
-  // extractor no lo conoce, se desactiva para esta instancia.
-  #ytmSearchSupported = true;
+  // [#YTMUSIC] Si la busqueda Music falla (extractor, red, region),
+  // se desactiva para esta instancia y se sigue con ytsearch.
+  #ytMusicSupported = true;
 
   constructor({ config, logger, diskCache = null, pythonExecutable = null }) {
     this.#config = config;
@@ -2303,9 +2316,9 @@ export default class YtDlpFallback {
    * buscó en los últimos N días, se devuelve el resultado cacheado sin
    * invocar yt-dlp.
    */
-  async #searchCandidates(query, count = 5, signal = null, prefix = "ytsearch") {
+  async #searchCandidates(query, count = 5, signal = null, source = "ytsearch") {
     // [#MEJORA-CACHE] Chequear disco-caché primero.
-    const cacheKey = `search::${prefix}::${count}::${query}`;
+    const cacheKey = `search::${source}::${count}::${query}`;
     if (this.#diskCache) {
       const hit = this.#diskCache.get(cacheKey);
       if (hit) {
@@ -2317,7 +2330,7 @@ export default class YtDlpFallback {
     const args = buildSearchArgs(query, count, {
       cookiesPath: this.#getCookiesPath(),
       forceIpv4: this.#config.get("spotify.force_ipv4", true),
-      prefix,
+      source,
     });
 
     let stdout;
@@ -2335,13 +2348,10 @@ export default class YtDlpFallback {
         .map((l) => l.trim())
         .filter((l) => l && !l.startsWith("Deprecated Feature"))
         .join(" | ");
-      if (
-        prefix === "ytmsearch" &&
-        /no suitable extractor|unsupported url|ytmsearch/i.test(msg)
-      ) {
-        this.#ytmSearchSupported = false;
+      if (source === "ytmusic") {
+        this.#ytMusicSupported = false;
         this.#logger.warn(
-          "  ⚠️ ytmsearch no soportado por este yt-dlp: se sigue solo con ytsearch.",
+          `  ⚠️ Búsqueda en YouTube Music falló (${msg || err}): se sigue solo con ytsearch.`,
         );
         return [];
       }
@@ -2423,11 +2433,11 @@ export default class YtDlpFallback {
     const plainTitle = String(effectiveMeta.title || clean).replace(/["“”]/g, "").trim();
     const queries = [
       // [#YTMUSIC] YouTube Music primero: su catalogo es el audio
-      // del album (Topic), que ytsearch a veces no devuelve entre
-      // videos. Mismo scoring; si el extractor no existe en este
-      // yt-dlp, se desactiva y se sigue con ytsearch.
-      ...(this.#ytmSearchSupported
-        ? [{ query: `${plainArtist} ${plainTitle}`.trim(), prefix: "ytmsearch" }]
+      // del album, que ytsearch a veces no devuelve entre videos.
+      // Mismo scoring; si la busqueda Music falla, se desactiva y
+      // se sigue con ytsearch.
+      ...(this.#ytMusicSupported
+        ? [{ query: `${plainArtist} ${plainTitle}`.trim(), source: "ytmusic" }]
         : []),
       `${plainArtist} ${plainTitle} official audio`.trim(),
       // [#VERSION-ORIGINAL] Query directa al Topic: el audio del
@@ -2458,9 +2468,9 @@ export default class YtDlpFallback {
     const uniqueQueries = [];
     for (const item of queries) {
       const entry =
-        typeof item === "string" ? { query: item, prefix: "ytsearch" } : item;
+        typeof item === "string" ? { query: item, source: "ytsearch" } : item;
       if (!entry.query) continue;
-      const key = `${entry.prefix}::${entry.query}`;
+      const key = `${entry.source}::${entry.query}`;
       if (seenQueries.has(key)) continue;
       seenQueries.add(key);
       uniqueQueries.push(entry);
@@ -2476,11 +2486,11 @@ export default class YtDlpFallback {
     const pooled = new Map(); // videoId -> candidate
     let best = null; // { candidate, score, authority }
 
-    for (const { query, prefix } of queries) {
+    for (const { query, source } of queries) {
       this.#logger.info(
-        `  🔎 Buscando${prefix === "ytmsearch" ? " en YouTube Music" : ""}: "${query}"`,
+        `  🔎 Buscando${source === "ytmusic" ? " en YouTube Music" : ""}: "${query}"`,
       );
-      const candidates = await this.#searchCandidates(query, 8, signal, prefix);
+      const candidates = await this.#searchCandidates(query, 8, signal, source);
 
       if (candidates.length === 0) {
         this.#logger.warn(`     ⚠️ 0 candidatos. Probando siguiente query.`);
@@ -2648,7 +2658,7 @@ export default class YtDlpFallback {
           );
           if (this.#diskCache && !cacheInvalidated) {
             cacheInvalidated = true;
-            for (const q of queries) this.#diskCache.delete(`search::${q.prefix}::8::${q.query}`);
+            for (const q of queries) this.#diskCache.delete(`search::${q.source}::8::${q.query}`);
           }
           pooled.delete(candidate.id);
         },
@@ -2674,7 +2684,7 @@ export default class YtDlpFallback {
     // con el motivo real: sin candidatos o sin match aceptable (el
     // motivo es el del mejor candidato que quedó en el pool).
     for (const q of queries) {
-      this.#diskCache.delete(`search::${q.prefix}::8::${q.query}`);
+      this.#diskCache.delete(`search::${q.source}::8::${q.query}`);
     }
     // [#FASE7-SABR] El mejor candidato era el correcto pero su vídeo es
     // SABR-only: el motivo real no es "sin match".
