@@ -201,6 +201,19 @@ const lyricsNameMatches = (name, expected) =>
       (name.length > 3 && e.includes(name)) ||
       (e.length > 3 && name.includes(e)),
   );
+// Valores genericos de compilacion/desconocido en metadata del
+// proveedor: "Various Artists" en el [ar:] de un .lrc no es un
+// invitado de otra version (caso Suavemente en la auditoria de
+// Comunes), es que el proveedor no acredito a nadie.
+const GENERIC_LYRICS_ARTISTS = new Set([
+  "various artists",
+  "various artist",
+  "varios artistas",
+  "unknown artist",
+  "unknown artists",
+  "artista desconocido",
+  "artistas desconocidos",
+]);
 export const unexpectedLyricsGuests = (candidate, wanted = {}) => {
   const expected = [
     ...splitLyricsNames(
@@ -224,7 +237,9 @@ export const unexpectedLyricsGuests = (candidate, wanted = {}) => {
       if (!guests.includes(name)) guests.push(name);
     }
   }
-  return guests.filter((g) => !lyricsNameMatches(g, expected));
+  return guests.filter(
+    (g) => !GENERIC_LYRICS_ARTISTS.has(g) && !lyricsNameMatches(g, expected),
+  );
 };
 
 // ¿La letra candidata es de la canción pedida Y de la misma
