@@ -127,8 +127,8 @@ describe("scoreCandidate con autoridad (casos reales 2026-11-09)", () => {
       duration: 236,
     };
     assert.equal(Math.round(scoreCandidate(lyrics, meta)), 55);
-    assert.equal(Math.round(scoreCandidate(audio, meta)), 210);
-    assert.equal(Math.round(scoreCandidate(video, meta)), 207);
+    assert.equal(Math.round(scoreCandidate(audio, meta)), 230); // +20 official audio
+    assert.equal(Math.round(scoreCandidate(video, meta)), 172); // -35 video musical
     assert.ok(scoreCandidate(audio, meta) > scoreCandidate(lyrics, meta));
     assert.ok(scoreCandidate(video, meta) > scoreCandidate(lyrics, meta));
   });

@@ -21,7 +21,10 @@ import YtDlpFallback, {
   scoreCandidate,
   candidateRejectionReason,
 } from "./spotify/YtDlpFallback.js";
-import LyricsFetcher, { validateLrc } from "./utils/LyricsFetcher.js";
+import LyricsFetcher, {
+  validateLrc,
+  inspectExistingLrcVersion,
+} from "./utils/LyricsFetcher.js";
 import KnownFailedUrls, {
   classifyYtDlpFailure,
 } from "./utils/KnownFailedUrls.js";
@@ -835,7 +838,7 @@ async function searchFallbackPhase(
             // [#PUBLICA-CARPETA] .lrc junto al audio (subcarpeta).
             r.value.file ? path.dirname(r.value.file) : destination,
             base,
-            { duration: r.value.track?.duration },
+            { duration: r.value.track?.duration, album: r.value.track?.album_name ?? null, artists: r.value.track?.artists ?? null },
           )
           .catch(() => ({ provider: null, path: null }));
         // [#FASE0-SIN-LETRA] Si la busqueda concluyo sin .lrc, que
@@ -1092,6 +1095,21 @@ async function lyricsPhase(
     if (!validateLrc(lrcText, matched?.duration ?? null).ok) {
       logger.info(`  ↻ .lrc inválido, reintentando letra: ${file}`);
       pending.push(file);
+    } else if (matched) {
+      // [#LETRA-VERSION] .lrc valido pero sospechoso de otra
+      // version: solo se reporta, nunca se borra nada del usuario.
+      // Si lo borra a mano, la re-descarga ya filtra por version.
+      const suspicious = inspectExistingLrcVersion(lrcText, {
+        title: matched.name,
+        artist: matched.artist,
+        artists: matched.artists,
+        duration: matched.duration ?? null,
+        album: matched.album_name ?? null,
+      });
+      if (suspicious)
+        logger.warn(
+          `  ⚠️ .lrc sospechoso de otra versión (${suspicious}): ${file}. Bórralo y corre de nuevo para re-descargar la letra de la versión pedida.`,
+        );
     }
   }
 
