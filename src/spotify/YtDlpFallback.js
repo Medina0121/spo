@@ -506,6 +506,58 @@ const strippedCandidateTitle = (candidate, meta) =>
     .split(" ")
     .filter((w) => w && !VIDEO_SUFFIX_WORDS.has(w))
     .join(" ");
+// [#FIX-PROBE-OTRA-CANCION] Palabras significativas del titulo
+// candidato que NO son la cancion pedida. Caso real 2026-12-13:
+// buscando "El Amor", "Llueve El Amor" (otra cancion del mismo
+// artista oficial) contenia el titulo pedido, paso cobertura y
+// artista, entro al probe y gano. Contener el titulo no basta:
+// una palabra significativa extra fuera de colectillas conocidas,
+// artista, album o invitado anunciado es otra cancion ("Llueve
+// El Amor", "El Amor De Su Vida" no son "El Amor").
+// Las colectillas de version (acustica, remix, cover...) se dejan
+// pasar aqui porque ya penalizan en scoreCandidate; "en vivo/live"
+// solo pasa si el titulo pedido lo trae (palabra del target).
+const TITLE_DESCRIPTOR_WORDS = new Set([
+  ...VIDEO_SUFFIX_WORDS,
+  "music", "musica", "topic", "vevo", "single", "ep", "album",
+  "remaster", "remastered", "remasterizado", "remasterizada",
+  "feat", "ft", "featuring", "with", "con",
+  "version", "solo", "acustica", "acustico", "acoustic",
+  "regrabada", "regrabado", "tributo", "tribute", "unplugged",
+  "remix", "cover", "karaoke", "instrumental", "extended",
+  "sped", "slowed", "nightcore", "mashup", "acapella", "reverb",
+]);
+export const extraTitleWords = (candidate, meta) => {
+  const targetWords = normalizeForMatch(meta?.title || "")
+    .split(" ")
+    .filter(Boolean);
+  const allowed = new Set([...targetWords, ...TITLE_DESCRIPTOR_WORDS]);
+  for (const name of expectedArtistNames(meta || {})) {
+    for (const w of name.split(" ")) allowed.add(w);
+    // Handle pegado del artista ("@TennesseeBeats").
+    allowed.add(name.replace(/\s+/g, ""));
+  }
+  for (const w of normalizeForMatch(meta?.album || "").split(" "))
+    if (w) allowed.add(w);
+  // Invitado anunciado en el titulo: si no es pedido ya penaliza
+  // -180 (feat no pedido); no contar sus palabras dos veces aqui.
+  for (const guest of extractTitleGuests(candidate?.title))
+    for (const w of guest.split(" ")) allowed.add(w);
+  const extra = [];
+  for (const w of strippedCandidateTitle(candidate || {}, meta || {}).split(" ")) {
+    if (!w || w.length <= 2 || /^\d+$/.test(w) || allowed.has(w)) continue;
+    // Typo oficial de una palabra larga del target no es otra cancion.
+    const typoOfTarget = targetWords.some(
+      (t) =>
+        t.length >= 6 &&
+        w.length >= 5 &&
+        editDistanceAtMost(w, t, t.length >= 10 ? 2 : 1),
+    );
+    if (typoOfTarget) continue;
+    if (!extra.includes(w)) extra.push(w);
+  }
+  return extra;
+};
 
 const TOPIC_RE = /\s*-\s*Topic$/i;
 
@@ -1144,6 +1196,7 @@ export const probeTopCandidates = async (
     .filter(
       ({ candidate, score }) =>
         isAcceptableCandidate(candidate, meta, score) &&
+        extraTitleWords(candidate, meta).length === 0 &&
         unexpectedFeatArtists(candidate, meta).length === 0 &&
         !(
           VERSION_TERMS_RE.test(candidate.title || "") &&
@@ -1171,13 +1224,21 @@ export const probeTopCandidates = async (
   await Promise.all(
     Array.from({ length: Math.min(concurrency, targets.length) }, worker),
   );
+  // [#FIX-PROBE-OTRA-CANCION] Solo cambia el componente de calidad:
+  // score plano + delta(calidad medida - calidad plana). Re-puntuar
+  // el candidato fusionado completo re-sumaba bonus que la busqueda
+  // plana no traia (album +35, artista +20, provided-to +35) y
+  // "Llueve El Amor" salto 175 -> 246 (+71) con calidad de solo
+  // +16. La metadata del probe viaja en el candidato, pero no
+  // re-puntua; quien no se sondeo conserva su score plano exacto.
   const reranked = (scored || [])
-    .map(({ candidate }) => {
-      const merged = mergeProbeIntoCandidate(
-        candidate,
-        probes.get(candidate.id),
-      );
-      return { candidate: merged, score: scoreCandidate(merged, meta) };
+    .map(({ candidate, score }) => {
+      const probe = probes.get(candidate.id);
+      if (!probe) return { candidate, score };
+      const merged = mergeProbeIntoCandidate(candidate, probe);
+      const qualityDelta =
+        candidateQualityScore(merged) - candidateQualityScore(candidate);
+      return { candidate: merged, score: score + qualityDelta };
     })
     .sort((a, b) => compareScoredCandidates(a, b, meta));
   return {
@@ -1476,6 +1537,13 @@ export function candidateRejectionReason(candidate, meta, score) {
       if (!typoOk) return "el título no coincide lo suficiente";
     }
   }
+  // 3b) Palabras significativas extra en el titulo: otra cancion
+  // que contiene el titulo pedido ("Llueve El Amor" no es "El
+  // Amor"). Colectillas, artista, album e invitado anunciado ya
+  // estan permitidos en extraTitleWords.
+  const extraWords = extraTitleWords(candidate, meta);
+  if (extraWords.length > 0)
+    return `el título trae palabras de otra canción (${extraWords.join(", ")})`;
   // 4) Duración: diff > 30 s es otra versión (mix, live, extendido),
   // no la pista pedida. Excepción: canal propio (autoridad 3) con
   // título exacto (cobertura 1) y diff <= 90 s: el vídeo oficial a
