@@ -1,0 +1,548 @@
+// Auditoría de biblioteca ya descargada (paso 1, 2026-12-13).
+//
+// La biblioteca de Arturo se bajó con versiones viejas del motor y
+// puede traer errores que la descarga nueva ya no comete: invitado
+// feat. no pedido, otra canción con el nombre esperado, .lrc de otra
+// versión, bitrate pobre, mixes. Este módulo SOLO clasifica y
+// reporta reutilizando las reglas actuales (extraTitleWords,
+// unexpectedFeatArtists, isMixCandidate, inspectExistingLrcVersion,
+// validateLrc): no duplica lógica de matching.
+//
+// Límite de fondo: los archivos se re-etiquetan con metadata de
+// Spotify al descargar, así que nombre y tags suelen decir lo
+// esperado aunque el audio sea otra grabación. Las señales reales
+// son duración contra Spotify, bitrate/códec medidos, tags/nombre
+// cuando NO fueron re-etiquetados, y el .lrc. Una versión alterna
+// con misma duración y tags re-etiquetados es indistinguible sin
+// escuchar el audio; el reporte lo dice, no lo inventa.
+import fs from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import {
+  extraTitleWords,
+  isMixCandidate,
+  normalizeForMatch,
+  splitArtistTitle,
+  trackMatchesFile,
+  unexpectedFeatArtists,
+} from "../spotify/YtDlpFallback.js";
+import {
+  inspectExistingLrcVersion,
+  validateLrc,
+} from "../utils/LyricsFetcher.js";
+import {
+  AUDIO_EXT_RE,
+  ensureDir,
+  listAudioFiles,
+  sanitizeCollectionName,
+  sanitizeFileName,
+} from "../utils/files.js";
+
+export const SEVERITY_ORDER = { alta: 3, media: 2, baja: 1, info: 0 };
+
+// Códigos que --fix puede autocorregir apartando el archivo a .bak
+// y re-descargando con el motor actual. La calidad pobre queda fuera
+// por defecto: re-descargar puede traer la misma fuente pobre y
+// solo quemar tiempo/datos en Termux; --fix-quality la incluye.
+export const FIXABLE_AUDIO_CODES = new Set([
+  "archivo-ausente",
+  "posible-otra-cancion",
+  "invitado-no-pedido",
+  "duracion-distinta",
+  "mix-no-pedido",
+  "archivo-corrupto",
+]);
+export const FIXABLE_LYRICS_CODES = new Set([
+  "lrc-ausente",
+  "lrc-plana",
+  "lrc-invalida",
+  "lrc-otra-version",
+]);
+
+const finding = (severity, code, message) => ({ severity, code, message });
+
+export const metaFromSpotifyTrack = (track) => ({
+  artist: track.artist || (track.artists || []).join(", "),
+  artists: track.artists || (track.artist ? [track.artist] : []),
+  title: track.name || track.title || "",
+  duration: track.duration ?? null,
+  album: track.album_name || track.album || null,
+});
+
+export const displayNameOf = (track) => {
+  const artists = track.artists?.length
+    ? track.artists.join(", ")
+    : track.artist || "Unknown";
+  return `${artists} - ${track.name || track.title || "?"}`;
+};
+
+// Calidad medida: umbral por códec, porque 128 kbps opus suena bien
+// y 129 kbps mp4a/aac es la fuente pobre del caso El Amor.
+export const qualityFinding = (probe) => {
+  if (!probe || probe.skipped || probe.bitrateKbps == null) return null;
+  const codec = String(probe.codec || "").toLowerCase();
+  const kbps = probe.bitrateKbps;
+  if (codec === "flac") return null;
+  const efficient = codec === "opus" || codec === "vorbis";
+  if (kbps < 64)
+    return finding("alta", "bitrate-pobre", `bitrate muy pobre: ${kbps} kbps ${codec}`);
+  if (efficient && kbps < 96)
+    return finding("media", "bitrate-pobre", `bitrate pobre: ${kbps} kbps ${codec}`);
+  if (!efficient && kbps < 96)
+    return finding("alta", "bitrate-pobre", `bitrate muy pobre: ${kbps} kbps ${codec}`);
+  if (!efficient && kbps < 160)
+    return finding("media", "bitrate-pobre", `bitrate pobre: ${kbps} kbps ${codec}`);
+  return null;
+};
+
+const titleCoverageOf = (expectedTitle, actualTitle) => {
+  const words = normalizeForMatch(expectedTitle)
+    .split(" ")
+    .filter((w) => w.length > 2);
+  if (words.length === 0) return 1;
+  const actual = new Set(normalizeForMatch(actualTitle).split(" "));
+  return words.filter((w) => actual.has(w)).length / words.length;
+};
+
+// Clasifica una pista esperada contra el archivo encontrado (o su
+// ausencia), el probe ffprobe y el texto del .lrc. Función pura:
+// los tests la alimentan con fixtures sin tocar disco ni red.
+export const auditTrack = ({ track, file = null, probe = null, lrcText = null, plainLyrics = false, duplicates = [] }) => {
+  const meta = metaFromSpotifyTrack(track);
+  const findings = [];
+  if (!file) {
+    findings.push(finding("alta", "archivo-ausente", "no hay archivo en disco para esta pista"));
+    return { track, meta, file, probe, findings };
+  }
+  if (duplicates.length > 0) {
+    findings.push(
+      finding("baja", "duplicado", `también calza con: ${duplicates.join(", ")}`),
+    );
+  }
+  const base = path.basename(file).replace(AUDIO_EXT_RE, "");
+  const fromName = splitArtistTitle(base);
+  const tags = probe?.tags || {};
+  // Nombre de archivo y tags: si no fueron re-etiquetados, delatan
+  // otra canción o un invitado no pedido con las reglas actuales.
+  for (const [source, title, artist] of [
+    ["nombre de archivo", fromName.title, fromName.artist],
+    ["tags", tags.title, tags.artist],
+  ]) {
+    if (!title) continue;
+    const candidate = { title, artist };
+    const extra = extraTitleWords(candidate, meta);
+    if (extra.length > 0) {
+      findings.push(
+        finding(
+          "alta",
+          "posible-otra-cancion",
+          `${source} trae palabras de otra canción (${extra.join(", ")}): "${title}"`,
+        ),
+      );
+    } else if (titleCoverageOf(meta.title, title) < 0.7) {
+      findings.push(
+        finding(
+          "alta",
+          "posible-otra-cancion",
+          `${source} no calza con el título esperado: "${title}" vs "${meta.title}"`,
+        ),
+      );
+    }
+    const guests = unexpectedFeatArtists(candidate, meta);
+    if (guests.length > 0) {
+      findings.push(
+        finding(
+          "alta",
+          "invitado-no-pedido",
+          `${source} anuncia invitado que Spotify no pide: ${guests.join(", ")}`,
+        ),
+      );
+    }
+    if (isMixCandidate(title, meta.title, meta)) {
+      findings.push(
+        finding("alta", "mix-no-pedido", `${source} parece mix/compilación: "${title}"`),
+      );
+    }
+  }
+  if (probe?.corrupt) {
+    findings.push(finding("alta", "archivo-corrupto", probe.reason || "ffprobe no pudo leer el archivo"));
+  }
+  if (probe?.size != null && probe.size < 100 * 1024) {
+    findings.push(
+      finding("alta", "archivo-corrupto", `archivo sospechosamente chico (${probe.size} bytes)`),
+    );
+  }
+  if (meta.duration && probe?.duration) {
+    const diff = Math.abs(probe.duration - meta.duration);
+    if (diff > 15) {
+      findings.push(
+        finding(
+          "alta",
+          "duracion-distinta",
+          `duración en disco ${Math.round(probe.duration)}s vs Spotify ${Math.round(meta.duration)}s (dif. ${Math.round(diff)}s): posible otra versión/canción`,
+        ),
+      );
+    } else if (diff > 8) {
+      findings.push(
+        finding(
+          "media",
+          "duracion-distinta",
+          `duración en disco ${Math.round(probe.duration)}s vs Spotify ${Math.round(meta.duration)}s (dif. ${Math.round(diff)}s)`,
+        ),
+      );
+    } else if (diff > 5) {
+      findings.push(
+        finding(
+          "baja",
+          "duracion-distinta",
+          `duración en disco ${Math.round(probe.duration)}s vs Spotify ${Math.round(meta.duration)}s (dif. ${Math.round(diff)}s)`,
+        ),
+      );
+    }
+  }
+  const quality = qualityFinding(probe);
+  if (quality) findings.push(quality);
+  if (probe?.skipped) {
+    findings.push(
+      finding("info", "sin-ffprobe", "ffprobe no disponible: sin duración/bitrate/tags medidos"),
+    );
+  }
+  // Letra: ausente, plana, inválida o sospechosa de otra versión.
+  if (lrcText == null) {
+    findings.push(
+      plainLyrics
+        ? finding("media", "lrc-plana", "solo hay letra plana (.lyrics.txt), sin sincronizar")
+        : finding("media", "lrc-ausente", "sin .lrc junto al audio"),
+    );
+  } else {
+    const wanted = {
+      title: meta.title,
+      artist: meta.artist,
+      artists: meta.artists,
+      duration: meta.duration,
+      album: meta.album,
+    };
+    const suspect = inspectExistingLrcVersion(lrcText, wanted);
+    const check = validateLrc(lrcText, meta.duration ?? probe?.duration ?? null);
+    if (suspect && /invitado/.test(suspect)) {
+      findings.push(finding("alta", "lrc-otra-version", `.lrc sospechoso de otra versión: ${suspect}`));
+    } else if (!check.ok) {
+      findings.push(finding("media", "lrc-invalida", `.lrc inválido: ${check.reason}`));
+    } else if (suspect) {
+      findings.push(finding("media", "lrc-otra-version", `.lrc sospechoso de otra versión: ${suspect}`));
+    }
+  }
+  return { track, meta, file, probe, findings };
+};
+
+export const worstSeverity = (findings) =>
+  findings.reduce(
+    (worst, f) =>
+      SEVERITY_ORDER[f.severity] > SEVERITY_ORDER[worst] ? f.severity : worst,
+    "info",
+  );
+
+// Probe ffprobe asíncrono con tags incluidos. Sin ffprobe degrada a
+// { skipped: true } y la auditoría sigue con nombre + .lrc.
+export const probeAudioFile = (filePath, { spawnFn = spawn, timeoutMs = 15_000 } = {}) =>
+  new Promise((resolve) => {
+    let size = null;
+    try {
+      size = fs.statSync(filePath).size;
+    } catch {
+      resolve({ corrupt: true, reason: "el archivo no existe", size: null });
+      return;
+    }
+    let child;
+    try {
+      child = spawnFn("ffprobe", [
+        "-v", "error",
+        "-show_entries", "stream=codec_type,codec_name,bit_rate",
+        "-show_entries", "format=duration,size,bit_rate",
+        "-show_entries", "format_tags=title,artist,album,album_artist",
+        "-of", "json",
+        filePath,
+      ]);
+    } catch (err) {
+      resolve({ skipped: true, reason: err.message, size });
+      return;
+    }
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => child.kill?.("SIGKILL"), timeoutMs);
+    child.stdout?.on("data", (d) => { stdout += d; });
+    child.stderr?.on("data", (d) => { stderr += d; });
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolve(
+        err.code === "ENOENT"
+          ? { skipped: true, reason: "ffprobe no disponible", size }
+          : { corrupt: true, reason: `ffprobe falló: ${err.message}`, size },
+      );
+    });
+    child.on("close", (status) => {
+      clearTimeout(timer);
+      if (status !== 0) {
+        resolve({
+          corrupt: true,
+          reason: `ffprobe no pudo leer el archivo (${stderr.trim().slice(0, 120) || `exit ${status}`})`,
+          size,
+        });
+        return;
+      }
+      try {
+        const info = JSON.parse(stdout);
+        const stream =
+          (info.streams || []).find((s) => s.codec_type === "audio") ||
+          info.streams?.[0];
+        const duration = parseFloat(info.format?.duration);
+        const bitrateBps = [info.format?.bit_rate, stream?.bit_rate]
+          .map((b) => parseFloat(b))
+          .find((b) => Number.isFinite(b) && b > 0);
+        const tagsRaw = info.format?.tags || {};
+        const tags = {};
+        for (const [k, v] of Object.entries(tagsRaw)) tags[k.toLowerCase()] = v;
+        resolve({
+          codec: stream?.codec_name ? String(stream.codec_name).toLowerCase() : null,
+          bitrateKbps: bitrateBps ? Math.round(bitrateBps / 1000) : null,
+          duration: Number.isFinite(duration) ? Math.round(duration * 100) / 100 : null,
+          size,
+          tags: {
+            title: tags.title || null,
+            artist: tags.artist || null,
+            album: tags.album || null,
+          },
+        });
+      } catch {
+        resolve({ corrupt: true, reason: "ffprobe devolvió salida ilegible", size });
+      }
+    });
+  });
+
+// Concurrencia acotada simple (Termux): sin dependencias.
+export const mapBounded = async (items, concurrency, task) => {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from(
+    { length: Math.max(1, Math.min(concurrency, items.length || 1)) },
+    async () => {
+      while (next < items.length) {
+        const i = next++;
+        results[i] = await task(items[i], i);
+      }
+    },
+  );
+  await Promise.all(workers);
+  return results;
+};
+
+const readSiblingLyrics = (audioFullPath) => {
+  const lrcPath = audioFullPath.replace(AUDIO_EXT_RE, ".lrc");
+  const plainPath = audioFullPath.replace(AUDIO_EXT_RE, ".lyrics.txt");
+  return {
+    lrcPath: fs.existsSync(lrcPath) ? lrcPath : null,
+    lrcText: fs.existsSync(lrcPath) ? fs.readFileSync(lrcPath, "utf8") : null,
+    plainLyrics: fs.existsSync(plainPath),
+  };
+};
+
+const expectedFileBase = (track) => {
+  const artists = track.artists?.length
+    ? track.artists.join(", ")
+    : track.artist || "Unknown";
+  return sanitizeFileName(`${artists} - ${track.name || track.title || ""}`);
+};
+
+// Elige el archivo de una pista: nombre canónico exacto primero,
+// luego carpeta de su colección, luego cualquier calce. Los demás
+// calces se reportan como duplicados.
+export const pickTrackFile = (track, relativeFiles) => {
+  const matches = relativeFiles.filter((f) => trackMatchesFile(track, f));
+  if (matches.length === 0) return { file: null, duplicates: [] };
+  const base = expectedFileBase(track);
+  const collection = track.list_name
+    ? sanitizeCollectionName(track.list_name, "Sin nombre")
+    : null;
+  const rank = (f) => {
+    let score = 0;
+    if (path.basename(f).replace(AUDIO_EXT_RE, "") === base) score += 2;
+    if (collection && path.dirname(f) === collection) score += 1;
+    return score;
+  };
+  const sorted = [...matches].sort((a, b) => rank(b) - rank(a));
+  return { file: sorted[0], duplicates: sorted.slice(1) };
+};
+
+// Auditoría contra metadata esperada de Spotify (playlist/track).
+export const auditExpectedTracks = async ({
+  tracks,
+  musicDir,
+  probeFile = probeAudioFile,
+  concurrency = 2,
+}) => {
+  const relativeFiles = fs.existsSync(musicDir) ? listAudioFiles(musicDir) : [];
+  const entries = await mapBounded(tracks, concurrency, async (track) => {
+    const { file, duplicates } = pickTrackFile(track, relativeFiles);
+    if (!file) return auditTrack({ track, file: null });
+    const full = path.join(musicDir, file);
+    const probe = await probeFile(full);
+    const { lrcText, plainLyrics } = readSiblingLyrics(full);
+    return auditTrack({ track, file, probe, lrcText, plainLyrics, duplicates });
+  });
+  return buildReport({ mode: "spotify", musicDir, entries, relativeFiles });
+};
+
+// Auditoría interna de toda la carpeta sin URLs: lo esperado sale
+// del nombre de archivo; detecta calidad, letra y descalces
+// nombre/tags, pero NO puede saber si un feat. era pedido ni si la
+// grabación es la original (sin referencia de Spotify).
+export const auditWholeLibrary = async ({
+  musicDir,
+  probeFile = probeAudioFile,
+  concurrency = 2,
+}) => {
+  const relativeFiles = fs.existsSync(musicDir) ? listAudioFiles(musicDir) : [];
+  const entries = await mapBounded(relativeFiles, concurrency, async (file) => {
+    const full = path.join(musicDir, file);
+    const probe = await probeFile(full);
+    const { artist, title } = splitArtistTitle(
+      path.basename(file).replace(AUDIO_EXT_RE, ""),
+    );
+    const track = {
+      artist,
+      artists: artist ? [artist] : [],
+      name: title,
+      duration: probe?.duration ?? null,
+      list_name: path.dirname(file) === "." ? null : path.dirname(file),
+    };
+    const { lrcText, plainLyrics } = readSiblingLyrics(full);
+    return auditTrack({ track, file, probe, lrcText, plainLyrics });
+  });
+  return buildReport({ mode: "biblioteca", musicDir, entries, relativeFiles });
+};
+
+export const buildReport = ({ mode, musicDir, entries, relativeFiles }) => {
+  const bySeverity = { alta: 0, media: 0, baja: 0, info: 0 };
+  const byCode = {};
+  let ok = 0;
+  for (const entry of entries) {
+    const real = entry.findings.filter((f) => f.severity !== "info");
+    if (real.length === 0) ok++;
+    for (const f of entry.findings) {
+      bySeverity[f.severity]++;
+      byCode[f.code] = (byCode[f.code] || 0) + 1;
+    }
+  }
+  return {
+    version: 1,
+    mode,
+    generatedAt: new Date().toISOString(),
+    musicDir,
+    summary: {
+      tracks: entries.length,
+      ok,
+      withFindings: entries.length - ok,
+      audioFilesInLibrary: relativeFiles.length,
+      bySeverity,
+      byCode,
+    },
+    tracks: entries.map((entry) => ({
+      name: displayNameOf(entry.track),
+      collection: entry.track.list_name || null,
+      file: entry.file,
+      expectedDuration: entry.meta.duration,
+      probe: entry.probe
+        ? {
+            codec: entry.probe.codec ?? null,
+            bitrateKbps: entry.probe.bitrateKbps ?? null,
+            duration: entry.probe.duration ?? null,
+            skipped: Boolean(entry.probe.skipped),
+          }
+        : null,
+      severity: worstSeverity(entry.findings),
+      findings: entry.findings,
+    })),
+  };
+};
+
+export const formatAuditReport = (report) => {
+  const lines = [];
+  const s = report.summary;
+  lines.push(
+    `🔎 Auditoría (${report.mode}): ${s.tracks} pista(s), ${s.ok} sin hallazgos, ${s.withFindings} con hallazgos.`,
+  );
+  lines.push(
+    `   Hallazgos: alta=${s.bySeverity.alta} media=${s.bySeverity.media} baja=${s.bySeverity.baja}` +
+      (Object.keys(s.byCode).length
+        ? ` · ${Object.entries(s.byCode).map(([c, n]) => `${c}=${n}`).join(", ")}`
+        : ""),
+  );
+  for (const t of report.tracks) {
+    const real = t.findings.filter((f) => f.severity !== "info");
+    if (real.length === 0) continue;
+    lines.push(`  [${t.severity}] ${t.name}${t.file ? ` (${t.file})` : ""}`);
+    for (const f of real) lines.push(`      - ${f.message}`);
+  }
+  if (s.withFindings === 0) lines.push("  ✔ Nada sospechoso según las reglas actuales.");
+  lines.push(
+    "  Nota: nombre/tags re-etiquetados desde Spotify pueden esconder otra grabación con misma duración; eso no se detecta sin escuchar el audio.",
+  );
+  return lines.join("\n");
+};
+
+export const writeAuditReport = (report, logDir) => {
+  ensureDir(logDir);
+  const file = path.join(logDir, "audit-report.json");
+  fs.writeFileSync(file, JSON.stringify(report, null, 2));
+  return file;
+};
+
+// Plan de autocorrección: qué apartar a .bak antes de re-descargar.
+// Nunca borra. Calidad solo con fixQuality explícito.
+export const planFix = (report, { fixQuality = false } = {}) => {
+  const audioToBackup = new Set();
+  const lyricsToBackup = new Set();
+  let missing = 0;
+  for (const t of report.tracks) {
+    const codes = new Set(t.findings.map((f) => f.code));
+    if (codes.has("archivo-ausente")) missing++;
+    const audioBad = [...codes].some(
+      (c) =>
+        FIXABLE_AUDIO_CODES.has(c) && c !== "archivo-ausente",
+    );
+    const qualityBad = fixQuality && codes.has("bitrate-pobre");
+    const lyricsBad = [...codes].some((c) => FIXABLE_LYRICS_CODES.has(c));
+    if (t.file && (audioBad || qualityBad)) {
+      audioToBackup.add(t.file);
+      // La letra de la versión vieja no debe sobrevivir al audio nuevo.
+      lyricsToBackup.add(t.file.replace(AUDIO_EXT_RE, ".lrc"));
+    } else if (t.file && lyricsBad) {
+      lyricsToBackup.add(t.file.replace(AUDIO_EXT_RE, ".lrc"));
+    }
+  }
+  return {
+    audioToBackup: [...audioToBackup],
+    lyricsToBackup: [...lyricsToBackup],
+    missing,
+  };
+};
+
+const backupPath = (fullPath) => {
+  let candidate = `${fullPath}.bak`;
+  let n = 1;
+  while (fs.existsSync(candidate)) candidate = `${fullPath}.bak${n++}`;
+  return candidate;
+};
+
+// Aparta a .bak (nunca borra) lo que planFix marcó. Devuelve lo movido.
+export const applyFixBackups = (plan, musicDir) => {
+  const moved = [];
+  for (const rel of [...plan.audioToBackup, ...plan.lyricsToBackup]) {
+    const full = path.join(musicDir, rel);
+    if (!fs.existsSync(full)) continue;
+    const target = backupPath(full);
+    fs.renameSync(full, target);
+    moved.push({ from: rel, to: path.relative(musicDir, target) });
+  }
+  return moved;
+};
