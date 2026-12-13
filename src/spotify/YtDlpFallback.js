@@ -626,6 +626,11 @@ export const compareScoredCandidates = (a, b, meta) => {
     uploaderAuthority(b.candidate, meta) -
     uploaderAuthority(a.candidate, meta);
   if (authDiff !== 0) return authDiff;
+  // [#CALIDAD-AUDIO] A igual score y autoridad, mayor bitrate real.
+  const abrOf = (c) =>
+    typeof c.abr === "number" && Number.isFinite(c.abr) ? c.abr : -1;
+  const abrDiff = abrOf(b.candidate) - abrOf(a.candidate);
+  if (abrDiff !== 0) return abrDiff;
   const diffOf = (c) =>
     meta?.duration && c.duration
       ? Math.abs(c.duration - meta.duration)
@@ -1025,6 +1030,63 @@ export const buildProbeArgs = (
   return args;
 };
 
+// [#CALIDAD-AUDIO] Calidad real del stream cuando yt-dlp la expone.
+// En busqueda plana (--flat-playlist) abr/acodec suelen venir NA y
+// quedan null: ahi la senal de calidad es el tipo de fuente (Topic /
+// official audio vs video musical, ver abajo). Cuando abr si viene
+// (probeUrl, busquedas no planas, cache nuevo), pesa de verdad pero
+// sin voltear la version: el maximo (~+28) queda muy por debajo de
+// feat no pedido (-180) y version alterna (-70). Calidad desempata
+// entre versiones correctas y castiga fuentes pobres.
+export const candidateQualityScore = (candidate) => {
+  let score = 0;
+  const abr =
+    typeof candidate?.abr === "number" && Number.isFinite(candidate.abr)
+      ? candidate.abr
+      : null;
+  if (abr !== null) {
+    if (abr >= 192) score += 20;
+    else if (abr >= 160) score += 15;
+    else if (abr >= 128) score += 8;
+    else if (abr < 64) score -= 50;
+    else if (abr < 96) score -= 30;
+  }
+  const acodec = String(candidate?.acodec || "").toLowerCase();
+  if (acodec.startsWith("opus")) score += 8;
+  else if (acodec.startsWith("mp4a") || acodec === "aac") score += 3;
+  else if (acodec.startsWith("vorbis")) score += 3;
+  return score;
+};
+
+// [#CALIDAD-AUDIO] Video musical vs audio: el audio de un video
+// oficial suele venir mas comprimido y con intro/outro distinto que
+// el audio del album (Topic / official audio). Solo cuenta si el
+// titulo pedido no es en si un video.
+const MUSIC_VIDEO_RE =
+  /\b(official video|video oficial|music video|video musical|official music video)\b/i;
+const OFFICIAL_AUDIO_RE =
+  /\b(official audio|audio oficial|official lyric video|audio)\b/i;
+export const isMusicVideoCandidate = (candidate, meta) =>
+  MUSIC_VIDEO_RE.test(candidate?.title || "") &&
+  !MUSIC_VIDEO_RE.test(meta?.title || "");
+export const isOfficialAudioCandidate = (candidate) =>
+  OFFICIAL_AUDIO_RE.test(candidate?.title || "") &&
+  !MUSIC_VIDEO_RE.test(candidate?.title || "");
+
+// [#CALIDAD-AUDIO] Calidad visible en log: "160 kbps opus" o null si
+// yt-dlp no la expuso (busqueda plana). Sin inventar numeros.
+export const formatCandidateQuality = (candidate) => {
+  const parts = [];
+  if (
+    typeof candidate?.abr === "number" &&
+    Number.isFinite(candidate.abr) &&
+    candidate.abr > 0
+  )
+    parts.push(`${Math.round(candidate.abr)} kbps`);
+  if (candidate?.acodec) parts.push(String(candidate.acodec));
+  return parts.length ? parts.join(" ") : null;
+};
+
 export function scoreCandidate(candidate, meta) {
   let score = 0;
   const normTitle = normalizeForMatch(meta.title);
@@ -1048,15 +1110,20 @@ export function scoreCandidate(candidate, meta) {
     else score -= 80;
   }
 
-  // [#FASE2-M2] Calidad del stream cuando yt-dlp la reporta (abr/acodec
-  // del --print de búsqueda). Sin esos datos no se puntúa nada: los
-  // resultados viejos y los tests no traen abr/acodec.
-  if (typeof candidate.abr === "number" && Number.isFinite(candidate.abr)) {
-    if (candidate.abr >= 160) score += 10;
-    else if (candidate.abr >= 128) score += 5;
-    else if (candidate.abr < 96) score -= 20;
-  }
-  if (candidate.acodec === "opus") score += 5;
+  // [#CALIDAD-AUDIO] Calidad del stream (abr/acodec) + tipo de
+  // fuente. Caso real 2026-12-13: "El Amor" bajo del video oficial
+  // [El Patron] 253 s y sono pobre; el audio del album (Topic /
+  // official audio) debe ganarle a un video musical comparable.
+  score += candidateQualityScore(candidate);
+  if (isMusicVideoCandidate(candidate, meta)) score -= 35;
+  else if (isOfficialAudioCandidate(candidate)) score += 20;
+  // Album nombrado en el titulo ("El Amor [El Patron]"): origen del
+  // album aunque yt-dlp no traiga el campo album en busqueda plana.
+  if (
+    meta.album &&
+    normalizeForMatch(candidate.title).includes(normalizeForMatch(meta.album))
+  )
+    score += 15;
 
   // [#FIX-SCORE] Similaridad palabra-a-palabra (Jaccard) en AMBOS sentidos.
   const cleanCandTitle = strippedCandidateTitle(candidate, meta);
@@ -2164,13 +2231,22 @@ export default class YtDlpFallback {
       composer: meta.composer || null,
     };
 
+    // [#CALIDAD-AUDIO] Artista sin comillas para las queries: el
+    // nombre legal con comillas literales rompe la busqueda del
+    // Topic/audio en YouTube.
+    const plainArtist = String(effectiveMeta.artist || "").replace(/["“”]/g, "").trim();
+    const plainTitle = String(effectiveMeta.title || clean).replace(/["“”]/g, "").trim();
     const queries = [
-      `${clean} official audio`,
+      `${plainArtist} ${plainTitle} official audio`.trim(),
       // [#VERSION-ORIGINAL] Query directa al Topic: el audio del
       // album a veces no entra en el top-5 de las queries genericas
       // y el pool se conformaba con un re-upload exacto.
-      `${effectiveMeta.artist || ""} ${effectiveMeta.title || clean} topic`.trim(),
-      `${effectiveMeta.artist || ""} ${effectiveMeta.title || clean}`.trim(),
+      `${plainArtist} ${plainTitle} topic`.trim(),
+      ...(effectiveMeta.album
+        ? [`${plainArtist} ${plainTitle} ${effectiveMeta.album}`.trim()]
+        : []),
+      `${plainArtist} ${plainTitle} audio`.trim(),
+      `${plainArtist} ${plainTitle}`.trim(),
       clean,
     ];
     // [#FIX2-SEARCH] Query extra solo con el título: hay pistas
@@ -2229,16 +2305,22 @@ export default class YtDlpFallback {
         );
         const auth = uploaderAuthority(candidate, effectiveMeta);
         const unexpected = unexpectedFeatArtists(candidate, effectiveMeta);
-        const tag =
+        const quality = formatCandidateQuality(candidate);
+        const tag = [
           unexpected.length > 0
             ? `feat no pedido: ${unexpected.join(", ")}`
             : auth === 3
-            ? "oficial"
+              ? "oficial"
               : auth === 2
                 ? "topic/vevo"
                 : auth === 1
                   ? "artista?"
-                  : "";
+                  : "",
+          isMusicVideoCandidate(candidate, effectiveMeta) ? "video" : "",
+          quality || "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
         this.#logger.info(
           `       [${score.toFixed(0).padStart(4)}] ${candidate.title} — ${candidate.uploader || "?"} (${candidate.duration ?? "?"}s)${tag ? ` [${tag}]` : ""}${reason ? ` ✖ ${reason}` : ""}`,
         );
@@ -2266,6 +2348,7 @@ export default class YtDlpFallback {
         best.authority === 2 && TOPIC_RE.test(best.candidate.uploader || "");
       const bestExactOfficial =
         best.authority === 3 &&
+        !isMusicVideoCandidate(best.candidate, effectiveMeta) &&
         effectiveMeta.duration &&
         best.candidate.duration &&
         Math.abs(best.candidate.duration - effectiveMeta.duration) <= 2;
@@ -2279,7 +2362,7 @@ export default class YtDlpFallback {
       // Mejor aceptable no oficial: seguir buscando el oficial en la
       // siguiente query antes de conformarse con este.
       this.#logger.info(
-        `     … mejor aceptable no oficial (${best.candidate.uploader}), buscando oficial en siguiente query.`,
+        `     … mejor aceptable (${best.candidate.uploader}${isMusicVideoCandidate(best.candidate, effectiveMeta) ? ", video musical" : ""}), buscando audio del album/Topic en siguiente query.`,
       );
     }
 
@@ -2297,8 +2380,9 @@ export default class YtDlpFallback {
       finalScored,
       effectiveMeta,
       async ({ candidate, score }) => {
+        const quality = formatCandidateQuality(candidate);
         this.#logger.info(
-          `     ✔ Elegido: "${candidate.title}" (score ${score.toFixed(0)})`,
+          `     ✔ Elegido: "${candidate.title}" (score ${score.toFixed(0)}${quality ? `, ${quality}` : ", calidad no expuesta por yt-dlp"})`,
         );
         const unexpected = unexpectedFeatArtists(candidate, effectiveMeta);
         if (unexpected.length > 0) {

@@ -28,6 +28,8 @@ export async function attachLyrics({
   let artists = "";
   let title = "";
   let duration = null;
+  let album = null;
+  let artistList = null;
 
   // 1) Match contra metadata
   const match = (tracks ?? []).find((t) => trackMatchesFile(t, filename));
@@ -37,6 +39,8 @@ export async function attachLyrics({
       : match.artist || "";
     title = match.name;
     duration = match.duration ?? null;
+    album = match.album_name ?? match.album ?? null;
+    artistList = match.artists ?? null;
   } else {
     // [#30] FIX: fallback al parseo del nombre del archivo.
     // Sin esto, cuando `allTracks` está vacío (metadata falló o playlist

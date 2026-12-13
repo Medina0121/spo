@@ -221,8 +221,9 @@ describe("scoreCandidate con abr/acodec (M2)", () => {
   it("abr 160 + opus puntúa más que abr 48", () => {
     const hi = scoreCandidate({ ...base, abr: 160, acodec: "opus" }, meta);
     const lo = scoreCandidate({ ...base, abr: 48, acodec: "mp3" }, meta);
-    // +10 (abr>=160) +5 (opus) frente a -20 (abr<96): 35 de diferencia.
-    assert.equal(hi - lo, 35);
+    // [#CALIDAD-AUDIO] +15 (abr>=160) +8 (opus) frente a -50 (abr<64):
+    // 73 de diferencia.
+    assert.equal(hi - lo, 73);
   });
 
   it("sin abr/acodec el score no cambia", () => {

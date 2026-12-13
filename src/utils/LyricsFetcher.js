@@ -169,10 +169,75 @@ export const normalizeLyricsIdentity = (text) =>
 // ¿La letra candidata es de la canción pedida? Título por cobertura
 // de palabras (como scoreCandidate), artista por inclusión y duración
 // ±5 s cuando se conoce en ambos lados. Devuelve el detalle para
-// poder registrar el motivo del descarte.
-export const matchLyricsCandidate = (candidate, { title, artist, duration } = {}) => {
+// [#LETRA-VERSION] Invitados que la letra candidata anuncia y la
+// pista pedida NO trae. Caso real 2026-12-13: "El Amor" solo Tito
+// en Spotify, pero el .lrc era de la version feat. Jenni Rivera:
+// empezaba con las lineas de ella y desfazaba toda la cancion. La
+// misma regla que el feat en audio, aplicada a la letra.
+const splitLyricsNames = (raw) =>
+  String(raw ?? "")
+    .split(/\s*(?:,|&|\+|\/|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bcon\b|\bwith\b|\bx\b)\s*/i)
+    .map((a) => normalizeLyricsIdentity(a))
+    .filter((a) => a.length > 2);
+const extractLyricsGuests = (text) => {
+  const guests = [];
+  const push = (raw) => {
+    for (const name of splitLyricsNames(raw)) {
+      if (!guests.includes(name)) guests.push(name);
+    }
+  };
+  for (const m of String(text ?? "").matchAll(
+    /[([]\s*(?:feat|ft|featuring|with|con)\.?\s+([^)\]]+)[)\]]/gi,
+  )) push(m[1]);
+  for (const m of String(text ?? "").matchAll(
+    /\b(?:feat|ft|featuring)\.?\s+([^\-–—()[\]]+?)(?=\s*(?:\(|\[|$))/gi,
+  )) push(m[1]);
+  return guests;
+};
+const lyricsNameMatches = (name, expected) =>
+  expected.some(
+    (e) =>
+      name === e ||
+      (name.length > 3 && e.includes(name)) ||
+      (e.length > 3 && name.includes(e)),
+  );
+export const unexpectedLyricsGuests = (candidate, wanted = {}) => {
+  const expected = [
+    ...splitLyricsNames(
+      Array.isArray(wanted.artists) ? wanted.artists.join(", ") : wanted.artist,
+    ),
+    ...extractLyricsGuests(wanted.title),
+  ];
+  const guests = [
+    ...extractLyricsGuests(candidate?.title),
+    ...extractLyricsGuests(candidate?.album),
+  ];
+  // Artista de la candidata separado en nombres: cualquiera que no
+  // sea de los esperados es invitado de otra version. Solo si hay
+  // esperados contra que comparar (sin artista pedido no se inventa).
+  if (expected.length > 0 && candidate?.artist) {
+    for (const name of splitLyricsNames(
+      Array.isArray(candidate.artist)
+        ? candidate.artist.join(", ")
+        : candidate.artist,
+    )) {
+      if (!guests.includes(name)) guests.push(name);
+    }
+  }
+  return guests.filter((g) => !lyricsNameMatches(g, expected));
+};
+
+// ¿La letra candidata es de la canción pedida Y de la misma
+// version? Titulo por cobertura, artista por inclusion, duracion
+// +-5 s cuando se conoce, sin invitados no pedidos. Devuelve score
+// para ordenar candidatas: duracion cercana y album coincidente
+// pesan; invitado extra es otra version (ok=false, wrongVersion).
+export const matchLyricsCandidate = (candidate, wanted = {}) => {
+  const { title, artist, duration, album } = wanted;
   const targetTitle = normalizeLyricsIdentity(title);
-  const targetArtist = normalizeLyricsIdentity(artist);
+  const targetArtist = normalizeLyricsIdentity(
+    Array.isArray(wanted.artists) ? wanted.artists.join(" ") : artist,
+  );
   const candTitle = normalizeLyricsIdentity(candidate?.title);
   const candArtist = normalizeLyricsIdentity(
     Array.isArray(candidate?.artist)
@@ -186,18 +251,85 @@ export const matchLyricsCandidate = (candidate, { title, artist, duration } = {}
     !targetArtist ||
     !candArtist ||
     candArtist.includes(targetArtist) ||
-    targetArtist.includes(candArtist);
+    targetArtist.includes(candArtist) ||
+    splitLyricsNames(artist).some((a) => candArtist.includes(a));
   const candDuration = candidate?.duration ?? null;
-  const durationOk =
-    duration == null ||
-    candDuration == null ||
-    Math.abs(candDuration - duration) <= 5;
+  const durationDiff =
+    duration != null && candDuration != null
+      ? Math.abs(candDuration - duration)
+      : null;
+  const durationOk = durationDiff === null || durationDiff <= 5;
+  const unexpectedGuests = unexpectedLyricsGuests(candidate, wanted);
+  const wrongVersion = unexpectedGuests.length > 0;
+  const wantAlbum = normalizeLyricsIdentity(album);
+  const candAlbum = normalizeLyricsIdentity(candidate?.album);
+  const albumMatch =
+    Boolean(wantAlbum && candAlbum) &&
+    (candAlbum === wantAlbum || candAlbum.includes(wantAlbum));
+  let score = coverage * 40;
+  if (artistOk && candArtist) score += 20;
+  if (durationDiff !== null) {
+    if (durationDiff <= 2) score += 30;
+    else if (durationDiff <= 5) score += 20;
+    else if (durationDiff <= 10) score += 5;
+    else score -= 20;
+  }
+  if (albumMatch) score += 25;
+  else if (wantAlbum && candAlbum) score -= 10;
+  if (wrongVersion) score -= 100;
   return {
-    ok: coverage >= 0.5 && artistOk && durationOk,
+    ok: coverage >= 0.5 && artistOk && durationOk && !wrongVersion,
     coverage,
     artistOk,
     durationOk,
+    durationDiff,
+    albumMatch,
+    unexpectedGuests,
+    wrongVersion,
+    score,
   };
+};
+
+// [#LETRA-VERSION] Ordena candidatas de un proveedor: aceptables por
+// score desc; las de otra version (invitado no pedido) aparte, para
+// registrarlas en vez de guardarlas como buenas en silencio.
+export const rankLyricsCandidates = (candidates, wanted) => {
+  const evaluated = (candidates || []).map((candidate) => ({
+    candidate,
+    match: matchLyricsCandidate(candidate, wanted),
+  }));
+  const acceptable = evaluated
+    .filter(({ match }) => match.ok)
+    .sort((a, b) => b.match.score - a.match.score);
+  const wrongVersion = evaluated.filter(
+    ({ match }) => match.wrongVersion && match.coverage >= 0.5,
+  );
+  return { acceptable, wrongVersion };
+};
+
+// [#LETRA-VERSION] .lrc ya en disco sospechoso de otra version:
+// solo se reporta, nunca se borra nada del usuario. Senales: tags
+// [ar:]/[ti:] con invitado no pedido, o span que no calza con la
+// duracion (ultima linea muy antes/despues). Sin metadata ni span
+// raro no se puede saber: null.
+export const inspectExistingLrcVersion = (text, wanted = {}) => {
+  const meta = {};
+  for (const line of String(text ?? "").split(/\r?\n/).slice(0, 12)) {
+    const m = line.match(/^\[(ar|ti|al):\s*(.+?)\]\s*$/i);
+    if (m) meta[m[1].toLowerCase()] = m[2];
+  }
+  if (meta.ar || meta.ti || meta.al) {
+    const guests = unexpectedLyricsGuests(
+      { title: meta.ti, artist: meta.ar, album: meta.al },
+      wanted,
+    );
+    if (guests.length > 0)
+      return `invitado no pedido en metadata del .lrc: ${guests.join(", ")}`;
+  }
+  const check = validateLrc(text, wanted.duration ?? null);
+  if (!check.ok && wanted.duration)
+    return `span no calza con la duracion (${check.reason})`;
+  return null;
 };
 
 // [#FASE3-A5] Valida un .lrc: ≥3 líneas con timestamp [mm:ss.xx],
@@ -444,7 +576,8 @@ export default class LyricsFetcher {
   }
 
   async saveLrc(artist, title, outputDir, audioBasename, opts = {}) {
-    const { duration } = opts;
+    const { duration, album = null, artists = null } = opts;
+    const wanted = { title, artist, artists, duration, album };
     const providers = this.#config.get("spotify.lyrics_providers", [
       "qqmusic",
       "lrclib",
@@ -492,13 +625,13 @@ export default class LyricsFetcher {
           let result = null;
           switch (provider) {
             case "qqmusic":
-              result = await this.fetchQQMusic(variant.title, variant.artist, duration);
+              result = await this.fetchQQMusic(variant.title, variant.artist, duration, wanted);
               break;
             case "lrclib":
-              result = await this.fetchLrc(variant.artist, variant.title, duration);
+              result = await this.fetchLrc(variant.artist, variant.title, duration, wanted);
               break;
             case "netease":
-              result = await this.fetchNetease(variant.title, variant.artist, duration);
+              result = await this.fetchNetease(variant.title, variant.artist, duration, wanted);
               break;
             default:
               if (variantIdx === 0)
@@ -508,6 +641,21 @@ export default class LyricsFetcher {
               continue;
           }
           consultedOk.add(provider);
+
+          // [#LETRA-VERSION] Solo habia letra de otra version
+          // (invitado no pedido): NO se guarda. Una letra de otra
+          // version desfasa y engana; ninguna letra es mejor y se
+          // reintenta en la proxima corrida (no concluyente, no
+          // entra al cache de sin-letra).
+          if (result?.wrongVersion && !result?.text) {
+            const guests = result.wrongVersion.unexpectedGuests?.join(", ");
+            this.#logger.warn(
+              `  ⚠️ [${provider}] letra de otra versión para "${artist} - ${title}" (invitado no pedido: ${guests}); no se guarda.`,
+            );
+            errors.push(`${provider}: solo letra de otra versión (${guests})`);
+            failedProviders.add(provider);
+            continue;
+          }
 
           const text = result?.text ? String(result.text) : "";
           if (!text.trim()) {
@@ -577,7 +725,7 @@ export default class LyricsFetcher {
   // ─────────────────────────────────────────────────────────────
   // QQMusic
   // ─────────────────────────────────────────────────────────────
-  async fetchQQMusic(title, artist, duration = null) {
+  async fetchQQMusic(title, artist, duration = null, wanted = null) {
     const headers = {
       Referer: "https://y.qq.com/",
       Origin: "https://y.qq.com",
@@ -601,24 +749,24 @@ export default class LyricsFetcher {
     // [#FASE3-C4] Antes solo se probaba itemlist[0]: si era otra canción
     // (cover, homónimo), la letra era de la canción equivocada. Ahora se
     // verifican los 3 primeros candidatos y se descarta el que no cuadre.
-    const items = searchData?.data?.song?.itemlist?.slice(0, 3) ?? [];
-    for (const song of items) {
-      if (!song?.mid) continue;
-      const singer =
-        song.singer?.[0]?.name ?? (typeof song.singer === "string" ? song.singer : "");
-      if (song.name || singer) {
-        const match = matchLyricsCandidate(
-          { title: song.name, artist: singer, duration: null },
-          { title, artist, duration },
-        );
-        if (!match.ok) {
-          this.#logger.debug(
-            `  🎵 [qqmusic] candidato descartado: "${song.name}" de ${singer || "?"} (cobertura ${match.coverage.toFixed(2)})`,
-          );
-          continue;
-        }
-      }
-
+    const items = (searchData?.data?.song?.itemlist?.slice(0, 5) ?? []).filter(
+      (song) => song?.mid,
+    );
+    const asCandidate = (song) => ({
+      title: song.name,
+      artist: Array.isArray(song.singer)
+        ? song.singer.map((x) => x?.name).filter(Boolean).join(", ")
+        : song.singer || "",
+      album: song.albumname || song.album?.name || null,
+      duration: song.interval || null,
+      song,
+    });
+    const { acceptable, wrongVersion } = rankLyricsCandidates(
+      items.map(asCandidate),
+      wanted || { title, artist, duration },
+    );
+    for (const { candidate } of acceptable) {
+      const song = candidate.song;
       const lyricUrl = `https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=${song.mid}&format=json&nobase64=1`;
       const lyricRes = await this.#fetchWithTimeout(
         lyricUrl,
@@ -637,16 +785,20 @@ export default class LyricsFetcher {
         .replace(/&amp;/g, "&")
         .replace(/&lt;/g, "<")
         .replace(/&gt;/g, ">");
-      return { text, synced: validateLrc(text, duration).ok };
+      return { text, synced: validateLrc(text, duration).ok, candidate };
     }
+    if (wrongVersion.length > 0)
+      return { text: null, wrongVersion: wrongVersion[0].match };
     return null;
   }
 
   // ─────────────────────────────────────────────────────────────
   // LRCLIB
   // ─────────────────────────────────────────────────────────────
-  async fetchLrc(artist, title, duration) {
+  async fetchLrc(artist, title, duration, wanted = null) {
     let plainFallback = null;
+    let wrongVersion = null;
+    const want = wanted || { title, artist, duration };
     if (duration) {
       const exact = await this.#fetchWithTimeout(
         `${this.#baseUrl}/get?artist_name=${encodeURIComponent(
@@ -660,15 +812,31 @@ export default class LyricsFetcher {
 
       if (exact.ok) {
         const data = await exact.json();
-        // [#FASE0-LRC] Exacto invalido o solo plano: no conformarse,
-        // la busqueda puede traer la sincronizada de otra entrada.
-        if (data.syncedLyrics) {
-          const repaired = repairLrc(data.syncedLyrics);
-          if (repaired && validateLrc(repaired.text, duration).ok)
-            return { text: repaired.text, synced: true };
+        // [#LETRA-VERSION] El exacto por duracion puede ser la
+        // version a duo (misma duracion): si anuncia invitado no
+        // pedido, no se acepta y se busca la version pedida.
+        const exactMatch = matchLyricsCandidate(
+          {
+            title: data.trackName,
+            artist: data.artistName,
+            album: data.albumName,
+            duration: data.duration,
+          },
+          want,
+        );
+        if (exactMatch.wrongVersion) {
+          wrongVersion = exactMatch;
+        } else {
+          // [#FASE0-LRC] Exacto invalido o solo plano: no conformarse,
+          // la busqueda puede traer la sincronizada de otra entrada.
+          if (data.syncedLyrics) {
+            const repaired = repairLrc(data.syncedLyrics);
+            if (repaired && validateLrc(repaired.text, duration).ok)
+              return { text: repaired.text, synced: true };
+          }
+          if (data.plainLyrics)
+            plainFallback = { text: data.plainLyrics, synced: false };
         }
-        if (data.plainLyrics)
-          plainFallback = { text: data.plainLyrics, synced: false };
       } else if (exact.status >= 500) {
         throw new Error(`HTTP ${exact.status}`);
       }
@@ -683,25 +851,36 @@ export default class LyricsFetcher {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
     const results = await res.json();
-    // [#FASE3-C4] Antes se tomaba el primer resultado con syncedLyrics
-    // sin verificar que fuera la canción pedida.
-    for (const r of results.slice(0, 5)) {
-      const match = matchLyricsCandidate(
-        { title: r.trackName, artist: r.artistName, duration: r.duration },
-        { title, artist, duration },
-      );
-      if (!match.ok) continue;
-      if (r.syncedLyrics) return { text: r.syncedLyrics, synced: true };
+    // [#LETRA-VERSION] Ordenar por version/duracion/album, no por
+    // orden de la API: la primera con syncedLyrics podia ser el duo.
+    const ranked = rankLyricsCandidates(
+      (Array.isArray(results) ? results : []).slice(0, 10).map((r) => ({
+        title: r.trackName,
+        artist: r.artistName,
+        album: r.albumName,
+        duration: r.duration,
+        raw: r,
+      })),
+      want,
+    );
+    if (!wrongVersion && ranked.wrongVersion.length > 0)
+      wrongVersion = ranked.wrongVersion[0].match;
+    for (const { candidate } of ranked.acceptable) {
+      const r = candidate.raw;
+      if (r.syncedLyrics)
+        return { text: r.syncedLyrics, synced: true, candidate };
       if (r.plainLyrics && !plainFallback)
         plainFallback = { text: r.plainLyrics, synced: false };
     }
-    return plainFallback;
+    if (plainFallback) return plainFallback;
+    if (wrongVersion) return { text: null, wrongVersion };
+    return null;
   }
 
   // ─────────────────────────────────────────────────────────────
   // Netease — WEAPI
   // ─────────────────────────────────────────────────────────────
-  async fetchNetease(title, artist, duration = null) {
+  async fetchNetease(title, artist, duration = null, wanted = null) {
     const query = `${artist} ${title}`;
     const headers = {
       "User-Agent":
@@ -732,25 +911,21 @@ export default class LyricsFetcher {
 
     // [#FASE3-C4] Antes solo se probaba songs[0]; ahora se verifican
     // los 3 primeros y se descarta el que no sea la canción pedida.
-    const songs = searchData?.result?.songs?.slice(0, 3) ?? [];
-    for (const song of songs) {
-      if (!song?.id) continue;
-      const songArtist = song.artists?.map((a) => a.name).join(", ") ?? "";
-      const match = matchLyricsCandidate(
-        {
-          title: song.name,
-          artist: songArtist,
-          duration: song.duration ? song.duration / 1000 : null,
-        },
-        { title, artist, duration },
-      );
-      if (!match.ok) {
-        this.#logger.debug(
-          `  🎵 [netease] candidato descartado: "${song.name}" de ${songArtist || "?"} (cobertura ${match.coverage.toFixed(2)})`,
-        );
-        continue;
-      }
-
+    const songs = (searchData?.result?.songs?.slice(0, 5) ?? []).filter(
+      (song) => song?.id,
+    );
+    const { acceptable, wrongVersion } = rankLyricsCandidates(
+      songs.map((song) => ({
+        title: song.name,
+        artist: song.artists?.map((x) => x.name).join(", ") ?? "",
+        album: song.album?.name || null,
+        duration: song.duration ? song.duration / 1000 : null,
+        song,
+      })),
+      wanted || { title, artist, duration },
+    );
+    for (const { candidate } of acceptable) {
+      const song = candidate.song;
       const lyricBody = weapiEncrypt({ id: song.id, lv: -1, kv: -1, tv: -1 });
       const lyricRes = await this.#fetchWithTimeout(
         "https://music.163.com/weapi/song/lyric",
@@ -763,9 +938,11 @@ export default class LyricsFetcher {
       if (lyricData?.code !== 200) throw new Error(`API code=${lyricData?.code}`);
 
       const text = lyricData?.lrc?.lyric || null;
-      if (!text) return null;
-      return { text, synced: validateLrc(text, duration).ok };
+      if (!text) continue;
+      return { text, synced: validateLrc(text, duration).ok, candidate };
     }
+    if (wrongVersion.length > 0)
+      return { text: null, wrongVersion: wrongVersion[0].match };
     return null;
   }
 }
