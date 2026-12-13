@@ -380,7 +380,9 @@ describe("normalización (M3)", () => {
     };
     const sWith = scoreCandidate(withFeat, meta);
     assert.equal(sWith - scoreCandidate(withoutFeat, meta), 30);
-    assert.equal(sWith - scoreCandidate(otherFeat, meta), 30);
+    // [#FEAT-NO-PEDIDO] Otro invitado: -30 por el pedido ausente
+    // y -180 por el invitado extra que Spotify no pide.
+    assert.equal(sWith - scoreCandidate(otherFeat, meta), 210);
   });
 
   it("uploader de mixes veta aunque el título sea limpio", () => {
