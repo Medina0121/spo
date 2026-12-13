@@ -149,6 +149,7 @@ describe("probeUrl", () => {
       uploader: "Natanael Cano",
       abr: 128,
       acodec: "opus",
+      ext: null,
       album: null,
       artist: null,
       description: null,

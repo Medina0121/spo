@@ -265,7 +265,9 @@ export const matchLyricsCandidate = (candidate, wanted = {}) => {
   const candAlbum = normalizeLyricsIdentity(candidate?.album);
   const albumMatch =
     Boolean(wantAlbum && candAlbum) &&
-    (candAlbum === wantAlbum || candAlbum.includes(wantAlbum));
+    (candAlbum === wantAlbum ||
+      candAlbum.includes(wantAlbum) ||
+      wantAlbum.includes(candAlbum));
   let score = coverage * 40;
   if (artistOk && candArtist) score += 20;
   if (durationDiff !== null) {
@@ -293,11 +295,44 @@ export const matchLyricsCandidate = (candidate, wanted = {}) => {
 // [#LETRA-VERSION] Ordena candidatas de un proveedor: aceptables por
 // score desc; las de otra version (invitado no pedido) aparte, para
 // registrarlas en vez de guardarlas como buenas en silencio.
+// [#LETRA-CONSENSO] Primera linea sincronizada de una candidata:
+// texto normalizado de la primera linea con timestamp.
+export const firstSyncedLineKey = (syncedText) => {
+  for (const line of String(syncedText ?? "").split(/\r?\n/)) {
+    const m = line.match(/^\[\d{2}:\d{2}(?:\.\d{2,3})?\]\s*(.+)$/);
+    if (m) return normalizeLyricsIdentity(m[1]);
+  }
+  return null;
+};
+
 export const rankLyricsCandidates = (candidates, wanted) => {
   const evaluated = (candidates || []).map((candidate) => ({
     candidate,
     match: matchLyricsCandidate(candidate, wanted),
   }));
+  // [#LETRA-CONSENSO] Caso El Amor 2026-12-13: la letra duo y la
+  // solo tienen misma duracion y album en lrclib, sin invitado en
+  // metadata; la duo son copias identicas repetidas ("A ver, Tito"
+  // a los 4.54 s) y la solo son subidas independientes que coinciden
+  // en la primera linea ("El amor es una magia" ~12.6 s). Contar
+  // textos UNICOS por primera linea: el consenso independiente
+  // suma, las copias no. Tope +18, no voltea duracion/album claros.
+  const uniqueByFirstLine = new Map();
+  for (const { candidate } of evaluated) {
+    const key = firstSyncedLineKey(candidate.syncedText);
+    if (!key) continue;
+    if (!uniqueByFirstLine.has(key)) uniqueByFirstLine.set(key, new Set());
+    uniqueByFirstLine
+      .get(key)
+      .add(normalizeLyricsIdentity(candidate.syncedText));
+  }
+  for (const entry of evaluated) {
+    const key = firstSyncedLineKey(entry.candidate.syncedText);
+    const unique = key ? uniqueByFirstLine.get(key)?.size || 0 : 0;
+    if (unique > 1) entry.match.score += Math.min(unique - 1, 3) * 6;
+    entry.match.firstLineKey = key;
+    entry.match.consensusUnique = unique;
+  }
   const acceptable = evaluated
     .filter(({ match }) => match.ok)
     .sort((a, b) => b.match.score - a.match.score);
@@ -798,6 +833,7 @@ export default class LyricsFetcher {
   async fetchLrc(artist, title, duration, wanted = null) {
     let plainFallback = null;
     let wrongVersion = null;
+    let exactCandidate = null;
     const want = wanted || { title, artist, duration };
     if (duration) {
       const exact = await this.#fetchWithTimeout(
@@ -830,9 +866,22 @@ export default class LyricsFetcher {
           // [#FASE0-LRC] Exacto invalido o solo plano: no conformarse,
           // la busqueda puede traer la sincronizada de otra entrada.
           if (data.syncedLyrics) {
+            // [#LETRA-CONSENSO] El exacto por duracion puede ser la
+            // version duo sin invitado en metadata (El Amor: mismo
+            // album y duracion que la solo). No se acepta a ciegas:
+            // entra al ranking con las candidatas de busqueda y el
+            // consenso de primera linea decide. Si la busqueda
+            // falla, el exacto sigue siendo el respaldo.
             const repaired = repairLrc(data.syncedLyrics);
             if (repaired && validateLrc(repaired.text, duration).ok)
-              return { text: repaired.text, synced: true };
+              exactCandidate = {
+                title: data.trackName,
+                artist: data.artistName,
+                album: data.albumName,
+                duration: data.duration,
+                syncedText: data.syncedLyrics,
+                raw: data,
+              };
           }
           if (data.plainLyrics)
             plainFallback = { text: data.plainLyrics, synced: false };
@@ -848,19 +897,27 @@ export default class LyricsFetcher {
       { headers: { "User-Agent": "SpotifyDL-Enhancer/1.0" } },
       "lrclib",
     );
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      if (exactCandidate)
+        return { text: exactCandidate.syncedText, synced: true, candidate: exactCandidate };
+      throw new Error(`HTTP ${res.status}`);
+    }
 
     const results = await res.json();
     // [#LETRA-VERSION] Ordenar por version/duracion/album, no por
     // orden de la API: la primera con syncedLyrics podia ser el duo.
     const ranked = rankLyricsCandidates(
-      (Array.isArray(results) ? results : []).slice(0, 10).map((r) => ({
-        title: r.trackName,
-        artist: r.artistName,
-        album: r.albumName,
-        duration: r.duration,
-        raw: r,
-      })),
+      [
+        ...(exactCandidate ? [exactCandidate] : []),
+        ...(Array.isArray(results) ? results : []).slice(0, 20).map((r) => ({
+          title: r.trackName,
+          artist: r.artistName,
+          album: r.albumName,
+          duration: r.duration,
+          syncedText: r.syncedLyrics || null,
+          raw: r,
+        })),
+      ],
       want,
     );
     if (!wrongVersion && ranked.wrongVersion.length > 0)
