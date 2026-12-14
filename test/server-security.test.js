@@ -192,7 +192,6 @@ describe("allowlist de URLs de Spotify", () => {
       "https://open.spotify.com/playlist/abc-123!",
       "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M/extra",
       "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
-      "https://open.spotify.com/album/1A2GTWbDk8y0FZt5X0Zx1w",
       "https://open.spotify.com/artist/4q3ewBCX7sLwd24euuV69X",
     ]) {
       const { res } = await postJob(srv.base, bad);

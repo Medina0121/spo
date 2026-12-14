@@ -218,7 +218,7 @@ describe("runInQueue / trackEvent / artistsOf (Fase 5: A8)", () => {
   it("trackEvent construye el evento con defaults", () => {
     assert.deepEqual(trackEvent({ title: "T", artists: ["A"], status: "ok" }), {
       type: "track",
-      track: { title: "T", artists: ["A"], status: "ok", source: "unknown", lyrics: false, file: null, reason: null },
+      track: { title: "T", artists: ["A"], status: "ok", source: "unknown", lyrics: false, file: null, reason: null, coverUrl: null, progress: null },
     });
   });
 

@@ -169,12 +169,11 @@ describe("POST /api/jobs", () => {
     assert.equal(body.url, TRACK);
   });
 
-  it("400 si falta la URL, no es Spotify o es album/artist", async () => {
+  it("400 si falta la URL, no es Spotify o es artist (album sí se acepta)", async () => {
     for (const bad of [
       undefined,
       "",
       "https://example.com/no-spotify",
-      "https://open.spotify.com/album/1A2GTWbDk8y0FZt5X0Zx1w",
       "https://open.spotify.com/artist/4q3ewBCX7sLwd24euuV69X",
       "not-a-url",
     ]) {
@@ -206,6 +205,8 @@ describe("ciclo crear → SSE → reporte → ZIP", () => {
       lyrics: true,
       file: "Test Artist - Test Title.opus",
       reason: null,
+      coverUrl: null,
+      progress: 100,
     });
     assert.deepEqual(job.summary, {
       total: 1,

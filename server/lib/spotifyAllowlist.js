@@ -12,9 +12,8 @@
 //   `URL.hostname` es el host completo).
 // - Path exacto /<tipo>/<id> (nada de segmentos extra, nada de
 //   query/fragmento relevante: se ignoran al canonicalizar).
-// - Tipo playlist, track o album. La ruta de jobs solo admite
-//   playlist/track; album se parsea aquí pero la ruta lo rechaza
-//   con 400 (el motor no descarga álbumes sueltos por la web).
+// - Tipo playlist, track o album. La ruta de jobs admite los tres
+//   (playlist/album caen en subcarpeta con su nombre original).
 // - ID con charset seguro [A-Za-z0-9], longitud acotada (los IDs de
 //   Spotify son base62 de 22 caracteres; 8–64 deja margen sin
 //   aceptar basura).

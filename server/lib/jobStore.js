@@ -54,6 +54,17 @@ function normalizeTrack(track) {
     lyrics: Boolean(track.lyrics),
     file: track.file ?? null,
     reason: track.reason ? stripEmojis(track.reason) : null,
+    // [#SPLAY-PROGRESO] Portada Spotify y % real cuando se conoce
+    // (0 en espera, 100 lista, null indeterminado al descargar).
+    // coverUrl solo https: nunca se refleja una URL rara del motor.
+    coverUrl:
+      typeof track.coverUrl === "string" && track.coverUrl.startsWith("https://")
+        ? track.coverUrl
+        : null,
+    progress:
+      typeof track.progress === "number" && Number.isFinite(track.progress)
+        ? Math.min(100, Math.max(0, Math.round(track.progress)))
+        : null,
   };
 }
 
@@ -68,6 +79,21 @@ function mergeTrack(prev, next) {
   if (next.file == null && prev.file != null) merged.file = prev.file;
   if (next.reason == null && prev.reason != null) merged.reason = prev.reason;
   if (next.lyrics === false && prev.lyrics === true) merged.lyrics = true;
+  if (merged.coverUrl == null && prev.coverUrl != null) {
+    merged.coverUrl = prev.coverUrl;
+  }
+  // El estado nunca retrocede: un pending/downloading tardío (replay,
+  // fase que re-emite) no pisa una pista ya resuelta ok/failed.
+  const prevTerminal = prev.status === "ok" || prev.status === "failed";
+  const nextActive = merged.status === "pending" || merged.status === "downloading";
+  if (prevTerminal && nextActive) {
+    merged.status = prev.status;
+    merged.progress = prev.progress ?? merged.progress;
+  } else if (merged.progress == null && merged.status !== "downloading") {
+    // null solo es indeterminado al descargar; en el resto se conserva
+    // el último % conocido (p. ej. failed tras pending queda en 0).
+    merged.progress = prev.progress ?? null;
+  }
   return merged;
 }
 
@@ -151,6 +177,9 @@ export function createJobStore(dataDir) {
         tracks: [],
         summary: null,
         error: null,
+        // [#SPLAY-PROGRESO] { name, folder, kind } de la playlist/álbum
+        // cuando el motor la conoce; null en track suelto o al inicio.
+        collection: null,
         terminalLines: [],
       };
       fs.mkdirSync(dirFor(job.id), { recursive: true });
@@ -224,6 +253,24 @@ export function createJobStore(dataDir) {
       job.tracks = (tracks ?? []).map(normalizeTrack);
       persist(job);
       emit(id, { type: "tracks", data: { tracks: clone(job.tracks) } });
+    },
+
+    // [#SPLAY-PROGRESO] Colección del job (playlist/álbum): nombre
+    // original para mostrar y folder saneado = subcarpeta real en
+    // disco del job, para que el cliente importe a una carpeta con
+    // ese nombre. Strings saneados de emojis como el resto.
+    setCollection(id, collection) {
+      const job = jobs.get(id);
+      if (!job || !collection?.name) return;
+      job.collection = {
+        name: stripEmojis(String(collection.name)),
+        folder: stripEmojis(String(collection.folder ?? collection.name)),
+        kind: ["playlist", "album", "track"].includes(collection.kind)
+          ? collection.kind
+          : "playlist",
+      };
+      persist(job);
+      emit(id, { type: "collection", data: { collection: clone(job.collection) } });
     },
 
     setSummary(id, summary) {
