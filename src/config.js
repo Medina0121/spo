@@ -98,6 +98,11 @@ const DEFAULTS = {
     // TODAS las pistas. Ahorro medido: ~1:30-2 min por run cuando spotdl
     // no aporta nada (cae siempre a fallback interno de YouTube Music).
     use_spotdl_download: false,
+    // [#ENRIQUECIMIENTO-DEEZER] ISRC/género/compositor desde la API
+    // pública de Deezer (sin cuenta, solo lectura). Default ON: solo
+    // pistas a descargar con campos faltantes, match estricto y
+    // caché en disco; si falla, los tags quedan como hoy.
+    enrich_metadata_deezer: true,
   },
   deezer: {
     enabled: false,
@@ -503,6 +508,11 @@ export class Config {
     // [#FIX-IPV4] Normalizar flag booleano (mismo patrón que
     // use_spotdl_download). Solo true/"true"/1/"1" activan
     // --force-ipv4; cualquier otro valor lo desactiva.
+    const rawEnrich = this.#config.spotify.enrich_metadata_deezer;
+    this.#config.spotify.enrich_metadata_deezer = !(
+      rawEnrich === false || rawEnrich === "false" || rawEnrich === 0 || rawEnrich === "0"
+    );
+
     const rawF4 = this.#config.spotify.force_ipv4;
     this.#config.spotify.force_ipv4 =
       rawF4 === true || rawF4 === "true" || rawF4 === 1 || rawF4 === "1";

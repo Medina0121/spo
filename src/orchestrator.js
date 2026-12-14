@@ -50,6 +50,7 @@ import LyricsMissingCache, {
 // [#FIX-DEEZER-VERIFY] Verificación del reemplazo antes de borrar el original.
 import { verifyReplacementFile } from "./deezer/verifyReplacement.js";
 import { effectiveQuality } from "./deezer/scoring.js";
+import { enrichTracksWithDeezer } from "./deezer/enrichMetadata.js";
 
 // [#FASE5-C5] Sin config global mutable: antes `let config =
 // getConfig()` a nivel de módulo y run() lo reasignaba con el override,
@@ -1628,6 +1629,14 @@ async function buildPipeline(
     ttlMs: config.get("spotify.search_cache_ttl_ms", 7 * 24 * 3600 * 1000),
     maxEntries: 500,
   });
+  const enrichCache =
+    deps.enrichCache ??
+    new PersistentCache({
+      filePath: path.join(logDir, "deezer-enrich-cache.json"),
+      logger,
+      ttlMs: 365 * 24 * 3600 * 1000,
+      maxEntries: 2000,
+    });
   if (metadataCache.size > 0 || searchCache.size > 0) {
     logger.info(
       `💾 Cachés cargados: metadata=${metadataCache.size}, search=${searchCache.size}`,
@@ -1704,6 +1713,7 @@ async function buildPipeline(
       ["metaSyncHealth", metaSyncHealth],
       ["metadataCache", metadataCache],
       ["searchCache", searchCache],
+      ["enrichCache", enrichCache],
       ["knownFailedUrls", knownFailedUrls],
       ["lyricsStore", lyricsStore],
       ["lyricsMissingCache", lyricsMissingCache],
@@ -1776,6 +1786,7 @@ async function buildPipeline(
     lyricsMissingCache,
     metadataCache,
     searchCache,
+    enrichCache,
     persistStateStores,
     lyricsMap,
     coverMap,
@@ -1850,6 +1861,18 @@ async function executePhases(ctx) {
   const missingTracks = allTracks.filter(
     (t) => !audioFilesAfterUrl.some((f) => trackMatchesFile(t, f)),
   );
+  // [#ENRIQUECIMIENTO-DEEZER] Solo pistas a descargar en esta
+  // corrida y solo campos faltantes; nunca bloquea la descarga.
+  if (config.get("spotify.enrich_metadata_deezer", true)) {
+    await enrichTracksWithDeezer(missingTracks, {
+      cache: ctx.enrichCache ?? null,
+      logger,
+      signal,
+      concurrency: 2,
+    }).catch((err) =>
+      logger.debug(`  ℹ️ Enriquecimiento Deezer omitido: ${err.message}`),
+    );
+  }
   emit({ type: "phase", name: PHASES.SEARCH_FALLBACK.name });
   const { recoveredBySearch, stillNotFoundTracks, notFoundReasons } =
     await searchFallbackPhase(missingTracks, {
