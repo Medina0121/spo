@@ -20,7 +20,8 @@ const factoryOk = (counter) => ({ create: (args) => ({ run: async () => {
   fs.writeFileSync(tmp, JSON.stringify(urls.map((u) => ({ name: u, artists: ["X"], duration: 1 }))));
 } }) });
 // Embed trunca a 100 y trae token anónimo en su estado.
-const embed100 = () => `${Array.from({ length: 100 }, (_, i) => `spotify:track:${id(i + 1)}`).join(" ")} "accessToken":"tok-anon"`;
+const embed100 = () => `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({ props: { pageProps: { state: { data: { entity: { type: "playlist", name: "Todo" } } } } } })}</script> "accessToken":"tok-anon"`;
+const pfItem = (n) => ({ itemV2: { data: { uri: `spotify:track:${id(n)}`, name: `T${n}`, artists: { items: [{ profile: { name: "X" } }] }, albumOfTrack: { name: "A", artists: { items: [] }, coverArt: { sources: [] } }, trackDuration: { totalMilliseconds: 1000 } } } });
 
 describe("playlist >100 por chunks vía Pathfinder", () => {
   it("pagina el resto y procesa 155 en chunks de 25", async () => {
@@ -29,17 +30,17 @@ describe("playlist >100 por chunks vía Pathfinder", () => {
       if (String(url).includes("/embed/")) return { ok: true, text: async () => embed100() };
       const body = JSON.parse(opts.body);
       assert.equal(body.operationName, "fetchPlaylistContents");
-      assert.equal(body.variables.offset, 100);
+      assert.ok([0, 100].includes(body.variables.offset));
       assert.equal(opts.headers.Authorization, "Bearer tok-anon");
-      const items = Array.from({ length: 55 }, (_, i) => ({
-        itemV2: { data: { uri: `spotify:track:${id(101 + i)}` } },
-      }));
+      const items = body.variables.offset === 0
+        ? Array.from({ length: 100 }, (_, i) => pfItem(i + 1))
+        : Array.from({ length: 55 }, (_, i) => pfItem(101 + i));
       return { ok: true, json: async () => ({ data: { playlistV2: { content: { items, totalCount: 155, pagingInfo: { offset: 100, limit: 100 } } } } }) };
     };
     const meta = new SpotifyMetadata({ processFactory: factoryOk(counter), logger, diskCache: makeCache(), fetchFn, chunkSize: 25, attempts: 1, progressMs: 0 });
     const tracks = await meta.fetch("https://open.spotify.com/playlist/1dBmDDY4ntKwRrP1Cbf07C");
     assert.equal(tracks.length, 155);
-    assert.deepEqual(counter.sizes, [25, 25, 25, 25, 25, 25, 5]);
+    assert.equal(counter.calls, 0); // sin spotdl: Pathfinder mapea directo
   });
 
   it("si Pathfinder falla, cae a spotdl save completo, nunca parcial", async () => {
