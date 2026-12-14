@@ -17,6 +17,48 @@ function sourceType(url) {
   }
 }
 
+// Mapeo Pathfinder/embed → shape que ya consume el motor (el que
+// traía spotdl save). Verificado en vivo 2026-12-13 con Todo
+// (155 pistas, ~1.9 s embed+2 páginas): nombre, artistas, álbum
+// (nombre/artistas/fecha/portada), duración, disc/track number.
+// NO trae ISRC, géneros, compositor ni totales de disco/pistas:
+// quedan null/[] (tags opcionales; el retag los omite).
+const trackIdOf = (uri) => (uri ?? "").match(/^spotify:track:([A-Za-z0-9]{22})$/)?.[1] ?? null;
+const isoDate = (v) => (typeof v === "string" && v ? v.slice(0, 10) : null);
+const bestCover = (sources) => [...(sources ?? [])]
+  .filter((s) => s?.url)
+  .sort((a, b) => ((b.width ?? b.maxWidth) ?? 0) - ((a.width ?? a.maxWidth) ?? 0))[0]?.url ?? null;
+const mapPathfinderTrack = (data, listName) => {
+  const id = trackIdOf(data?.uri);
+  const artists = (data?.artists?.items ?? []).map((a) => a?.profile?.name).filter(Boolean);
+  const album = data?.albumOfTrack ?? {};
+  const albumArtists = (album.artists?.items ?? []).map((a) => a?.profile?.name).filter(Boolean);
+  const durationMs = data?.trackDuration?.totalMilliseconds;
+  if (!id || !data?.name || artists.length === 0 || !durationMs) return null;
+  return {
+    name: data.name,
+    artists,
+    artist: artists[0],
+    album_name: album.name ?? null,
+    album_artist: albumArtists.join(", ") || null,
+    duration: Math.round(durationMs / 1000),
+    url: `https://open.spotify.com/track/${id}`,
+    song_id: id,
+    list_name: listName ?? null,
+    date: isoDate(album.date?.isoString),
+    track_number: data.trackNumber ?? null,
+    tracks_count: null,
+    disc_number: data.discNumber ?? null,
+    disc_count: null,
+    isrc: null,
+    cover_url: bestCover(album.coverArt?.sources),
+    genres: [],
+    composer: null,
+    composers: [],
+    explicit: data.contentRating?.label === "EXPLICIT",
+  };
+};
+
 export default class SpotifyMetadata {
   #cache = new Map();
   // [#MEJORA-7] Cap del caché en RAM. 100 entradas es ~1 MB y cubre
@@ -187,6 +229,141 @@ export default class SpotifyMetadata {
     return ids;
   }
 
+  // Entidad + token anónimo desde la página embed pública.
+  async #embedEntity(type, id, signal) {
+    const timeout = AbortSignal.timeout(15000);
+    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const res = await this.#fetchFn(`https://open.spotify.com/embed/${type}/${id}`, { signal: combined });
+    if (!res.ok) throw new Error(`Embed HTTP ${res.status}`);
+    const html = await res.text();
+    const raw = html.match(/<script id="__NEXT_DATA__"[^>]*>(.*?)<\/script>/s)?.[1];
+    const entity = raw ? JSON.parse(raw)?.props?.pageProps?.state?.data?.entity : null;
+    const token = html.match(/"accessToken":"([^"]+)"/)?.[1] ?? null;
+    if (!entity) throw new Error("Embed sin entidad");
+    return { entity, token };
+  }
+
+  // Playlist sin spotdl: Pathfinder pagina TODOS los items con
+  // metadata completa; se mapea y se cachea por chunks de 25 como
+  // antes (reanudación: chunk cacheado no se re-mapea ni se pide).
+  async #fetchPlaylistPathfinder(url, cacheKey, signal, forceRefresh = false) {
+    const parts = new URL(url).pathname.split("/").filter(Boolean);
+    if (parts[0] !== "playlist" || !parts[1]) return null;
+    const { entity, token } = await this.#embedEntity("playlist", parts[1], signal);
+    if (!token) throw new Error("Embed sin token anónimo");
+    const listName = entity.name ?? entity.title ?? null;
+    const hash = "21ea11a6ac75a5f3e01fd365d29c18e0a4a8b7dc09f89bbb5d73910190c6acaf";
+    const items = [];
+    let offset = 0;
+    let total = null;
+    while (total === null || offset < total) {
+      const timeout = AbortSignal.timeout(20000);
+      const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      const res = await this.#fetchFn("https://api-partner.spotify.com/pathfinder/v1/query", {
+        method: "POST",
+        signal: combined,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          "app-platform": "WebPlayer",
+        },
+        body: JSON.stringify({
+          operationName: "fetchPlaylistContents",
+          variables: {
+            uri: `spotify:playlist:${parts[1]}`,
+            offset,
+            limit: 100,
+            enableWatchFeedEntrypoint: true,
+            includeEpisodeContentRatingsV2: true,
+          },
+          extensions: { persistedQuery: { version: 1, sha256Hash: hash } },
+        }),
+      });
+      if (!res.ok) throw new Error(`Pathfinder HTTP ${res.status}`);
+      const content = (await res.json())?.data?.playlistV2?.content;
+      if (!content || !Array.isArray(content.items)) throw new Error("Pathfinder sin contenido");
+      total = typeof content.totalCount === "number" ? content.totalCount : offset + content.items.length;
+      if (content.items.length === 0) break;
+      items.push(...content.items);
+      offset += content.items.length;
+      this.logger.info(`  📄 Playlist: ${Math.min(offset, total)}/${total} pista(s) listadas…`);
+    }
+    if (total !== null && offset < total) throw new Error("Pathfinder devolvió lista incompleta");
+    const mapped = [];
+    const seen = new Set();
+    for (const item of items) {
+      const track = mapPathfinderTrack(item?.itemV2?.data, listName);
+      if (!track) continue; // episodio/local sin metadata de pista
+      if (seen.has(track.song_id)) continue;
+      seen.add(track.song_id);
+      mapped.push(track);
+    }
+    if (mapped.length === 0) throw new Error("Pathfinder sin pistas mapeables");
+    if (mapped.length < items.length) {
+      this.logger.warn(`  ⚠️ ${items.length - mapped.length} item(s) sin metadata de pista (episodio/local/duplicado) omitidos de ${total}.`);
+    }
+    const chunks = [];
+    for (let i = 0; i < mapped.length; i += this.chunkSize) chunks.push(mapped.slice(i, i + this.chunkSize));
+    this.logger.info(`  📦 Metadata sin spotdl: ${mapped.length} pista(s) en ${chunks.length} bloque(s) de ${this.chunkSize}.`);
+    const tracks = [];
+    for (let i = 0; i < chunks.length; i++) {
+      const chunkKey = `${cacheKey}::chunk::${crypto.createHash("sha1").update(chunks[i].map((t) => t.song_id).join(",")).digest("hex")}`;
+      const cached = forceRefresh ? null : this.#diskCache?.get(chunkKey, { maxAgeMs: this.volatileTtlMs });
+      if (cached) {
+        this.logger.info(`  💾 Chunk ${i + 1}/${chunks.length} desde caché (${cached.length} pista(s)).`);
+        tracks.push(...cached);
+        continue;
+      }
+      this.#diskCache?.set(chunkKey, chunks[i], { ttlMs: this.volatileTtlMs });
+      this.#diskCache?.save?.();
+      this.logger.info(`  ✔ Chunk ${i + 1}/${chunks.length}: ${chunks[i].length} pista(s) (${tracks.length + chunks[i].length}/${mapped.length}).`);
+      tracks.push(...chunks[i]);
+    }
+    return tracks;
+  }
+
+  // Álbum/track desde la entidad embed (sin spotdl). Álbum con 100
+  // pistas puede estar truncado: null y fallback, nunca parcial.
+  async #fetchEmbedEntity(url, signal) {
+    const parts = new URL(url).pathname.split("/").filter(Boolean);
+    if (!["album", "track"].includes(parts[0]) || !parts[1]) return null;
+    const { entity } = await this.#embedEntity(parts[0], parts[1], signal);
+    if (parts[0] === "track") {
+      const artists = (entity.artists ?? []).map((a) => a?.name).filter(Boolean);
+      if (!entity.title || artists.length === 0 || !entity.duration) throw new Error("Embed track incompleto");
+      return [{
+        name: entity.title, artists, artist: artists[0],
+        album_name: null, album_artist: null,
+        duration: Math.round(entity.duration / 1000),
+        url: `https://open.spotify.com/track/${parts[1]}`, song_id: parts[1],
+        list_name: null, date: isoDate(entity.releaseDate?.isoString),
+        track_number: null, tracks_count: null, disc_number: null, disc_count: null,
+        isrc: null, cover_url: bestCover(entity.visualIdentity?.image),
+        genres: [], composer: null, composers: [], explicit: !!entity.isExplicit,
+      }];
+    }
+    const list = entity.trackList ?? [];
+    if (list.length === 0 || list.length >= 100) return null;
+    return list.map((t, i) => {
+      const id = trackIdOf(t.uri);
+      const artists = (t.subtitle ?? "").split(/,\s*/).map((s) => s.trim()).filter(Boolean);
+      if (!id || !t.title || artists.length === 0 || !t.duration) throw new Error("Embed álbum incompleto");
+      return {
+        name: t.title, artists, artist: artists[0],
+        album_name: entity.name ?? entity.title ?? null,
+        album_artist: entity.subtitle ?? null,
+        duration: Math.round(t.duration / 1000),
+        url: `https://open.spotify.com/track/${id}`, song_id: id,
+        list_name: entity.name ?? entity.title ?? null,
+        date: isoDate(entity.releaseDate?.isoString),
+        track_number: i + 1, tracks_count: list.length,
+        disc_number: 1, disc_count: null, isrc: null,
+        cover_url: bestCover(entity.coverArt?.sources ?? entity.visualIdentity?.image),
+        genres: [], composer: null, composers: [], explicit: !!t.isExplicit,
+      };
+    });
+  }
+
   async #fetchChunked(url, cacheKey, signal, forceRefresh = false) {
     const ids = await this.#embedTrackIds(url, signal);
     if (!ids) return null;
@@ -234,7 +411,19 @@ export default class SpotifyMetadata {
       }
     }
     this.logger.info(`  ⏳ Leyendo metadata de Spotify: ${url}`);
-    const result = ((type === "playlist" || type === "album")
+    // Primera opción sin spotdl (Pathfinder/embed): spotdl save con
+    // credenciales compartidas se rate-limita y cuelga minutos por
+    // chunk de 25 (Termux 2026-12-13). spotdl queda SOLO fallback.
+    let result = null;
+    try {
+      if (type === "playlist") result = await this.#fetchPlaylistPathfinder(url, cacheKey, signal, forceRefresh);
+      else if (type === "album" || type === "track") result = await this.#fetchEmbedEntity(url, signal);
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      this.logger.warn(`  ⚠️ Metadata sin spotdl falló (${err.message}); fallback a spotdl save.`);
+      result = null;
+    }
+    result ??= ((type === "playlist" || type === "album")
       ? await this.#fetchChunked(url, cacheKey, signal, forceRefresh)
       : null) ?? await this.#runSpotdlSave([url], signal, url);
     this.#setCache(cacheKey, result);

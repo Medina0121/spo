@@ -6,7 +6,7 @@ CLI en Node.js para descargar música desde Spotify: la pista **correcta**, en l
 
 ## Cómo funciona
 
-1. Lee la metadata con `spotdl save` (artista, título, duración de cada pista).
+1. Lee la metadata sin spotdl: playlist vía Pathfinder con el token anónimo del embed público, álbum/track desde la entidad embed (artista, título, álbum, duración, portada, fecha, track/disco). `spotdl save` queda solo como fallback si esa ruta falla, porque con credenciales compartidas se rate-limita y cuelga minutos por bloque.
 2. Descarga el audio: por defecto con `yt-dlp` buscando en YouTube (spotdl download está deshabilitado por defecto, ver `spotify.use_spotdl_download`).
 3. Si la pista no se encuentra, la busca con scoring estricto (ver "La pista correcta").
 4. Opcionalmente, mejora la calidad con Deezer (**deshabilitado por defecto**).
@@ -381,7 +381,7 @@ Un `skipped` no es un fallo: estos tests se saltan solos cuando el entorno no ti
 ## Archivos de estado (en `paths.log`)
 
 - `last-run.json`: reporte del último run.
-- `metadata-cache.json` / `search-cache.json`: cachés persistentes (24 h / 7 días). Playlist/artist se cachean solo 30 min (cambian; `--refresh` lo salta). La metadata de playlist/álbum se lee por chunks de 25 pistas: la página embed pública trae hasta 100 IDs y, en playlists más grandes, el resto se pagina con el token anónimo del propio embed (ruta no oficial; si falla se lee la lista entera con spotdl, nunca una parcial silenciosa): cada chunk se cachea al terminar, un fallo/timeout reanuda desde el último bloque completo, con progreso en log, timeout de 5 min por intento y un reintento.
+- `metadata-cache.json` / `search-cache.json`: cachés persistentes (24 h / 7 días). Playlist/artist se cachean solo 30 min (cambian; `--refresh` lo salta). La metadata de playlist se pagina completa con el token anónimo del embed (ruta no oficial, el hash de la query rota de vez en cuando; si falla, fallback a spotdl, nunca una parcial silenciosa) y se cachea por chunks de 25 pistas: cada chunk se guarda al terminar y un fallo reanuda desde el último bloque completo, con progreso en log. Esa ruta no trae ISRC, géneros ni compositor: quedan vacíos en los tags.
 - `known-failed-urls.json`: URLs irreparables. Los fallos permanentes bloquean 30 días; los transitorios (p. ej. `age-restricted` por cookies expiradas) solo 1 día.
 - `meta-sync-failures.json`: salud de `spotdl meta`. Con el sync apagado queda en `{"failures": 0}` (archivo base al arrancar, no un error).
 - `lyrics-providers.json`: qué proveedor dio cada `.lrc`.
