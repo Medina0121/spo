@@ -41,7 +41,7 @@ export default class PersistentCache {
       let expiradas = 0;
       for (const [k, v] of Object.entries(raw.entries ?? {})) {
         const savedAt = v?.savedAt ? new Date(v.savedAt).getTime() : 0;
-        if (now - savedAt > this.#ttlMs) {
+        if (now - savedAt > (v?.ttlMs ?? this.#ttlMs)) {
           expiradas++;
           continue;
         }
@@ -59,11 +59,12 @@ export default class PersistentCache {
     }
   }
 
-  get(key) {
+  get(key, { maxAgeMs = null } = {}) {
     const entry = this.#entries.get(key);
     if (!entry) return null;
     const savedAt = entry?.savedAt ? new Date(entry.savedAt).getTime() : 0;
-    if (Date.now() - savedAt > this.#ttlMs) {
+    const ttlMs = Math.min(entry?.ttlMs ?? this.#ttlMs, maxAgeMs ?? Infinity);
+    if (Date.now() - savedAt > ttlMs) {
       this.#entries.delete(key);
       this.#dirty = true;
       return null;
@@ -71,10 +72,11 @@ export default class PersistentCache {
     return entry.value;
   }
 
-  set(key, value) {
+  set(key, value, { ttlMs = null } = {}) {
     this.#entries.set(key, {
       value,
       savedAt: new Date().toISOString(),
+      ...(ttlMs ? { ttlMs } : {}),
     });
     this.#dirty = true;
   }

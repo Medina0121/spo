@@ -74,50 +74,49 @@ describe("SpotifyMetadata: disco-caché por tipo de recurso (Fase 7)", () => {
   it("track: segunda instancia usa disco-caché (spotdl no se vuelve a llamar)", async () => {
     const diskCache = makeFakeDiskCache();
     const factory = makeFakeProcessFactory(makeTracks());
-    const a = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache });
+    const a = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache, fetchFn: async () => ({ ok: false, text: async () => "" }), progressMs: 0 });
     const tracks = await a.fetch(TRACK_URL);
     assert.equal(tracks.length, 2);
     assert.equal(factory.calls(), 1);
     assert.equal(diskCache.size, 1);
-    const b = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache });
+    const b = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache, fetchFn: async () => ({ ok: false, text: async () => "" }), progressMs: 0 });
     const again = await b.fetch(TRACK_URL);
     assert.equal(again.length, 2);
     assert.equal(factory.calls(), 1);
   });
 
-  it("playlist: segunda instancia NO usa disco-caché (siempre fresca)", async () => {
+  it("playlist: segunda instancia usa disco-caché corta (30 min)", async () => {
     const diskCache = makeFakeDiskCache();
     const factory = makeFakeProcessFactory(makeTracks());
-    const a = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache });
+    const a = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache, fetchFn: async () => ({ ok: false, text: async () => "" }), progressMs: 0 });
     await a.fetch(PLAYLIST_URL);
     assert.equal(factory.calls(), 1);
-    assert.equal(diskCache.size, 0);
-    const b = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache });
+    assert.equal(diskCache.size, 1);
+    const b = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache, fetchFn: async () => ({ ok: false, text: async () => "" }), progressMs: 0 });
     await b.fetch(PLAYLIST_URL);
-    assert.equal(factory.calls(), 2);
-    assert.equal(diskCache.size, 0);
+    assert.equal(factory.calls(), 1);
   });
 
-  it("artist: igual que playlist (sin disco-caché)", async () => {
+  it("artist: igual que playlist (disco-caché corta)", async () => {
     const diskCache = makeFakeDiskCache();
     const factory = makeFakeProcessFactory(makeTracks());
-    const a = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache });
+    const a = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache, fetchFn: async () => ({ ok: false, text: async () => "" }), progressMs: 0 });
     await a.fetch(ARTIST_URL);
     assert.equal(factory.calls(), 1);
-    assert.equal(diskCache.size, 0);
-    const b = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache });
+    assert.equal(diskCache.size, 1);
+    const b = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache, fetchFn: async () => ({ ok: false, text: async () => "" }), progressMs: 0 });
     await b.fetch(ARTIST_URL);
-    assert.equal(factory.calls(), 2);
+    assert.equal(factory.calls(), 1);
   });
 
   it("álbum: sí usa disco-caché (como track)", async () => {
     const diskCache = makeFakeDiskCache();
     const factory = makeFakeProcessFactory(makeTracks());
-    const a = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache });
+    const a = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache, fetchFn: async () => ({ ok: false, text: async () => "" }), progressMs: 0 });
     await a.fetch(ALBUM_URL);
     assert.equal(factory.calls(), 1);
     assert.equal(diskCache.size, 1);
-    const b = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache });
+    const b = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache, fetchFn: async () => ({ ok: false, text: async () => "" }), progressMs: 0 });
     await b.fetch(ALBUM_URL);
     assert.equal(factory.calls(), 1);
   });
@@ -125,7 +124,7 @@ describe("SpotifyMetadata: disco-caché por tipo de recurso (Fase 7)", () => {
   it("playlist en el mismo run sí usa RAM-caché (una sola llamada a spotdl)", async () => {
     const diskCache = makeFakeDiskCache();
     const factory = makeFakeProcessFactory(makeTracks());
-    const a = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache });
+    const a = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache, fetchFn: async () => ({ ok: false, text: async () => "" }), progressMs: 0 });
     await a.fetch(PLAYLIST_URL);
     await a.fetch(PLAYLIST_URL);
     assert.equal(factory.calls(), 1);
@@ -134,12 +133,12 @@ describe("SpotifyMetadata: disco-caché por tipo de recurso (Fase 7)", () => {
   it("forceRefresh en track: salta RAM y disco (spotdl se llama de nuevo)", async () => {
     const diskCache = makeFakeDiskCache();
     const factory = makeFakeProcessFactory(makeTracks());
-    const a = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache });
+    const a = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache, fetchFn: async () => ({ ok: false, text: async () => "" }), progressMs: 0 });
     await a.fetch(TRACK_URL);
     assert.equal(factory.calls(), 1);
     await a.fetch(TRACK_URL, null, { forceRefresh: true });
     assert.equal(factory.calls(), 2);
-    const b = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache });
+    const b = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache, fetchFn: async () => ({ ok: false, text: async () => "" }), progressMs: 0 });
     await b.fetch(TRACK_URL, null, { forceRefresh: true });
     assert.equal(factory.calls(), 3);
   });
@@ -147,10 +146,10 @@ describe("SpotifyMetadata: disco-caché por tipo de recurso (Fase 7)", () => {
   it("URL no clasificable: comportamiento anterior (usa disco-caché)", async () => {
     const diskCache = makeFakeDiskCache();
     const factory = makeFakeProcessFactory(makeTracks());
-    const a = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache });
+    const a = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache, fetchFn: async () => ({ ok: false, text: async () => "" }), progressMs: 0 });
     await a.fetch("not-a-url");
     assert.equal(factory.calls(), 1);
-    const b = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache });
+    const b = new SpotifyMetadata({ processFactory: factory, logger: silentLogger, diskCache, fetchFn: async () => ({ ok: false, text: async () => "" }), progressMs: 0 });
     await b.fetch("not-a-url");
     assert.equal(factory.calls(), 1);
   });
