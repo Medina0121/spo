@@ -9,8 +9,9 @@
 //   GET    /api/jobs/:id/files/:name  → archivo individual
 //
 // Decisiones:
-// - Solo se aceptan URLs de playlist o track de Spotify (album/artist
-//   → 400): son los dos tipos que el motor descarga. La URL pasa por
+// - Solo se aceptan URLs de playlist, album o track de Spotify
+//   (artist → 400): son los tipos que el motor descarga; playlist y
+//   album caen en subcarpeta con su nombre (job.collection). La URL pasa por
 //   el allowlist estricto de server/lib/spotifyAllowlist.js (hosts y
 //   charset de ID acotados), no por el parser permisivo del CLI.
 // - El `:id` de las rutas es un UUID v4 (lo que genera jobStore con
@@ -76,6 +77,8 @@ function jobDetailView(job) {
     tracks: job.tracks ?? [],
     summary: job.summary ?? null,
     error: job.error ?? null,
+    // [#SPLAY-PROGRESO] { name, folder, kind } | null (track suelto).
+    collection: job.collection ?? null,
   };
 }
 
@@ -118,9 +121,9 @@ export function createJobsRouter({ jobStore, runner }) {
     let canonical;
     try {
       const parsed = parseAllowedSpotifyUrl(url.trim());
-      if (parsed.type !== "playlist" && parsed.type !== "track") {
+      if (!["playlist", "album", "track"].includes(parsed.type)) {
         return res.status(400).json({
-          error: `Solo se aceptan playlists y tracks de Spotify (recibido: ${parsed.type}).`,
+          error: `Solo se aceptan playlists, álbumes y tracks de Spotify (recibido: ${parsed.type}).`,
         });
       }
       canonical = parsed.canonical;
@@ -201,14 +204,27 @@ export function createJobsRouter({ jobStore, runner }) {
       }
     });
     archive.pipe(res);
-    for (const entry of entries) {
-      if (!entry.isFile()) continue;
-      if (!SERVABLE_EXTS.has(path.extname(entry.name).toLowerCase())) continue;
-      // El nombre en disco viene del motor, pero una entrada del ZIP
-      // con separadores o caracteres de control sería un vector de
-      // path traversal al descomprimir: se sanea el nombre visible.
-      archive.file(path.join(jobDir, entry.name), {
-        name: sanitizeFileName(entry.name),
+    // [#SPLAY-PROGRESO] Recursivo: playlist/álbum viven en subcarpeta
+    // con su nombre dentro del job; antes el ZIP solo incluía el
+    // nivel raíz y esas pistas quedaban fuera. Cada segmento del
+    // nombre visible se sanea (sin traversal al descomprimir).
+    const servable = [];
+    const walk = (dir, prefix) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) walk(path.join(dir, entry.name), rel);
+        else if (
+          entry.isFile() &&
+          SERVABLE_EXTS.has(path.extname(entry.name).toLowerCase())
+        ) {
+          servable.push(rel);
+        }
+      }
+    };
+    walk(jobDir, "");
+    for (const rel of servable) {
+      archive.file(path.join(jobDir, rel), {
+        name: rel.split("/").map((seg) => sanitizeFileName(seg)).join("/"),
       });
     }
     const report = {
@@ -221,6 +237,7 @@ export function createJobsRouter({ jobStore, runner }) {
       summary: job.summary ?? null,
       tracks: job.tracks ?? [],
       error: job.error ?? null,
+      collection: job.collection ?? null,
     };
     archive.append(JSON.stringify(report, null, 2), { name: "report.json" });
     await archive.finalize();
@@ -235,20 +252,27 @@ export function createJobsRouter({ jobStore, runner }) {
         status: job.status,
       });
     }
+    // [#SPLAY-PROGRESO] `name` puede ser ruta relativa con subcarpeta
+    // ("Mi Playlist/Artista - Título.opus", llega %2F-codificada):
+    // playlist/álbum viven ahí y antes files/ los rechazaba (404 al
+    // importar). Segmentos validados uno a uno + resolve dentro del
+    // job: sin "..", sin absolutos, sin backslash, solo audio/.lrc.
     const name = req.params.name;
     const ext = path.extname(name ?? "").toLowerCase();
+    const segments = typeof name === "string" ? name.split("/") : [];
     if (
       !name ||
-      name.includes("/") ||
       name.includes("\\") ||
-      name === "." ||
-      name === ".." ||
+      name.includes("\0") ||
+      segments.length === 0 ||
+      segments.length > 3 ||
+      segments.some((seg) => !seg || seg === "." || seg === "..") ||
       !SERVABLE_EXTS.has(ext)
     ) {
       return res.status(404).json({ error: "Archivo no encontrado." });
     }
     const jobDir = jobStore.dirFor(job.id);
-    const full = path.resolve(jobDir, name);
+    const full = path.resolve(jobDir, ...segments);
     if (!full.startsWith(jobDir + path.sep)) {
       return res.status(400).json({ error: "Nombre de archivo inválido." });
     }

@@ -31,6 +31,10 @@ export function attachJobStream(req, res, jobStore, job) {
   for (const track of job.tracks ?? []) {
     sendSse(res, "track", { track });
   }
+  // [#SPLAY-PROGRESO] Colección ya conocida al conectar tarde.
+  if (job.collection) {
+    sendSse(res, "collection", { collection: job.collection });
+  }
   sendSse(res, "status", {
     status: job.status,
     summary: job.summary ?? null,

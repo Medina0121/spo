@@ -110,10 +110,14 @@ export function artistsOf(track) {
 // antes cada fase armaba el objeto a mano (4 sitios con fallbacks
 // distintos). La fuente real la registra el emit wrapper de run()
 // (trackSources); aquí solo se construye el evento.
-export function trackEvent({ title, artists, status, source = "unknown", lyrics = false, file = null, reason = null }) {
+export function trackEvent({ title, artists, status, source = "unknown", lyrics = false, file = null, reason = null, coverUrl = null, progress = null }) {
   return {
     type: "track",
-    track: { title, artists, status, source, lyrics, file, reason },
+    // [#SPLAY-PROGRESO] coverUrl (portada Spotify) y progress (% real
+    // cuando se conoce: 0 en espera, 100 lista; null = indeterminado,
+    // p. ej. descargando: yt-dlp corre con --no-progress y su stdout
+    // se captura, no se streamea, asi que no hay % honesto por pista).
+    track: { title, artists, status, source, lyrics, file, reason, coverUrl, progress },
   };
 }
 
@@ -333,6 +337,31 @@ async function downloadPhase(
       const runDestination = collectionFolder(destination, collectionName);
       if (runDestination !== destination) ensureDir(runDestination);
 
+      // [#SPLAY-PROGRESO] Lista completa en espera + coleccion apenas
+      // se conoce la metadata: la UI (S!Play/web) pinta todas las
+      // pistas desde el inicio en vez de descubrirlas al terminar.
+      // folder = nombre de subcarpeta real en disco (saneado), name =
+      // nombre original de la playlist/album para mostrar.
+      if (collectionName) {
+        emit({
+          type: "collection",
+          collection: {
+            name: collectionName,
+            folder: sanitizeCollectionName(collectionName, "Sin nombre"),
+            kind: spotify.type,
+          },
+        });
+      }
+      for (const t of metadataTracks) {
+        emit(trackEvent({
+          title: t.name,
+          artists: artistsOf(t),
+          status: "pending",
+          coverUrl: t.cover_url ?? null,
+          progress: 0,
+        }));
+      }
+
       // [#NEW-SPOTDL-SKIP] Camino rápido: no invocamos spotdl download.
       // Devolvemos la forma esperada por summarizeResults (source +
       // metadataTracks + stats) para no romper fases posteriores.
@@ -356,6 +385,18 @@ async function downloadPhase(
         };
       }
 
+      // [#SPLAY-PROGRESO] spotdl descarga en bloque sin progreso por
+      // pista: todas pasan a downloading (indeterminado) y el reporte
+      // final las resuelve a ok/failed.
+      for (const t of metadataTracks) {
+        emit(trackEvent({
+          title: t.name,
+          artists: artistsOf(t),
+          status: "downloading",
+          coverUrl: t.cover_url ?? null,
+          progress: null,
+        }));
+      }
       try {
         const result = await downloader.download(source, runDestination, signal);
         return { ...result, source, metadataTracks, metadataOk, collectionName };
@@ -718,6 +759,8 @@ async function urlFallbackPhase(
             status: "ok",
             lyrics: Boolean(attachResult?.provider),
             file: path.basename(finalFile),
+            coverUrl: matchedTrack.cover_url ?? null,
+            progress: 100,
           }));
         }
       }
@@ -785,6 +828,16 @@ async function searchFallbackPhase(
         ? track.artists.join(", ")
         : track.artist || "Unknown";
       const fullName = `${artists} - ${track.name}`;
+
+      // [#SPLAY-PROGRESO] La pista entra a descarga de verdad (la cola
+      // ya la tomo): pending -> downloading. Sin %: ver trackEvent.
+      emit(trackEvent({
+        title: track.name,
+        artists: artistsOf(track),
+        status: "downloading",
+        coverUrl: track.cover_url ?? null,
+        progress: null,
+      }));
 
       try {
         // [#FIX-MULTIARTIST] Pasamos también el array completo de artists
@@ -879,6 +932,8 @@ async function searchFallbackPhase(
         source: sourceFromAuthority(r.value.authority),
         lyrics: lyricsOk,
         file: r.value.file ? path.basename(r.value.file) : null,
+        coverUrl: st?.cover_url ?? null,
+        progress: 100,
       }));
     } else {
       const name = r.value?.fullName ?? trackDisplayName(missingTracks[i]);
@@ -898,6 +953,8 @@ async function searchFallbackPhase(
         lyrics: false,
         file: null,
         reason: reason || "sin match aceptable",
+        coverUrl: ft?.cover_url ?? null,
+        progress: null,
       }));
     }
   }
@@ -1386,7 +1443,10 @@ function buildLyricsSnapshot(destination, lyricsMap, lyricsStore) {
 // run: si lanza, se traga el error. Formas de evento:
 //   { type: 'line', text, level } — línea de terminal (mismo texto que
 //                                   el CLI loguea)
-//   { type: 'track', track }      — resultado por pista
+//   { type: 'track', track }      — pista: pending/downloading/ok/failed
+//                                   con coverUrl y progress (0/100/null)
+//   { type: 'collection', collection } — { name, folder, kind } de la
+//                                   playlist/album apenas se conoce
 //   { type: 'phase', name }       — cambio de fase
 //   { type: 'summary', summary }  — resumen final
 // `sourceFromAuthority` traduce la autoridad del uploader (0-3) a la
@@ -2107,6 +2167,8 @@ function finalize(ctx, outcome) {
       // no hay ninguna, el runner pone "sin archivo".
       lyrics: file ? Boolean(lyricsSnapshot.snapshot[file]) : false,
       file,
+      coverUrl: t.cover_url ?? null,
+      progress: ok ? 100 : null,
     }));
   }
   const official = [...trackSources.values()].filter(

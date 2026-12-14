@@ -32,7 +32,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Config, deepMerge } from "../../src/config.js";
-import { listAudioFiles } from "../../src/utils/files.js";
+import { listAudioFiles, sanitizeCollectionName } from "../../src/utils/files.js";
 import { trackMatchesFile } from "../../src/spotify/YtDlpFallback.js";
 import { killAllChildren } from "../../src/utils/Process.js";
 import { checkProxyHealth } from "../../src/utils/proxyHealth.js";
@@ -130,7 +130,7 @@ export function buildJobReport(jobDir, progressTracks = []) {
       const key = trackKey(t.name, artists);
       if (seen.has(key)) continue;
       seen.add(key);
-      metaTracks.push({ name: t.name, artists });
+      metaTracks.push({ name: t.name, artists, coverUrl: t.cover_url ?? null });
     }
   }
 
@@ -148,6 +148,10 @@ export function buildJobReport(jobDir, progressTracks = []) {
       file,
       // Si el progreso ya explicó el fallo, se conserva esa razón.
       reason: file ? null : (prev?.reason ?? "sin archivo"),
+      // [#SPLAY-PROGRESO] Portada del progreso en vivo; el reporte en
+      // disco no la guarda. % final: 100 si hay archivo, null si no.
+      coverUrl: prev?.coverUrl ?? t.coverUrl ?? null,
+      progress: file ? 100 : null,
     });
   }
   // Pistas que solo existen en progreso (engine sin last-run.json, o
@@ -163,6 +167,8 @@ export function buildJobReport(jobDir, progressTracks = []) {
       lyrics: Boolean(t.lyrics),
       file: t.file ?? null,
       reason: t.reason ?? null,
+      coverUrl: t.coverUrl ?? null,
+      progress: t.progress ?? null,
     });
   }
 
@@ -175,7 +181,20 @@ export function buildJobReport(jobDir, progressTracks = []) {
     reuploads: tracks.filter((t) => t.source === "reupload").length,
   });
 
-  return { tracks, summary, report };
+  // [#SPLAY-PROGRESO] Colección desde el reporte (respaldo si el
+  // evento en vivo se perdió): nombre original + carpeta saneada
+  // real en disco + tipo desde la URL fuente del perJob.
+  const reportJob = (report?.perJob ?? []).find((j) => j.collectionName);
+  const kindMatch = /\/(playlist|album|track)\//.exec(reportJob?.source ?? "");
+  const collection = reportJob
+    ? {
+        name: reportJob.collectionName,
+        folder: sanitizeCollectionName(reportJob.collectionName, "Sin nombre"),
+        kind: kindMatch?.[1] ?? "playlist",
+      }
+    : null;
+
+  return { tracks, summary, report, collection };
 }
 
 // Engine real: prepara la config del job y llama al orquestador.
@@ -293,6 +312,9 @@ export function createRunner({ jobStore, engine = realEngine } = {}) {
         case "track":
           if (event.track) jobStore.upsertTrack(id, event.track);
           break;
+        case "collection":
+          if (event.collection) jobStore.setCollection(id, event.collection);
+          break;
         case "phase":
           jobStore.appendLine(id, `── ${event.name} ──`, "info");
           break;
@@ -321,8 +343,9 @@ export function createRunner({ jobStore, engine = realEngine } = {}) {
     // manda sobre el progreso parcial: si el engine escribió el
     // reporte, las pistas y el resumen salen de ahí.
     const current = jobStore.get(id);
-    const { tracks, summary } = buildJobReport(jobDir, current?.tracks ?? []);
+    const { tracks, summary, collection } = buildJobReport(jobDir, current?.tracks ?? []);
     if (tracks.length > 0) jobStore.replaceTracks(id, tracks);
+    if (collection && !current?.collection) jobStore.setCollection(id, collection);
 
     let status;
     let error = null;
