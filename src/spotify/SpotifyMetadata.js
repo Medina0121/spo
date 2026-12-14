@@ -29,11 +29,28 @@ export default class SpotifyMetadata {
   // [#PUBLICA-NOMBRE] Fetch inyectable (tests): por defecto node-fetch.
   #fetchFn;
 
-  constructor({ processFactory, logger, diskCache = null, fetchFn = null }) {
+  constructor({
+    processFactory,
+    logger,
+    diskCache = null,
+    fetchFn = null,
+    // Chunk de 25 pistas: acota cada spotdl save (timeout/reintento
+    // por bloque) sin multiplicar procesos en playlists chicas.
+    chunkSize = 25,
+    timeoutMs = 5 * 60_000,
+    attempts = 2,
+    progressMs = 30_000,
+    volatileTtlMs = 30 * 60_000,
+  }) {
     this.processFactory = processFactory;
     this.logger = logger;
     this.#diskCache = diskCache;
     this.#fetchFn = fetchFn ?? fetch;
+    this.chunkSize = Math.max(1, chunkSize);
+    this.timeoutMs = timeoutMs;
+    this.attempts = Math.max(1, attempts);
+    this.progressMs = progressMs;
+    this.volatileTtlMs = volatileTtlMs;
   }
 
   #setCache(url, value) {
@@ -58,81 +75,120 @@ export default class SpotifyMetadata {
     }
   }
 
+  async #runSpotdlSave(urls, signal, label) {
+    let lastError = null;
+    for (let attempt = 1; attempt <= this.attempts; attempt++) {
+      const tmpFile = path.join(os.tmpdir(), `spotify-meta-${crypto.randomUUID()}.spotdl`);
+      const startedAt = Date.now();
+      const progress = this.progressMs > 0 ? setInterval(() => {
+        this.logger.info(`  ⏳ Leyendo metadata (${label}): ${Math.round((Date.now() - startedAt) / 1000)}s, intento ${attempt}/${this.attempts}…`);
+      }, this.progressMs) : null;
+      progress?.unref?.();
+      try {
+        const proc = this.processFactory.create(["save", ...urls, "--save-file", tmpFile, "--log-level", "ERROR"]);
+        await proc.run({ timeoutMs: this.timeoutMs, signal });
+        if (!fs.existsSync(tmpFile)) throw new AppError("SpotDL no generó metadatos.", "METADATA_MISSING");
+        const data = JSON.parse(fs.readFileSync(tmpFile, "utf8"));
+        return Array.isArray(data) ? data : [data];
+      } catch (err) {
+        lastError = err;
+        if (signal?.aborted || attempt >= this.attempts) break;
+        this.logger.warn(`  ⚠️ Metadata (${label}) falló en intento ${attempt}/${this.attempts}: ${err.message}. Reintentando…`);
+      } finally {
+        if (progress) clearInterval(progress);
+        fs.rmSync(tmpFile, { force: true });
+      }
+    }
+    throw new AppError(
+      `No se pudo leer metadata (${label}) tras ${this.attempts} intento(s), timeout ${Math.round(this.timeoutMs / 1000)}s por intento: ${lastError?.message ?? "error desconocido"}. Puede ser rate-limit de Spotify; espera unos minutos y reintenta (lo ya cacheado se reutiliza).`,
+      "METADATA_TIMEOUT",
+    );
+  }
+
+  // IDs desde la página embed pública (sin auth). El embed trunca a
+  // 100 pistas: si devuelve 100 puede haber más y NO se usa por
+  // chunks (sería una lista parcial silenciosa); se cae a spotdl save
+  // de la playlist completa. Con <100 la lista está completa.
+  async #embedTrackIds(url, signal) {
+    try {
+      const u = new URL(url);
+      const parts = u.pathname.split("/").filter(Boolean);
+      if (!["playlist", "album"].includes(parts[0]) || !parts[1]) return null;
+      const endpoint = `https://open.spotify.com/embed/${parts[0]}/${parts[1]}`;
+      const timeout = AbortSignal.timeout(15000);
+      const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      const res = await this.#fetchFn(endpoint, { signal: combined });
+      if (!res.ok) return null;
+      const html = await res.text();
+      const ids = [];
+      const seen = new Set();
+      for (const m of html.matchAll(/(?:spotify:track:|\/track\/)([A-Za-z0-9]{22})/g)) {
+        if (!seen.has(m[1])) { seen.add(m[1]); ids.push(m[1]); }
+      }
+      return ids.length > 0 && ids.length < 100 ? ids : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async #fetchChunked(url, cacheKey, signal, forceRefresh = false) {
+    const ids = await this.#embedTrackIds(url, signal);
+    if (!ids) return null;
+    const chunks = [];
+    for (let i = 0; i < ids.length; i += this.chunkSize) chunks.push(ids.slice(i, i + this.chunkSize));
+    this.logger.info(`  📦 Metadata por chunks: ${ids.length} pista(s) en ${chunks.length} bloque(s) de ${this.chunkSize}.`);
+    const tracks = [];
+    for (let i = 0; i < chunks.length; i++) {
+      const chunkKey = `${cacheKey}::chunk::${crypto.createHash("sha1").update(chunks[i].join(",")).digest("hex")}`;
+      const cached = forceRefresh ? null : this.#diskCache?.get(chunkKey, { maxAgeMs: this.volatileTtlMs });
+      if (cached) {
+        this.logger.info(`  💾 Chunk ${i + 1}/${chunks.length} desde caché (${cached.length} pista(s)).`);
+        tracks.push(...cached);
+        continue;
+      }
+      const urls = chunks[i].map((id) => `https://open.spotify.com/track/${id}`);
+      const part = await this.#runSpotdlSave(urls, signal, `chunk ${i + 1}/${chunks.length}`);
+      // Caché incremental inmediata: si un chunk posterior falla o
+      // hay timeout, la reanudación solo pide los bloques faltantes.
+      this.#diskCache?.set(chunkKey, part, { ttlMs: this.volatileTtlMs });
+      this.#diskCache?.save?.();
+      this.logger.info(`  ✔ Chunk ${i + 1}/${chunks.length}: ${part.length} pista(s) (${tracks.length + part.length}/${ids.length}).`);
+      tracks.push(...part);
+    }
+    return tracks;
+  }
+
   async fetch(url, signal = null, { forceRefresh = false } = {}) {
-    // [#FIX-CACHE-KEY] La clave ignora query params (?si=...) y
-    // fragmento: la misma playlist con distinto `si=` es la misma
-    // playlist y no debe generar otra entrada de caché ni otro
-    // `spotdl save`. La URL original se sigue pasando a spotdl.
     const cacheKey = this.#cacheKey(url);
-    // [#FASE7-CACHE] Las listas de playlist/artist CAMBIAN (se agregan
-    // canciones): cachearlas en disco con TTL de 24 h dejaba las pistas
-    // nuevas invisibles hasta que expirara (bug 2026-11-28: playlist de
-    // 9 + 2 nuevas solo descargó las 9 viejas). Track y álbum son
-    // contenido estable y sí usan disco-caché. El caché en RAM sigue
-    // para todos (mismo run, sin staleness entre runs). forceRefresh
-    // (--refresh) salta ambos cachés.
     const type = sourceType(url);
     const volatile = type === "playlist" || type === "artist";
-
-    // 1) LRU en memoria (mismo run)
     if (!forceRefresh && this.#cache.has(cacheKey)) {
       this.logger.debug(`  💾 Metadatos en RAM-caché para ${url}`);
       return this.#cache.get(cacheKey);
     }
-
-    // 2) Disco-caché (sobrevive entre runs)
-    if (this.#diskCache && !volatile && !forceRefresh) {
-      const hit = this.#diskCache.get(cacheKey);
+    // Playlists/artistas cambian: disco-caché corta (30 min), no 24 h.
+    // Alcanza para auditoría+fix y reintentos sin esconder pistas
+    // nuevas por un día; --refresh la salta.
+    if (this.#diskCache && !forceRefresh) {
+      const hit = this.#diskCache.get(cacheKey, volatile ? { maxAgeMs: this.volatileTtlMs } : {});
       if (hit) {
         this.logger.info(`  💾 Metadatos en disco-caché para ${url}`);
         this.#setCache(cacheKey, hit);
         return hit;
       }
     }
-    if (volatile) {
-      this.logger.debug(
-        `  Lista de ${type}: sin disco-caché (siempre fresca) para ${url}`,
-      );
+    this.logger.info(`  ⏳ Leyendo metadata de Spotify: ${url}`);
+    const result = ((type === "playlist" || type === "album")
+      ? await this.#fetchChunked(url, cacheKey, signal, forceRefresh)
+      : null) ?? await this.#runSpotdlSave([url], signal, url);
+    this.#setCache(cacheKey, result);
+    if (this.#diskCache) {
+      this.#diskCache.set(cacheKey, result, volatile ? { ttlMs: this.volatileTtlMs } : {});
+      this.#diskCache.save?.();
     }
-
-    // 3) Fetch real con spotdl
-    const tmpFile = path.join(
-      os.tmpdir(),
-      `spotify-meta-${crypto.randomUUID()}.spotdl`,
-    );
-
-    try {
-      const proc = this.processFactory.create([
-        "save",
-        url,
-        "--save-file",
-        tmpFile,
-        "--log-level",
-        "ERROR",
-      ]);
-
-      // [#FIX-ABORT] La señal viene de DownloadQueue.
-      await proc.run({ timeoutMs: 30 * 60_000, signal });
-
-      if (!fs.existsSync(tmpFile)) {
-        throw new AppError("SpotDL no generó metadatos.", "METADATA_MISSING");
-      }
-
-      const raw = fs.readFileSync(tmpFile, "utf8");
-      const data = JSON.parse(raw);
-      const result = Array.isArray(data) ? data : [data];
-      this.#setCache(cacheKey, result);
-      // [#MEJORA-CACHE] Guardar en disco-caché para futuros runs, salvo
-      // listas volátiles (playlist/artist): su contenido cambia y el
-      // disco-caché las dejaría viejas (ver [#FASE7-CACHE] arriba).
-      if (this.#diskCache && !volatile) this.#diskCache.set(cacheKey, result);
-      return result;
-    } finally {
-      fs.rmSync(tmpFile, { force: true });
-    }
+    return result;
   }
 
-  // [#PUBLICA-NOMBRE] Nombre real de la colección (playlist/álbum/
   // artista) vía oEmbed de Spotify, sin auth. Es el RESPALDO: la fuente
   // principal es `list_name`, que spotdl save ya trae en cada pista
   // (verificado en spotdl/types/song.py, campo Optional con default

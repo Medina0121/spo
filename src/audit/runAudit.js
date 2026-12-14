@@ -107,7 +107,7 @@ const fetchExpectedTracks = async ({ inputs, config, signal, refreshMetadata, de
       logger.error(`  ✖ No se pudo leer metadata de ${source}: ${err.message}`);
     }
   }
-  return { tracks, errors };
+  return { tracks, errors, metadata };
 };
 
 // Devuelve { exitCode, report }. Exit 0 sin hallazgos alta/media,
@@ -144,7 +144,7 @@ export const runAudit = async (
       probeFile: deps.probeFile,
     });
   } else {
-    const { tracks, errors } = await fetchExpectedTracks({
+    const { tracks, errors, metadata } = await fetchExpectedTracks({
       inputs,
       config,
       signal,
@@ -161,7 +161,10 @@ export const runAudit = async (
       probeFile: deps.probeFile,
     });
     report.metadataErrors = errors;
+    report._metadata = metadata;
   }
+  const sharedMetadata = report._metadata;
+  delete report._metadata;
   const reportFile = writeAuditReport(report, logDir);
   logger.info(formatAuditReport(report));
   logger.info(`  Reporte JSON: ${reportFile}`);
@@ -196,6 +199,9 @@ export const runAudit = async (
       // caché de sin-letra las tenga marcadas (instrumental incluida:
       // si sigue sin haber, la caché se renueva y no se insiste más).
       forceLyricsFiles: plan.lyricsFiles,
+      // Misma instancia: RAM-caché de la auditoría, sin releer la
+      // playlist entera en la re-descarga (Comunes tardó 14 min ahí).
+      deps: { ...(deps.rerunDeps ?? {}), metadata: sharedMetadata },
     }));
   } catch (err) {
     rerunError = err;
