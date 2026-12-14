@@ -51,6 +51,11 @@ import LyricsMissingCache, {
 import { verifyReplacementFile } from "./deezer/verifyReplacement.js";
 import { effectiveQuality } from "./deezer/scoring.js";
 import { enrichTracksWithDeezer } from "./deezer/enrichMetadata.js";
+import {
+  buildQualityReport,
+  formatQualityReport,
+  writeQualityReport,
+} from "./report/qualityReport.js";
 
 // [#FASE5-C5] Sin config global mutable: antes `let config =
 // getConfig()` a nivel de módulo y run() lo reasignaba con el override,
@@ -1787,6 +1792,7 @@ async function buildPipeline(
     metadataCache,
     searchCache,
     enrichCache,
+    probeFile: deps.probeFile ?? null,
     persistStateStores,
     lyricsMap,
     coverMap,
@@ -1818,6 +1824,10 @@ async function executePhases(ctx) {
     coverMap,
     plainLyricsMap,
   } = ctx;
+
+  // [#PASO3-CALIDAD] Foto inicial: lo nuevo en disco al final es lo
+  // descargado en esta corrida (spotdl incluido).
+  const initialAudioFiles = new Set(listAudioFiles(destination));
 
   // [PHASES.DOWNLOAD] Descarga principal
   emit({ type: "phase", name: PHASES.DOWNLOAD.name });
@@ -1863,15 +1873,17 @@ async function executePhases(ctx) {
   );
   // [#ENRIQUECIMIENTO-DEEZER] Solo pistas a descargar en esta
   // corrida y solo campos faltantes; nunca bloquea la descarga.
+  let enrichedStats = null;
   if (config.get("spotify.enrich_metadata_deezer", true)) {
-    await enrichTracksWithDeezer(missingTracks, {
+    enrichedStats = await enrichTracksWithDeezer(missingTracks, {
       cache: ctx.enrichCache ?? null,
       logger,
       signal,
       concurrency: 2,
-    }).catch((err) =>
-      logger.debug(`  ℹ️ Enriquecimiento Deezer omitido: ${err.message}`),
-    );
+    }).catch((err) => {
+      logger.debug(`  ℹ️ Enriquecimiento Deezer omitido: ${err.message}`);
+      return null;
+    });
   }
   emit({ type: "phase", name: PHASES.SEARCH_FALLBACK.name });
   const { recoveredBySearch, stillNotFoundTracks, notFoundReasons } =
@@ -1963,6 +1975,34 @@ async function executePhases(ctx) {
   lyricsStore.pruneTo(lyricsSnapshot.validKeys);
   lyricsStore.setMany(lyricsMap);
 
+  // [#PASO3-CALIDAD] Reporte de calidad medido con ffprobe: lo
+  // descargado en esta corrida (nuevo en disco o recuperado por
+  // fallback) y la biblioteca completa. Nunca tumba la corrida.
+  const runFiles = [
+    ...new Set([
+      ...finalAudioFiles.filter((f) => !initialAudioFiles.has(f)),
+      ...[...recoveredFiles]
+        .map((f) => path.relative(destination, f))
+        .filter((f) => finalAudioFiles.includes(f)),
+    ]),
+  ];
+  let qualityReport = null;
+  try {
+    qualityReport = await buildQualityReport({
+      musicDir: destination,
+      runFiles,
+      libraryFiles: finalAudioFiles,
+      ...(ctx.probeFile ? { probeFile: ctx.probeFile } : {}),
+      enriched: enrichedStats,
+      failed: finalMissingTracks.map((t) => ({
+        name: trackDisplayName(t),
+        reason: notFoundReasons.get(trackDisplayName(t)) ?? null,
+      })),
+    });
+  } catch (err) {
+    logger.warn(`  ⚠️ Reporte de calidad omitido: ${err.message}`);
+  }
+
   // [#FASE4-A8] La persistencia de los 5 archivos de estado vive en
   // el finally de run(): aunque una fase lance, los cachés y la
   // blacklist no pierden las actualizaciones de este run.
@@ -2009,6 +2049,7 @@ return {
   stillMissing,
   criticalFailedUrls,
   redundantFailedUrls,
+  qualityReport,
 };
 }
 
@@ -2050,6 +2091,7 @@ function finalize(ctx, outcome) {
     stillMissing,
     criticalFailedUrls,
     redundantFailedUrls,
+    qualityReport,
   } = outcome;
 
   emit({ type: "phase", name: PHASES.REPORT.name });
@@ -2161,6 +2203,17 @@ function finalize(ctx, outcome) {
     metadataFailedEverywhere,
   });
 
+  // [#PASO3-CALIDAD] Resumen en consola + logs/quality-report.json.
+  if (qualityReport) {
+    logger.info(formatQualityReport(qualityReport));
+    try {
+      const qualityFile = writeQualityReport(qualityReport, logDir);
+      logger.info(`Reporte de calidad guardado en: ${qualityFile}`);
+    } catch (err) {
+      logger.warn(`No se pudo guardar el reporte de calidad: ${err.message}`);
+    }
+  }
+
   writeReport({
     version: 1,
     partial: false,
@@ -2200,6 +2253,31 @@ function finalize(ctx, outcome) {
       // [#NEW-SPOTDL-SKIP] Marca explícita para que quien lea el JSON
       // entienda por qué `downloaded=0` y `recoveredBySearch` es alto.
       spotdlDownloadSkipped: !useSpotdlDownload,
+      // [#PASO3-CALIDAD] Resumen compacto; detalle en quality-report.json.
+      quality: qualityReport
+        ? {
+            ffprobeAvailable: qualityReport.ffprobeAvailable,
+            run: {
+              tracks: qualityReport.run.tracks,
+              measured: qualityReport.run.measured,
+              averageKbps: qualityReport.run.averageKbps,
+              medianKbps: qualityReport.run.medianKbps,
+              distribution: qualityReport.run.distribution,
+              codecs: qualityReport.run.codecs,
+              worst: qualityReport.run.worst,
+              lyrics: qualityReport.run.lyrics,
+              enriched: qualityReport.run.enriched,
+            },
+            library: {
+              tracks: qualityReport.library.tracks,
+              measured: qualityReport.library.measured,
+              averageKbps: qualityReport.library.averageKbps,
+              medianKbps: qualityReport.library.medianKbps,
+              distribution: qualityReport.library.distribution,
+              codecs: qualityReport.library.codecs,
+            },
+          }
+        : null,
     },
     stillFailedUrls,
     criticalFailedUrls,

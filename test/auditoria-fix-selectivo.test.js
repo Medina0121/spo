@@ -163,9 +163,9 @@ describe("fix selectivo: corrida completa con fixtures", () => {
     assert.deepEqual(forced, [file]);
   });
 
-  it("fallo de re-descarga conserva el .bak y lo reporta", async () => {
+  it("fallo de re-descarga restaura solo el original (sin renombrar .bak)", async () => {
     const dir = makeLibrary();
-    const { exitCode, moved, notRestored } = await runAudit(
+    const { exitCode, moved, restored, notRestored } = await runAudit(
       ["https://open.spotify.com/playlist/X"],
       {
         config: configFor(dir),
@@ -178,8 +178,13 @@ describe("fix selectivo: corrida completa con fixtures", () => {
     );
     assert.equal(exitCode, 1);
     assert.ok(moved.length >= 2);
-    for (const m of moved) assert.ok(fs.existsSync(path.join(dir, m.to)));
-    assert.ok(notRestored.some((m) => m.from === file));
+    // Sin reemplazo, todo vuelve a su nombre original solo.
+    assert.equal(notRestored.length, 0);
+    assert.ok(restored.some((m) => m.from === file));
+    for (const m of moved) {
+      assert.ok(fs.existsSync(path.join(dir, m.from)), m.from);
+      assert.ok(!fs.existsSync(path.join(dir, m.to)), m.to);
+    }
   });
 
   it("auditoría previa detecta el caso Vendedora (media + inválida)", async () => {

@@ -660,3 +660,39 @@ export const applyFixBackups = (plan, musicDir) => {
   }
   return moved;
 };
+
+// Auto-restauración de .bak sin reemplazo (pedido de Arturo,
+// 2026-12-13, corrida Todo: Amnesia SABR y El Efecto quedaron
+// apartados y hubo que renombrar a mano). Si la re-descarga no
+// trajo reemplazo, el original vuelve solo a su nombre: nadie debe
+// renombrar extensiones a mano. Si el reemplazo SÍ llegó (el nombre
+// original existe), no se toca nada y el .bak queda como respaldo
+// de la versión vieja. Letras igual que audio, archivo por archivo:
+// si llegó audio nuevo pero no letra nueva, la letra vieja vuelve
+// junto al audio nuevo antes que dejar la pista sin letra.
+// Nunca sobrescribe: restaurar exige que el destino no exista.
+export const restoreBackupsWithoutReplacement = (moved, musicDir) => {
+  const restored = [];
+  const kept = [];
+  const failed = [];
+  for (const m of moved) {
+    const original = path.join(musicDir, m.from);
+    const backup = path.join(musicDir, m.to);
+    if (fs.existsSync(original)) {
+      kept.push(m);
+      continue;
+    }
+    if (!fs.existsSync(backup)) {
+      failed.push({ ...m, error: "el respaldo .bak ya no existe" });
+      continue;
+    }
+    try {
+      ensureDir(path.dirname(original));
+      fs.renameSync(backup, original);
+      restored.push(m);
+    } catch (err) {
+      failed.push({ ...m, error: err.message });
+    }
+  }
+  return { restored, kept, failed };
+};
