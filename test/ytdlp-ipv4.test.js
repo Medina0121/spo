@@ -143,6 +143,7 @@ describe("probeUrl", () => {
     assert.equal(calls.length, 1);
     assert.equal(calls[0].timeoutMs, 60_000);
     assert.deepEqual(info, {
+      sabrOnly: false,
       id: "abc123",
       title: "Go Pato",
       duration: 275,

@@ -266,7 +266,7 @@ Si te rate-limitean mucho, baja `concurrency` y `threads` (ver "Concurrencia rea
 
 ## Vídeos SABR-only de YouTube
 
-Algunos vídeos existen y son el candidato correcto, pero YouTube no entrega formatos de audio descargables (`Only images are available`) o falla el challenge de firma (nsig). El reporte los marca con el motivo `vídeo solo disponible en SABR, sin formatos de audio descargables` (código `YTDLP_SABR_ONLY`). No es un problema de scoring ni de red: reintentarlo con los mismos clientes no ayuda. Opciones: instalar el canal nightly de yt-dlp (`pip install -U --pre "yt-dlp[default]"`) y reintentar, o esperar a que YouTube rote el challenge y correr de nuevo.
+Algunos vídeos existen y son el candidato correcto, pero YouTube no entrega formatos de audio descargables (`Only images are available`) o falla el challenge de firma (nsig). El reporte los marca con el motivo `vídeo solo disponible en SABR, sin formatos de audio descargables` (código `YTDLP_SABR_ONLY`). No es un problema de scoring ni de red: reintentarlo con los mismos clientes no ayuda. Antes de rendirse, spo prueba un camino alterno acotado y sin cuenta: marca el SABR en el probe sin bloquear la selección, prueba clientes distintos (`tv_embedded` y `default` solos, una vez cada uno) y amplía el pool con hasta 3 queries extra bajo las mismas reglas estrictas; si todo falla, la pista queda como estaba. Opciones: instalar el canal nightly de yt-dlp (`pip install -U --pre "yt-dlp[default]"`) y reintentar, o esperar a que YouTube rote el challenge y correr de nuevo.
 
 ## Deezer (deshabilitado)
 
