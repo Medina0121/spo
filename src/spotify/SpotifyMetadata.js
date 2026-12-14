@@ -125,10 +125,66 @@ export default class SpotifyMetadata {
       for (const m of html.matchAll(/(?:spotify:track:|\/track\/)([A-Za-z0-9]{22})/g)) {
         if (!seen.has(m[1])) { seen.add(m[1]); ids.push(m[1]); }
       }
-      return ids.length > 0 && ids.length < 100 ? ids : null;
+      if (ids.length === 0) return null;
+      if (ids.length < 100) return ids;
+      // Playlist >100: el embed trunca sin paginación ni total
+      // (verificado en vivo 2026-12-13, Todo 155 pistas). Se pagina
+      // el resto vía Pathfinder con el token anónimo del propio
+      // embed; si falla, null y spotdl save completo, nunca parcial.
+      if (parts[0] !== "playlist") return null;
+      const token = html.match(/"accessToken":"([^"]+)"/)?.[1];
+      if (!token) return null;
+      return await this.#pathfinderTrackIds(parts[1], token, ids, seen, signal);
     } catch {
       return null;
     }
+  }
+
+  // Query persistida fetchPlaylistContents (api-partner). Ruta no
+  // oficial: el hash rota de vez en cuando. Verificado en vivo
+  // 2026-12-13: offset=100 devolvió 55 items, totalCount=155.
+  async #pathfinderTrackIds(playlistId, token, ids, seen, signal) {
+    const hash = "21ea11a6ac75a5f3e01fd365d29c18e0a4a8b7dc09f89bbb5d73910190c6acaf";
+    let offset = ids.length;
+    let total = null;
+    while (total === null || offset < total) {
+      const timeout = AbortSignal.timeout(20000);
+      const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      const res = await this.#fetchFn("https://api-partner.spotify.com/pathfinder/v1/query", {
+        method: "POST",
+        signal: combined,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          "app-platform": "WebPlayer",
+        },
+        body: JSON.stringify({
+          operationName: "fetchPlaylistContents",
+          variables: {
+            uri: `spotify:playlist:${playlistId}`,
+            offset,
+            limit: 100,
+            enableWatchFeedEntrypoint: true,
+            includeEpisodeContentRatingsV2: true,
+          },
+          extensions: { persistedQuery: { version: 1, sha256Hash: hash } },
+        }),
+      });
+      if (!res.ok) throw new Error(`Pathfinder HTTP ${res.status}`);
+      const data = await res.json();
+      const content = data?.data?.playlistV2?.content;
+      if (!content || !Array.isArray(content.items)) throw new Error("Pathfinder sin contenido");
+      total = typeof content.totalCount === "number" ? content.totalCount : offset + content.items.length;
+      if (content.items.length === 0) break;
+      for (const item of content.items) {
+        const m = (item?.itemV2?.data?.uri ?? "").match(/^spotify:track:([A-Za-z0-9]{22})$/);
+        if (m && !seen.has(m[1])) { seen.add(m[1]); ids.push(m[1]); }
+      }
+      offset += content.items.length;
+      this.logger.info(`  📄 Playlist grande: ${Math.min(offset, total)}/${total} pista(s) listadas…`);
+    }
+    if (total !== null && offset < total) throw new Error("Pathfinder devolvió lista incompleta");
+    return ids;
   }
 
   async #fetchChunked(url, cacheKey, signal, forceRefresh = false) {
