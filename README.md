@@ -116,8 +116,9 @@ node src/index.js --audit https://open.spotify.com/playlist/XXX https://open.spo
 node src/index.js --audit
 # Autocorrección explícita: aparta lo accionable a .bak (nunca borra)
 # y re-descarga con el motor actual. Antes de tocar nada imprime el
-# plan (qué se aparta/descarga y por qué); si la re-descarga falla,
-# el original queda en .bak y se reporta dónde.
+# plan (qué se aparta/descarga y por qué); si la re-descarga no trae
+# reemplazo, el original se restaura solo a su nombre y se aclara que
+# esa pista no se pudo recuperar/mejorar (nadie renombra .bak a mano).
 node src/index.js --audit --fix https://open.spotify.com/playlist/XXX
 # Selectiva por categoría (cada bandera implica --fix, exige --audit
 # y URLs; se pueden combinar):
@@ -132,6 +133,8 @@ node src/index.js --audit --fix-durations --fix-lyrics https://open.spotify.com/
 
 La auditoría compara la metadata esperada de Spotify contra los archivos en disco y reporta en consola y en `logs/audit-report.json`: archivo ausente, posible otra canción, invitado feat. no pedido, duración distinta, bitrate/códec pobre medido con ffprobe, mix no pedido y `.lrc` ausente/plano/inválido/de otra versión. Sin URLs audita toda la carpeta contra sí misma (calidad, letra, descalces nombre/tags), sin poder saber si un feat. era pedido, y sin URLs no autocorrige nada. `--fix` solo corrige lo accionable sin ambigüedad (ausente, otra canción, invitado no pedido, mix, corrupto, duración alta, `.lrc` de otra versión en alta); duraciones media/baja, letras y bitrate pobre piden su bandera selectiva porque pueden ser legítimos (intro de video, instrumental sin letra, fuente pobre que re-descargar no mejora). Código de salida de `--audit`: `0` sin hallazgos alta/media, `2` con hallazgos, `1` error fatal. Límite: nombre/tags re-etiquetados desde Spotify pueden esconder otra grabación con la misma duración; eso no se detecta sin escuchar el audio.
 
+
+Al final de cada corrida se imprime el reporte de calidad medido con ffprobe sobre el archivo final (no el estimado de búsqueda): bitrate/códec de lo descargado en la corrida, distribución ≥140 / 130–139 / 110–129 / <110 kbps, promedio y mediana, peor pista, opus vs mp4a/aac, letras sincronizadas/planas/ausentes, enriquecidas ISRC/género, fallidas con motivo y estado de la biblioteca. El detalle por pista queda en `logs/quality-report.json` y un resumen compacto en `last-run.json`. Sin ffprobe se reporta sin bitrate, no se inventa.
 
 Códigos de salida: `0` = todas las pistas tienen archivo; `1` = alguna pista sin archivo, o no se pudo leer la metadata de ninguna entrada, o error fatal. Un run que no descarga nada **no** reporta éxito.
 
@@ -174,7 +177,7 @@ La música se organiza sola por colección:
 - **Playlist / álbum / artista** → `<music>/Spotify/<Nombre>/` con todas sus pistas y sus `.lrc` al lado del audio. Dos playlists en un mismo run van a dos carpetas, sin mezclarse.
 - **Track suelto** → plano en `<music>/Spotify/`, sin subcarpeta.
 - El nombre de la carpeta es el nombre real de la playlist (sale de `spotdl save`; si las pistas no lo traen, se consulta el oEmbed de Spotify sin auth) sanitizado para Windows (`<>:\"/\\|?*` → `_`, máx. 100 caracteres).
-- **Los logs, los cachés y el reporte** quedan en la raíz compartida (`<music>/Spotify/logs`), nunca dentro de una subcarpeta: `last-run.json`, `metadata-cache.json`, `search-cache.json`, `known-failed-urls.json`, `lyrics-providers.json`, `lyrics-missing.json`, `cookies.txt`, `spotify-dl.log`.
+- **Los logs, los cachés y el reporte** quedan en la raíz compartida (`<music>/Spotify/logs`), nunca dentro de una subcarpeta: `last-run.json`, `quality-report.json`, `metadata-cache.json`, `search-cache.json`, `known-failed-urls.json`, `lyrics-providers.json`, `lyrics-missing.json`, `cookies.txt`, `spotify-dl.log`.
 - En el reporte (`last-run.json`), cada archivo se registra con su ruta relativa (`"In/Big Metra - Desnudate.opus"`) y cada job con su `collectionName`.
 
 ### Cómo se resuelve la carpeta de música
@@ -382,6 +385,7 @@ Un `skipped` no es un fallo: estos tests se saltan solos cuando el entorno no ti
 ## Archivos de estado (en `paths.log`)
 
 - `last-run.json`: reporte del último run.
+- `quality-report.json`: calidad medida con ffprobe de la última corrida y de la biblioteca.
 - `metadata-cache.json` / `search-cache.json`: cachés persistentes (24 h / 7 días). Playlist/artist se cachean solo 30 min (cambian; `--refresh` lo salta). La metadata de playlist se pagina completa con el token anónimo del embed (ruta no oficial, el hash de la query rota de vez en cuando; si falla, fallback a spotdl, nunca una parcial silenciosa) y se cachea por chunks de 25 pistas: cada chunk se guarda al terminar y un fallo reanuda desde el último bloque completo, con progreso en log. Esa ruta no trae ISRC, géneros ni compositor: quedan vacíos en los tags.
 - `known-failed-urls.json`: URLs irreparables. Los fallos permanentes bloquean 30 días; los transitorios (p. ej. `age-restricted` por cookies expiradas) solo 1 día.
 - `meta-sync-failures.json`: salud de `spotdl meta`. Con el sync apagado queda en `{"failures": 0}` (archivo base al arrancar, no un error).

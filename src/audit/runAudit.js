@@ -16,7 +16,6 @@ import PersistentCache from "../utils/PersistentCache.js";
 import { resolvePythonExecutable } from "../utils/python.js";
 import SpotifyMetadata from "../spotify/SpotifyMetadata.js";
 import SpotifyUrl from "../spotify/SpotifyUrl.js";
-import fs from "node:fs";
 import {
   applyFixBackups,
   auditExpectedTracks,
@@ -24,6 +23,7 @@ import {
   formatAuditReport,
   formatFixPlan,
   planFix,
+  restoreBackupsWithoutReplacement,
   writeAuditReport,
 } from "./libraryAudit.js";
 
@@ -207,16 +207,46 @@ export const runAudit = async (
     rerunError = err;
     logger.error(`  ✖ La re-descarga falló: ${err.message}`);
   }
-  // Verificación honesta: lo apartado sigue en .bak pase lo que
-  // pase; si el reemplazo no llegó, se dice dónde quedó el original.
-  const notRestored = moved.filter(
-    (m) => !fs.existsSync(path.join(musicDir, m.from)),
+  // Auto-restauración: lo apartado sin reemplazo vuelve solo a su
+  // nombre original (Arturo, corrida Todo: nadie debe renombrar
+  // .bak a mano). Lo que sí tuvo reemplazo conserva su .bak como
+  // respaldo de la versión vieja. Se agrupa por pista para no
+  // repetir el aviso por audio y letra.
+  const { restored, kept, failed: restoreFailed } =
+    restoreBackupsWithoutReplacement(moved, musicDir);
+  const nameByFile = new Map(
+    plan.actions.filter((a) => a.file).map((a) => [a.file, a.name]),
   );
-  for (const m of notRestored) {
+  const restoredByTrack = new Map();
+  for (const m of restored) {
+    const audioFile = m.from.replace(/\.(lrc|lyrics\.txt)$/, ".opus");
+    const name =
+      nameByFile.get(m.from) ??
+      nameByFile.get(audioFile) ??
+      m.from.replace(/\.[^.]+$/, "");
+    if (!restoredByTrack.has(name)) restoredByTrack.set(name, []);
+    restoredByTrack.get(name).push(m.from);
+  }
+  for (const [name, files] of restoredByTrack) {
     logger.warn(
-      `  ⚠️ Sin reemplazo todavía: ${m.from} quedó apartado en ${m.to} (renómbralo de vuelta si quieres restaurarlo).`,
+      `  ↩️ No se pudo recuperar/mejorar "${name}": quedó como estaba ` +
+        `(restaurado automáticamente: ${files.join(", ")}).`,
+    );
+  }
+  for (const m of restoreFailed) {
+    logger.error(
+      `  ✖ No se pudo restaurar ${m.from} desde ${m.to}: ${m.error}. ` +
+        "El archivo sigue en el respaldo.",
     );
   }
   if (rerunError) exitCode = 1;
-  return { exitCode, report, moved, plan, notRestored };
+  return {
+    exitCode,
+    report,
+    moved,
+    plan,
+    restored,
+    keptBackups: kept,
+    notRestored: restoreFailed,
+  };
 };
