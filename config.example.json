@@ -33,6 +33,7 @@
     "known_failed_urls_max": 500,
     "sync_metadata": false,
     "use_spotdl_download": false,
+    "enrich_metadata_deezer": true,
     "format": "opus",
     "bitrate": "disable",
     "metadata_cache_ttl_ms": 86400000,
