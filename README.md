@@ -381,7 +381,7 @@ Un `skipped` no es un fallo: estos tests se saltan solos cuando el entorno no ti
 ## Archivos de estado (en `paths.log`)
 
 - `last-run.json`: reporte del último run.
-- `metadata-cache.json` / `search-cache.json`: cachés persistentes (24 h / 7 días). Playlist/artist se cachean solo 30 min (cambian; `--refresh` lo salta). La metadata de playlist/álbum se lee por chunks de 25 pistas cuando la página embed pública trae la lista completa (<100; el embed trunca a 100 y ahí se lee la lista entera con spotdl): cada chunk se cachea al terminar, un fallo/timeout reanuda desde el último bloque completo, con progreso en log, timeout de 5 min por intento y un reintento.
+- `metadata-cache.json` / `search-cache.json`: cachés persistentes (24 h / 7 días). Playlist/artist se cachean solo 30 min (cambian; `--refresh` lo salta). La metadata de playlist/álbum se lee por chunks de 25 pistas: la página embed pública trae hasta 100 IDs y, en playlists más grandes, el resto se pagina con el token anónimo del propio embed (ruta no oficial; si falla se lee la lista entera con spotdl, nunca una parcial silenciosa): cada chunk se cachea al terminar, un fallo/timeout reanuda desde el último bloque completo, con progreso en log, timeout de 5 min por intento y un reintento.
 - `known-failed-urls.json`: URLs irreparables. Los fallos permanentes bloquean 30 días; los transitorios (p. ej. `age-restricted` por cookies expiradas) solo 1 día.
 - `meta-sync-failures.json`: salud de `spotdl meta`. Con el sync apagado queda en `{"failures": 0}` (archivo base al arrancar, no un error).
 - `lyrics-providers.json`: qué proveedor dio cada `.lrc`.
