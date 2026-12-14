@@ -307,6 +307,48 @@ const EXTRACTOR_ARGS_SEQUENCE = [
   "youtube:player_client=web,ios,mweb",
 ];
 
+// [#SABR-ALTERNO] Clientes SOLO para videos que ya chocaron SABR, uno
+// por intento y acotados. Verificado en vivo 2026-12-13 con yt-dlp
+// 2026.12.12 sobre 8P9Hc85CpMU y WC-BhOknFEQ (SABR en Termux): desde
+// la VM, tv_embedded y default entregaron 5 formatos audio-only en
+// ambos; android/ios/tv/web_safari/mweb solos fallaron "Requested
+// format is not available" y android_vr no trajo audio-only. Por eso
+// la capa alterna es tv_embedded solo y luego default solo: cliente
+// distinto al combinado, sin cookies ni cuenta. Si en la red del
+// usuario tambien es SABR, se agota y manda el pool ampliado.
+export const SABR_ALT_EXTRACTOR_ARGS = [
+  "youtube:player_client=tv_embedded",
+  "youtube:player_client=default",
+];
+export const MAX_SABR_EXPANSION_QUERIES = 3;
+export const MAX_SABR_EXPANSION_DOWNLOADS = 2;
+
+// [#SABR-ALTERNO] Queries de ampliacion de pool cuando el mejor
+// aceptable resulto SABR y no quedo otro descargable: variantes que
+// la busqueda normal no uso (comillas exactas, guion Topic, album con
+// comillas), maximo 3, sin repetir queries ya corridas.
+export const buildSabrExpansionQueries = (meta, existingQueries = []) => {
+  const artist = String(meta?.artist || "").replace(/["\u201c\u201d]/g, "").trim();
+  const title = String(meta?.title || "").replace(/["\u201c\u201d]/g, "").trim();
+  if (!title) return [];
+  const candidates = [
+    `"${title}" "${artist}"`.trim(),
+    `${artist} - ${title} - Topic`.trim(),
+    meta?.album
+      ? `"${title}" "${String(meta.album).replace(/["\u201c\u201d]/g, "").trim()}" audio`
+      : `${title} ${artist} provided to youtube`.trim(),
+  ];
+  const seen = new Set(
+    (existingQueries || []).map((q) =>
+      typeof q === "string" ? q : q?.query,
+    ),
+  );
+  return candidates
+    .filter((q) => q && !seen.has(q))
+    .slice(0, MAX_SABR_EXPANSION_QUERIES)
+    .map((query) => ({ query, source: "ytsearch" }));
+};
+
 const BAD_TERMS_RE =
   /\b(remix|re-?mix|live|en vivo|cover|karaoke|instrumental|extended|sped\s*up|slowed|nightcore|8d|mashup|reaction|tutorial|how\s*to|behind\s*the|interview|podcast|acapella|full\s*album|bass\s*boosted|reverb)\b/i;
 
@@ -704,18 +746,28 @@ export const downloadWithCandidateFallback = async (
   downloadOne,
   { limit = MAX_CANDIDATE_DOWNLOAD_ATTEMPTS, onFailure = null } = {},
 ) => {
-  const acceptable = (scored || []).filter(({ candidate, score }) =>
+  const acceptableAll = (scored || []).filter(({ candidate, score }) =>
     isAcceptableCandidate(candidate, meta, score),
   );
+  // [#SABR-ALTERNO] Candidato marcado SABR en probe no bloquea: los
+  // descargables van primero; el SABR queda al final por si el cliente
+  // alterno de #run lo rescata. Dentro de cada grupo manda el orden
+  // ya puntuado (score/feat).
+  const acceptable = [
+    ...acceptableAll.filter(({ candidate }) => !candidate.sabrOnly),
+    ...acceptableAll.filter(({ candidate }) => candidate.sabrOnly),
+  ];
   let attempts = 0;
   let sabrFailure = null;
   let lastError = null;
+  const triedIds = [];
   for (const entry of acceptable) {
     if (attempts >= limit) break;
     attempts++;
+    triedIds.push(entry.candidate.id);
     try {
       const result = await downloadOne(entry, attempts);
-      return { result, entry, attempts, sabrFailure };
+      return { result, entry, attempts, sabrFailure, triedIds };
     } catch (err) {
       if (err?.rateLimited || err?.name === "AbortError") throw err;
       lastError = err;
@@ -723,7 +775,7 @@ export const downloadWithCandidateFallback = async (
       onFailure?.(entry, err, attempts);
     }
   }
-  return { result: null, entry: null, attempts, sabrFailure, lastError };
+  return { result: null, entry: null, attempts, sabrFailure, lastError, triedIds };
 };
 
 // [#FIX2-RATELIMIT] ¿Este error es un rate-limit de YouTube? Si lo es,
@@ -1191,6 +1243,8 @@ export const mergeProbeIntoCandidate = (candidate, probe) => {
     artist: candidate.artist || probe.artist || null,
     description: candidate.description || probe.description || null,
     duration: candidate.duration || probe.duration || null,
+    // [#SABR-ALTERNO] Marca SABR detectada en probe, antes de bajar.
+    sabrOnly: probe.sabrOnly === true,
     probed: true,
   };
 };
@@ -1217,7 +1271,10 @@ export const probeTopCandidates = async (
         ),
     )
     .slice(0, limit);
-  if (targets.length < 2)
+  // [#SABR-ALTERNO] Antes con 1 solo objetivo se saltaba el probe;
+  // ahora se sondea igual: detectar SABR antes de descargar evita
+  // quemar la descarga y permite ampliar pool.
+  if (targets.length === 0)
     return { scored, probed: [], skipped: true };
   const probes = new Map();
   let index = 0;
@@ -2163,7 +2220,10 @@ export default class YtDlpFallback {
       (t) => t === "--extractor-args" || t.startsWith("--extractor-args="),
     );
 
-    const attempts = userHasExtractorArgs ? [null] : EXTRACTOR_ARGS_SEQUENCE;
+    const attempts = userHasExtractorArgs
+      ? [null]
+      : [...EXTRACTOR_ARGS_SEQUENCE];
+    let sabrAltAdded = false;
 
     const errors = [];
     // [#FIX2-RATELIMIT] Estado del backoff por rate-limit.
@@ -2185,6 +2245,20 @@ export default class YtDlpFallback {
         if (err.code === "PROCESS_TIMEOUT") {
           this.#logger.warn(
             `  ⏱ yt-dlp attempt ${i + 1}/${attempts.length} excedió el timeout configurado`,
+          );
+        }
+        // [#SABR-ALTERNO] Choco SABR: agregar UNA vez los clientes
+        // alternos acotados (tv_embedded solo, default solo). No es
+        // reintentar el mismo metodo: es otro cliente, sin cuenta.
+        if (
+          !userHasExtractorArgs &&
+          !sabrAltAdded &&
+          isSabrOnlyError(err.tail || err.stderr || err.message || "")
+        ) {
+          sabrAltAdded = true;
+          attempts.push(...SABR_ALT_EXTRACTOR_ARGS);
+          this.#logger.warn(
+            `  🛟 SABR detectado: probando clientes alternos acotados (${SABR_ALT_EXTRACTOR_ARGS.join(" | ")}) para este video.`,
           );
         }
         if (err.noRetryExtractors) {
@@ -2615,7 +2689,7 @@ export default class YtDlpFallback {
             ? formatCandidateQuality(probe)
             : null;
           this.#logger.info(
-            `     🔬 Probe "${candidate.title}": ${quality || "sin calidad medida (probe falló o sin formatos de audio)"} (score plano ${score.toFixed(0)})`,
+            `     🔬 Probe "${candidate.title}": ${probe?.sabrOnly ? "SABR sin formatos de audio (marcado, no bloquea)" : quality || "sin calidad medida (probe falló o sin formatos de audio)"} (score plano ${score.toFixed(0)})`,
           );
         },
       },
@@ -2672,7 +2746,88 @@ export default class YtDlpFallback {
         uploader: outcome.entry.candidate.uploader ?? null,
       };
     }
-    const sabrFailure = outcome.sabrFailure;
+    let sabrFailure = outcome.sabrFailure;
+
+    // [#SABR-ALTERNO] Capa pool ampliado: el aceptable era SABR y el
+    // pool no trajo otro descargable (o los intentos se agotaron).
+    // Queries extra acotadas, mismas reglas estrictas, sin re-probar
+    // IDs ya intentados. Si aparece alterno correcto, se descarga;
+    // si no, manda el fallo SABR original y .bak se restaura arriba.
+    if (!outcome.result && sabrFailure) {
+      const expansionQueries = buildSabrExpansionQueries(
+        effectiveMeta,
+        queries,
+      );
+      this.#logger.warn(
+        `     🛟 SABR sin alterno en el pool: ampliando busqueda con ${expansionQueries.length} query(s) extra acotadas.`,
+      );
+      const tried = new Set(outcome.triedIds || []);
+      const expanded = new Map();
+      for (const { query, source } of expansionQueries) {
+        this.#logger.info(`  🔎 Buscando (ampliacion SABR): "${query}"`);
+        const candidates = await this.#searchCandidates(
+          query,
+          12,
+          signal,
+          source,
+        );
+        for (const c of candidates) {
+          if (c.id && !tried.has(c.id) && !expanded.has(c.id))
+            expanded.set(c.id, c);
+        }
+      }
+      const expandedScored = [...expanded.values()]
+        .map((c) => ({
+          candidate: c,
+          score: this.#scoreCandidate(c, effectiveMeta),
+        }))
+        .sort((a, b) => compareScoredCandidates(a, b, effectiveMeta));
+      const acceptableExpanded = expandedScored.filter(
+        ({ candidate, score }) =>
+          isAcceptableCandidate(candidate, effectiveMeta, score) &&
+          extraTitleWords(candidate, effectiveMeta).length === 0,
+      );
+      this.#logger.info(
+        `     🛟 Ampliacion SABR: ${expanded.size} candidato(s) nuevos, ${acceptableExpanded.length} aceptable(s) con reglas estrictas.`,
+      );
+      if (acceptableExpanded.length > 0) {
+        const expandedOutcome = await downloadWithCandidateFallback(
+          expandedScored,
+          effectiveMeta,
+          async ({ candidate, score }) => {
+            this.#logger.info(
+              `     ✔ Elegido (ampliacion SABR): "${candidate.title}" (score ${score.toFixed(0)})`,
+            );
+            return this.#run(
+              `https://www.youtube.com/watch?v=${candidate.id}`,
+              destination,
+              `search "${clean}" → ${candidate.id} (ampliacion SABR)`,
+              effectiveMeta,
+              signal,
+            );
+          },
+          {
+            limit: MAX_SABR_EXPANSION_DOWNLOADS,
+            onFailure: ({ candidate }, err, attempt) => {
+              this.#logger.warn(
+                `     ⚠️ Alterno SABR fallo (intento ${attempt}/${MAX_SABR_EXPANSION_DOWNLOADS}, ${candidate.id}): ${err.message.split("\n")[0]}`,
+              );
+              if (err?.sabrOnly) sabrFailure = err;
+            },
+          },
+        );
+        if (expandedOutcome.result) {
+          return {
+            ...expandedOutcome.result,
+            authority: uploaderAuthority(
+              expandedOutcome.entry.candidate,
+              effectiveMeta,
+            ),
+            uploader: expandedOutcome.entry.candidate.uploader ?? null,
+          };
+        }
+      }
+    }
 
     // [#FASE2-M4] Antes aquí había un último intento que re-buscaba
     // `${clean} official audio` con count 1: la misma query que
@@ -2720,7 +2875,9 @@ export default class YtDlpFallback {
     // instancia): probeUrl lanzaba TypeError siempre y el scoring
     // previo de urlFallbackPhase nunca sondeaba nada (fail-open
     // silencioso). Ahora instancia real, con timeout y señal.
-    const result = await new Process(this.#python(), [
+    let result;
+    try {
+      result = await new Process(this.#python(), [
       "-m",
       "yt_dlp",
       ...args,
@@ -2728,6 +2885,13 @@ export default class YtDlpFallback {
       timeoutMs,
       signal,
     });
+    } catch (err) {
+      // [#SABR-ALTERNO] Probe que choca SABR: marcar, no explotar.
+      const text = err?.tail || err?.stderr || err?.message || "";
+      if (isSabrOnlyError(text))
+        return { id: null, title: "", duration: null, uploader: "", abr: null, acodec: null, ext: null, album: null, artist: null, description: null, sabrOnly: true };
+      throw err;
+    }
     if (!result.stdout) return null;
     let info;
     try {
@@ -2738,7 +2902,13 @@ export default class YtDlpFallback {
     // [#PROBE-CALIDAD] Calidad real: mejor formato solo-audio del
     // dump-json; info.abr de nivel superior suele ser null.
     const bestFormat = pickBestAudioFormat(info.formats);
+    // [#SABR-ALTERNO] Dump-json sin ningun formato de audio (solo
+    // imagenes/storyboards) = SABR en la practica: se marca para no
+    // bloquear la seleccion y ampliar pool si hace falta.
+    const sabrOnly =
+      Array.isArray(info.formats) && info.formats.length > 0 && !bestFormat;
     return {
+      sabrOnly,
       id: info.id ?? null,
       title: info.title ?? "",
       duration:

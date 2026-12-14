@@ -78,6 +78,10 @@ describe("searchAndDownload con SABR-only", () => {
     origRun = Process.prototype.run;
     const calls = { search: 0, download: 0 };
     Process.prototype.run = async function (opts) {
+      if (opts.timeoutMs === 25_000) {
+        // Probe de calidad/SABR: formatos de audio presentes.
+        return { code: 0, stdout: JSON.stringify({ id: "ga5Bo4YdgH4", formats: [{ vcodec: "none", acodec: "opus", abr: 160 }] }), stderr: "" };
+      }
       if (opts.timeoutMs === 60_000) {
         calls.search++;
         return {
@@ -123,8 +127,9 @@ describe("searchAndDownload con SABR-only", () => {
           return true;
         },
       );
-      assert.equal(calls.search, 1);
-      assert.equal(calls.download, 3); // 3 variantes de player_client
+      // 1 busqueda + 3 de ampliacion SABR; 3 clientes + 2 alternos.
+      assert.equal(calls.search, 4);
+      assert.equal(calls.download, 5);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
