@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { createJobStore } from "./lib/jobStore.js";
 import { createRunner } from "./lib/runner.js";
 import { createJobsRouter } from "./routes/jobs.js";
+import { createCastRouter } from "./routes/cast.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, "..");
@@ -57,7 +58,7 @@ function securityHeaders(req, res, next) {
   next();
 }
 
-export function createApp({ dataDir, engine } = {}) {
+export function createApp({ dataDir, engine, musicDir } = {}) {
   const resolvedDataDir = dataDir ?? path.join(__dirname, "data");
   fs.mkdirSync(resolvedDataDir, { recursive: true });
 
@@ -71,6 +72,7 @@ export function createApp({ dataDir, engine } = {}) {
   app.use(express.json({ limit: "10kb" }));
 
   app.use("/api/jobs", createJobsRouter({ jobStore, runner }));
+  app.use("/api/cast", createCastRouter({ musicDir }));
 
   const distDir = path.join(REPO_ROOT, "web", "dist");
   if (fs.existsSync(path.join(distDir, "index.html"))) {
