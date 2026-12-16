@@ -299,6 +299,7 @@ pnpm --dir web install  # frontend (solo la primera vez)
 pnpm web:build          # construye web/dist (lo sirve el servidor en prod)
 pnpm start:web          # http://localhost:3000
 PORT=3001 pnpm start:web # otro puerto
+SPO_ACCESS_CODE=tu-codigo pnpm start:web # exige header x-spo-access-code en /api (obligatorio si se expone fuera de casa; sin código, solo uso local)
 ```
 
 Desarrollo del frontend (con hot reload, API por proxy — ver `web/vite.config.js`):

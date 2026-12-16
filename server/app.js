@@ -9,6 +9,7 @@
 // mensaje claro en `/`.
 
 import express from "express";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -58,7 +59,22 @@ function securityHeaders(req, res, next) {
   next();
 }
 
-export function createApp({ dataDir, engine, musicDir } = {}) {
+// Código de acceso opcional (SPO_ACCESS_CODE): si está definido,
+// TODA ruta /api exige el header x-spo-access-code. Sin código, el
+// comportamiento local de siempre (Termux en el mismo celular).
+// Obligatorio antes de exponer el servidor fuera de casa: sin él,
+// cualquiera lista jobs y descarga archivos ajenos.
+export const ACCESS_CODE_HEADER = "x-spo-access-code";
+
+const codeMatches = (given, expected) => {
+  if (typeof given !== "string" || !given) return false;
+  const a = crypto.createHash("sha256").update(given).digest();
+  const b = crypto.createHash("sha256").update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+};
+
+export function createApp({ dataDir, engine, musicDir, accessCode } = {}) {
+  const expectedCode = String(accessCode ?? process.env.SPO_ACCESS_CODE ?? "").trim();
   const resolvedDataDir = dataDir ?? path.join(__dirname, "data");
   fs.mkdirSync(resolvedDataDir, { recursive: true });
 
@@ -71,6 +87,12 @@ export function createApp({ dataDir, engine, musicDir } = {}) {
   // cliente roto, no una playlist.
   app.use(express.json({ limit: "10kb" }));
 
+  if (expectedCode) {
+    app.use("/api", (req, res, next) => {
+      if (codeMatches(req.get(ACCESS_CODE_HEADER), expectedCode)) return next();
+      res.status(401).json({ error: "Código de acceso incorrecto o ausente." });
+    });
+  }
   app.use("/api/jobs", createJobsRouter({ jobStore, runner }));
   app.use("/api/cast", createCastRouter({ musicDir }));
 
