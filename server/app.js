@@ -73,7 +73,7 @@ const codeMatches = (given, expected) => {
   return crypto.timingSafeEqual(a, b);
 };
 
-export function createApp({ dataDir, engine, musicDir, accessCode } = {}) {
+export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetchFn } = {}) {
   const expectedCode = String(accessCode ?? process.env.SPO_ACCESS_CODE ?? "").trim();
   const resolvedDataDir = dataDir ?? path.join(__dirname, "data");
   fs.mkdirSync(resolvedDataDir, { recursive: true });
@@ -93,7 +93,7 @@ export function createApp({ dataDir, engine, musicDir, accessCode } = {}) {
       res.status(401).json({ error: "Código de acceso incorrecto o ausente." });
     });
   }
-  app.use("/api/jobs", createJobsRouter({ jobStore, runner }));
+  app.use("/api/jobs", createJobsRouter({ jobStore, runner, metadataFetchFn }));
   app.use("/api/cast", createCastRouter({ musicDir }));
 
   const distDir = path.join(REPO_ROOT, "web", "dist");
