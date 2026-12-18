@@ -25,6 +25,17 @@
 //   se encola igual y el fallo —si lo hay— llega con el error
 //   estructurado del ítem 1. El fetch es inyectable para tests
 //   (metadataFetchFn); en producción es el node-fetch de siempre.
+// - [#MEJORAS-4] Límite de tamaño (camino A): si el preflight conoce
+//   el conteo exacto y supera server.max_playlist_tracks (default
+//   300), 400 con PLAYLIST_TOO_LARGE antes de encolar. El embed
+//   trunca a 100 pistas, así que con el default el conteo exacto
+//   nunca supera el límite: el rechazo real vive en el runner
+//   (camino B, server/lib/runner.js) cuando la metadata ya leyó la
+//   lista completa. Si el conteo es null, fail open como el resto.
+// - [#MEJORAS-16] GET /api/jobs/:id expone etaMs (ms restantes o
+//   null, solo en curso, estimada con progreso real) y deadlineAt
+//   (startedAt + server.job_timeout_ms). Sin progreso no hay ETA:
+//   null, nunca un número inventado.
 // - El `:id` de las rutas es un UUID v4 (lo que genera jobStore con
 //   crypto.randomUUID()): cualquier otra forma → 400 antes de tocar
 //   el store o el filesystem.
@@ -49,6 +60,13 @@ import { createRateLimiter, createSseLimiter } from "../lib/rateLimit.js";
 import { sanitizeFileName } from "../../src/utils/files.js";
 import { attachJobStream } from "../lib/sse.js";
 import { isTerminal } from "../lib/jobStore.js";
+import {
+  DEFAULT_MAX_PLAYLIST_TRACKS,
+  DEFAULT_JOB_TIMEOUT_MS,
+  checkTrackCount,
+  estimateEtaMs,
+  deadlineAtIso,
+} from "../lib/limits.js";
 import SpotifyMetadata from "../../src/spotify/SpotifyMetadata.js";
 
 // [#MEJORAS-3] Lector solo para el preflight: una petición al embed,
@@ -93,7 +111,20 @@ function jobSummaryView(job) {
   };
 }
 
-function jobDetailView(job) {
+function jobDetailView(job, jobTimeoutMs = DEFAULT_JOB_TIMEOUT_MS) {
+  // [#MEJORAS-16] ETA honesta (ms restantes o null) y deadline del
+  // job en curso. El total es lo mayor entre las pistas ya vistas y
+  // el conteo de metadata (que conoce el total antes de que empiecen
+  // las descargas); `done` son las pistas en estado terminal. En un
+  // job que no está corriendo la ETA no tiene sentido: null.
+  const running = job.status === "running";
+  const total = Math.max(
+    (job.tracks ?? []).length,
+    job.metadataProgress?.count ?? 0,
+  );
+  const done = (job.tracks ?? []).filter(
+    (t) => t.status === "ok" || t.status === "failed",
+  ).length;
   return {
     id: job.id,
     url: job.url,
@@ -110,10 +141,23 @@ function jobDetailView(job) {
     metadataProgress: job.metadataProgress ?? null,
     // [#SPLAY-PROGRESO] { name, folder, kind } | null (track suelto).
     collection: job.collection ?? null,
+    etaMs: running
+      ? estimateEtaMs({ startedAt: job.startedAt, done, total })
+      : null,
+    deadlineAt:
+      running && job.startedAt
+        ? deadlineAtIso({ startedAt: job.startedAt, timeoutMs: jobTimeoutMs })
+        : null,
   };
 }
 
-export function createJobsRouter({ jobStore, runner, metadataFetchFn = null }) {
+export function createJobsRouter({
+  jobStore,
+  runner,
+  metadataFetchFn = null,
+  maxPlaylistTracks = DEFAULT_MAX_PLAYLIST_TRACKS,
+  jobTimeoutMs = DEFAULT_JOB_TIMEOUT_MS,
+}) {
   const router = express.Router();
   const metadata = new SpotifyMetadata({
     processFactory: NO_SPOTDL_FACTORY,
@@ -188,6 +232,24 @@ export function createJobsRouter({ jobStore, runner, metadataFetchFn = null }) {
       });
     }
 
+    // [#MEJORAS-4] Camino A del límite de tamaño: si el preflight
+    // conoce el conteo exacto y supera el límite, 400 con
+    // PLAYLIST_TOO_LARGE sin crear el job (ni su carpeta) y sin
+    // ocupar la cola. Si el conteo es null (embed truncado a 100
+    // pistas: el preflight no puede saber si son 100 o 900), fail
+    // open: se encola igual y el runner aplica el límite en el
+    // camino B, cuando la metadata completa ya leyó la lista.
+    if (typeof check.trackCount === "number") {
+      const sizeCheck = checkTrackCount(check.trackCount, maxPlaylistTracks);
+      if (!sizeCheck.ok) {
+        return res.status(400).json({
+          error: sizeCheck.detail,
+          errorCode: sizeCheck.code,
+          errorDetail: sizeCheck.detail,
+        });
+      }
+    }
+
     const job = jobStore.create(canonical);
     const position = runner.enqueue(job.id);
     return res.status(201).json({
@@ -206,7 +268,7 @@ export function createJobsRouter({ jobStore, runner, metadataFetchFn = null }) {
   router.get("/:id", (req, res) => {
     const job = loadJob(req, res);
     if (!job) return;
-    res.json(jobDetailView(job));
+    res.json(jobDetailView(job, jobTimeoutMs));
   });
 
   router.get("/:id/events", (req, res) => {

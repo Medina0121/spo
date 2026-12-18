@@ -5,11 +5,21 @@ Lista de todo lo que sí o sí se tiene que hacer, basada en la revisión de
 y mergeó a `master` como PR #20 (merge commit `8f9c5cc`, 17 dic 2026);
 el ítem 2 quedó saltado por Toon (17 dic 23:22); el ítem 3 se subió
 y mergeó a `master` como PR #21 (merge commit `b9e0cbd`, 17 dic 2026);
-los ítems 4–18 siguen pendientes, sin subir; el ítem 19 (biblioteca local en Termux, fuera de la revisión) está hecho en local en la rama `mejoras/biblioteca-local-termux`, sin subir.
+los ítems 4 y 16 están hechos en local en la rama `mejoras/limites-job-4-16`, sin subir; el resto (5–15, 17–18) siguen pendientes, sin subir; el ítem 19 (biblioteca local en Termux, fuera de la revisión) se subió y mergeó a `master` como PR #22 (merge commit `10655ab`, 18 dic 2026); los ítems 20–26 son ideas nuevas de Toon del 18 dic 2026, pendientes de priorizar, sin hacer.
 
 Reglas: código nuevo solo con arrow functions; clases solo cuando ya
 existan o sean necesarias. Sin dependencias nuevas. Compatible hacia
 atrás: no quitar campos que S!Play ya lee.
+
+Nota de Toon (18 dic 2026): la lista se hace en orden, conforme se vayan
+terminando las que sigan, y cuando se pueda se agrupan 2 o 3 en 1 si
+aprovechan lo mismo; si no, 1x1. Agrupaciones naturales: 4+16 (límites
+del job: tamaño y timeout/ETA, mismos archivos); 5+6 (diagnóstico:
+log por job y no tragar errores); 10+11+12 (seguridad del servidor);
+7+9 (persistencia de metadata: caché compartida y progreso parcial
+de Pathfinder); 20+22+24 (saber qué es realmente el audio: huella,
+calidad falsa y grafo de versiones); 21+25 (audio y letra: generar
+.lrc y recorte con desplazamiento del .lrc).
 
 ## P0 — Que una playlist no se atore 30 min sin explicar por qué
 
@@ -36,10 +46,10 @@ atrás: no quitar campos que S!Play ya lee.
     pistas, sin crear el job (ni su carpeta) y sin ocupar la cola de
     1 en 1; si Spotify no se puede verificar (caído, 429/5xx, página
     sin entidad), fail open y se encola igual; los tests nuevos pasan.
-- [ ] **4) Límite de tamaño de playlist**
-  - Archivos: `server/routes/jobs.js`, `src/spotify/SpotifyMetadata.js`.
-  - Criterio: por encima de 200–300 pistas el job se rechaza o se procesa
-    por lotes con checkpoint; nunca un job sin tope que ocupe el slot horas.
+- [x] **4) Límite de tamaño de playlist** — HECHO (rama `mejoras/limites-job-4-16`, junto con el 16, tests nuevos 31/31 en `test/limites-job.test.js`)
+  - Archivos: `server/lib/limits.js` (nuevo: resolutores, `checkTrackCount`, `estimateEtaMs`, `deadlineAtIso`), `server/routes/jobs.js` (camino A), `server/lib/runner.js` (camino B), `server/app.js`, `server/index.js`, `src/config.js` (opciones `server.max_playlist_tracks` y `server.job_timeout_ms`), `config.example.json`, `test/limites-job.test.js` (nuevo).
+  - Decisión: RECHAZAR por encima del límite, no lotes. Límite configurable `server.max_playlist_tracks`, default 300. Dos caminos: A) preflight en POST /api/jobs (400 + `PLAYLIST_TOO_LARGE` sin crear job ni ocupar la cola); B) runner, cuando la metadata "ok" trae el conteo completo, aborta el engine antes de descargar la primera pista y el job queda `failed` con el mismo errorCode. El camino A casi nunca dispara con el default: el embed de Spotify trunca a 100 URIs, así que el preflight solo conoce conteos exactos de 1 a 99 (null si ≥100); el camino B es el que aplica el límite por defecto. Conteo no verificable → fail open en ambos caminos.
+  - Criterio de aceptación: por encima del límite el job se rechaza (400 en preflight o `failed` con `PLAYLIST_TOO_LARGE` en el runner) sin ocupar el slot horas; por debajo pasa; el límite es configurable; el conteo viene de la metadata real, no del cliente; los tests nuevos pasan.
 
 ## P1 — Diagnóstico
 
@@ -95,10 +105,10 @@ atrás: no quitar campos que S!Play ya lee.
   - Criterio: si el hash persistido deja de valer, se detecta y se prueba
     un alternativo o se avisa con código; no depender de un único hash
     hardcodeado en dos sitios.
-- [ ] **16) Timeout global del job y ETA honesta**
-  - Archivos: `server/lib/runner.js`, `server/routes/jobs.js`.
-  - Criterio: deadline configurable por job y `GET /api/jobs/:id` expone
-    `startedAt` / ETA; un job no puede ocupar el slot indefinidamente.
+- [x] **16) Timeout global del job y ETA honesta** — HECHO (rama `mejoras/limites-job-4-16`, junto con el 4, tests nuevos 31/31 en `test/limites-job.test.js`)
+  - Archivos: `server/lib/limits.js` (nuevo), `server/lib/runner.js` (timer de deadline + aborto), `server/routes/jobs.js` (`etaMs` y `deadlineAt` en el detalle), `server/app.js`, `server/index.js`, `src/config.js` (opción `server.job_timeout_ms`), `config.example.json`, `test/limites-job.test.js` (nuevo).
+  - Decisión: deadline configurable en config (`server.job_timeout_ms`), default 360 min (6 h), sin override por job en el POST. Cálculo con datos reales: Cumbia, 52 pistas en 38.5 min (~39 s/pista solo descarga) → 300 pistas ≈ 195 min de descarga + metadata peor caso (spotdl fallback 12 chunks × 2 intentos × 5 min, mismo patrón del atasco de Cumbia) ≈ 120 min → peor caso legítimo ≈ 315 min; 360 min da margen y 240 min podría matar un job legítimo grande. Al vencer: se aborta el engine (signal + `killAllChildren`), el job queda `failed` con `JOB_TIMEOUT` y la cola se libera (el siguiente job corre). El apagado del servidor sigue mandando (`JOB_ABORTED`). `GET /api/jobs/:id` expone `startedAt` (ya existía), `etaMs` (ms restantes o null, solo en curso, estimada con progreso real: pistas hechas/total y tiempo transcurrido; sin progreso, null, nunca inventada) y `deadlineAt` (startedAt + timeout). Sin SSE: el GET es el camino que la app ya usa.
+  - Criterio de aceptación: un job que supera el deadline termina `failed` con `JOB_TIMEOUT` y libera la cola; un job rápido no lo toca; `GET /api/jobs/:id` expone `startedAt` / ETA / deadline; los tests nuevos pasan.
 - [ ] **17) Bajar el techo de búsqueda por pista en servidor y acotar enriquecimiento Deezer**
   - Archivos: `src/spotify/YtDlpFallback.js`, `src/orchestrator.js`.
   - Criterio: en servidor el techo por pista es menor que ~48 min y el
@@ -116,3 +126,49 @@ El servidor corre en dos sitios: en el Debian (remoto, la app baja los archivos 
   - Archivos: `src/config.js` (nueva opción `server.local_library_dir`), `server/lib/runner.js` (resolvedor `resolveLocalLibraryDir` y copiador `copyFinishedTracksToLocalLibrary`, llamados al terminar el job), `server/app.js` (pasa la opción al runner), `server/index.js` (la lee del `config.json` del repo al arrancar), `test/biblioteca-local.test.js` (nuevo).
   - Criterio de aceptación: con `server.local_library_dir` configurado, al terminar un job (también parcial, 49/52) las pistas ok se copian con audio + `.lrc` a esa carpeta preservando las rutas relativas (`Cumbia/Artista - Tema.opus`); las fallidas no se copian; la carpeta del job queda intacta para la descarga por API; sin la opción no se copia nada; un fallo de copia no cambia el estado del job y queda como aviso en el log; en el Debian no se configura y no cambia nada; los tests nuevos pasan.
   - Para probarlo en Termux hay que añadir `"server": { "local_library_dir": "~/storage/music/Spotify" }` al `config.json` del repo en Termux y luego `git pull` + reiniciar el servidor. En el Debian NO se pone nada.
+
+## Ideas nuevas de Toon (18 dic 2026) — pendientes de priorizar
+
+Toon las propuso como ideas para incorporar a la lista. Ninguna está implementada; cada una trae su "lo complicado" tal como él lo planteó.
+
+- [ ] **20) Verificación por huella de audio, no por título**
+  - Hoy el scoring decide por título, artista, duración y autoridad del canal: todo texto. Con Chromaprint (AcoustID, gratis y open source, herramienta `fpcalc`) se genera una huella acústica de lo descargado.
+  - Archivos: `src/utils/audioFingerprint.js` (nuevo), `src/spotify/SpotifyDownloader.js` y/o scoring, `src/audit/libraryAudit.js`.
+  - Criterio: dos archivos con nombres distintos pero misma grabación se detectan como duplicados; un archivo con el nombre correcto que en realidad es otra versión se detecta aunque dure casi lo mismo; en `--audit` los duplicados se encuentran por huella, no por nombre; la huella de una pista bien descargada queda guardada como referencia para futuras auditorías.
+  - Lo complicado: no hay huella de referencia de Spotify contra la que comparar; se comparan candidatos entre sí (si el oficial y el de un canal de letras tienen la misma huella, son la misma grabación y se queda el de mejor calidad). `fpcalc` es dependencia de sistema, no de Node: hay que instalarlo donde corre el servidor.
+
+- [ ] **21) Generar el .lrc cuando no existe, alineando con Whisper**
+  - Hoy si qqmusic/lrclib/netease no tienen la letra sincronizada, la pista se queda sin `.lrc` o con letra plana. Idea: bajar la letra plana (casi siempre existe) y transcribir el audio en local con Whisper (gratis, modelo tiny o base) con timestamps por palabra; luego alinear la letra real contra la transcripción con alineación de secuencias (Needleman-Wunsch) y generar el `.lrc` sincronizado.
+  - Archivos: `src/lyrics/whisperAlign.js` (nuevo), `src/utils/LyricsFetcher.js`, `src/orchestrator.js`.
+  - Criterio: una pista sin letra sincronizada en proveedores termina con un `.lrc` generado y sincronizado; un `.lrc` descargado que corresponde a otra versión se detecta porque la letra no coincide con lo que canta el audio en ese segundo.
+  - Lo complicado: Whisper en CPU es lento; corre como fase opcional en segundo plano, solo para pistas sin letra. En Termux no: en el servidor (Debian/Fedora).
+
+- [ ] **22) Detector de calidad falsa**
+  - El reporte mide bitrate con ffprobe, pero un archivo puede decir 320 kbps y ser un 128 re-encodeado. El bitrate miente; el espectro no. Analizando el espectrograma con ffmpeg: si el audio corta de golpe en 16 kHz, la fuente era pobre; si llega a 20 kHz con contenido real, es buena fuente.
+  - Archivos: `src/report/qualityReport.js`, `src/utils/spectrumQuality.js` (nuevo).
+  - Criterio: un "320 falso" se detecta como pobre aunque el contenedor diga 320; `--fix-quality` deja de perseguir bitrates pobres que suenan bien y detecta los falsos que hoy pasan como buenos; al elegir entre candidatos se prefiere el que suena mejor, no el que dice ser mejor.
+  - Lo complicado: definir umbrales que no castiguen grabaciones viejas o géneros con poco contenido agudo; se calibra con la propia biblioteca de Toon.
+
+- [ ] **23) Modo "vigía": la biblioteca se mantiene sola**
+  - Hoy spo es reactivo: se corre el comando. Idea: spo recuerda qué playlists se siguen y detecta cambios: playlist actualizada en Spotify → descarga solo las pistas nuevas; una pista que falló por SABR o rate-limit → reintenta sola días después; apareció una fuente oficial de una pista que se tenía de un re-upload → la mejora sola y avisa; una pista en calidad pobre → upgrade automático con el mismo sistema `.bak` que ya existe.
+  - Archivos: estado deseado persistido (nuevo, `server/lib/`), `src/orchestrator.js`, `server/lib/jobStore.js`.
+  - Criterio: una playlist actualizada descarga solo lo nuevo; una pista fallida por SABR se reintenta sola días después sin acción manual; el estado deseado es "estas playlists deben existir así en mi disco" y spo reconcilia la diferencia (modelo Terraform aplicado a la música).
+  - Lo complicado: no quemar rate-limit reintentando; extender la lógica que ya existe (circuit breakers y TTLs). Además el servidor hoy no tiene planificador: hace falta un cron/timer (systemd o interno) que dispare la reconciliación.
+
+- [ ] **24) Grafo de versiones**
+  - Hoy cada pista es independiente, pero una canción tiene versiones: original, remix, live, acústica, sped up, feat. distinto. Guardando relaciones (mismo ISRC = misma grabación; mismo título+artista pero distinta duración/huella = otra versión), spo puede avisar "esta pista de la playlist es el remix, pero en tu biblioteca ya tienes la original", no descargar dos veces lo mismo cuando aparece en 5 playlists con nombres ligeramente distintos, y en la auditoría distinguir "archivo equivocado" de "versión válida pero distinta a la pedida".
+  - Archivos: `src/deezer/enrichMetadata.js`, `src/audit/libraryAudit.js`, `src/utils/versionGraph.js` (nuevo).
+  - Criterio: la misma grabación en 5 playlists se descarga una sola vez; en la auditoría un remix no se marca igual que un archivo equivocado.
+  - Lo complicado: el ISRC es la llave del grafo y ya se enriquece desde Deezer a medias; para que el grafo funcione el enriquecimiento tiene que estar activo (en el run de Termux del 18 dic estaba desactivado: `deezer.enabled = false`).
+
+- [ ] **25) Recorte inteligente de intros y silencios**
+  - Muchos audios de YouTube traen segundos de silencio, intro del canal u outro; la duración difiere de Spotify y hoy eso solo genera un hallazgo en auditoría. Con detección de silencio y análisis de energía se alinea el audio descargado contra la duración esperada: si sobran segundos al inicio y son silencio/intro, se recortan, y el `.lrc` se desplaza lo mismo para seguir sincronizado.
+  - Archivos: `src/spotify/YtDlpFallback.js` y/o `src/orchestrator.js`, `src/utils/trimSilence.js` (nuevo, con `silencedetect` de ffmpeg).
+  - Criterio: una canción que empieza con 3–4 s de silencio empieza a tiempo y la letra sigue sincronizada; las intros musicales legítimas no se tocan.
+  - Lo complicado: no recortar intros musicales legítimas. Regla segura: solo recortar silencio casi total, nunca música; eso ya resuelve la mayoría de casos sin riesgo.
+
+- [ ] **26) Predicción de fuente antes de descargar**
+  - Hoy se descarga el candidato elegido y si falla se prueba el siguiente; descargar es lo caro. Sondeando candidatos sin bajarlos completos (formatos disponibles, bitrate real del stream, si es SABR-only, duración exacta) se arma el ranking final antes de gastar ancho de banda y cuota de rate-limit. Y guardando historial de qué canales suelen dar buena calidad y cuáles suelen fallar, el scoring aprende de las corridas anteriores: un canal que dio 20 pistas oficiales perfectas pesa más que uno desconocido con el mismo título.
+  - Archivos: `src/spotify/YtDlpFallback.js`, `src/spotify/SpotifyDownloader.js`, `src/utils/sourceReputation.js` (nuevo).
+  - Criterio: un candidato SABR-only se descarta antes de descargar; un canal con historial perfecto pesa más que uno desconocido con el mismo título.
+  - Lo complicado: el sondeo debe ser barato (lista de formatos, sin descarga); la reputación es local, sin IA ni servicios externos: solo los propios logs, que ya se generan.

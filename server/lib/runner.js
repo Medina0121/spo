@@ -27,6 +27,14 @@
 // reporte parcial o total) y `error` (el engine lanzó, o el servidor
 // se apagó a mitad de run). Los tres permiten descargar lo que haya
 // en disco; solo `queued`/`running` devuelven 409 en download/files.
+//
+// [#MEJORAS-4+16] Límites del job (ver server/lib/limits.js):
+// max_playlist_tracks (default 300) se aplica en el preflight
+// (camino A, routes/jobs.js) y aquí, cuando la metadata "ok" trae
+// el conteo completo (camino B, antes de descargar nada): el job
+// termina `failed` con PLAYLIST_TOO_LARGE. job_timeout_ms (default
+// 360 min) es un deadline global: al vencer se aborta el engine y
+// el job termina `failed` con JOB_TIMEOUT, y la cola se libera.
 
 import fs from "node:fs";
 import os from "node:os";
@@ -38,6 +46,11 @@ import { trackMatchesFile } from "../../src/spotify/YtDlpFallback.js";
 import { killAllChildren } from "../../src/utils/Process.js";
 import { checkProxyHealth } from "../../src/utils/proxyHealth.js";
 import { normalizeMetadataError } from "../../src/spotify/metadataErrors.js";
+import {
+  DEFAULT_MAX_PLAYLIST_TRACKS,
+  DEFAULT_JOB_TIMEOUT_MS,
+  checkTrackCount,
+} from "./limits.js";
 
 // Timeout del health-check TCP del proxy al arrancar cada job: el
 // mismo que usa el motor en el CLI (3 s). Un proxy caído no debe
@@ -343,7 +356,15 @@ export async function realEngine({ url, jobDir, onProgress, signal, _run } = {})
   return run([url], { config, onProgress, signal });
 }
 
-export function createRunner({ jobStore, engine = realEngine, localLibraryDir = null } = {}) {
+export function createRunner({
+  jobStore,
+  engine = realEngine,
+  localLibraryDir = null,
+  // [#MEJORAS-4+16] Límites del job (defaults en server/lib/limits.js;
+  // server/index.js los resuelve desde el config.json del repo).
+  maxPlaylistTracks = DEFAULT_MAX_PLAYLIST_TRACKS,
+  jobTimeoutMs = DEFAULT_JOB_TIMEOUT_MS,
+} = {}) {
   const queue = []; // ids en espera
   let currentId = null;
   let currentController = null;
@@ -390,6 +411,11 @@ export function createRunner({ jobStore, engine = realEngine, localLibraryDir = 
     // [#MEJORAS-1] Última causa estructurada de metadata que llegó
     // por SSE (la usa el estado final si el reporte no la trae).
     let lastMetadataError = null;
+    // [#MEJORAS-4+16] Causas de aborto propias del runner: timeout
+    // global y playlist demasiado grande. El apagado del servidor
+    // sigue usando el flag `aborted` de fuera (manda sobre estas).
+    let timedOut = false;
+    let tooLarge = null;
 
     const handleProgress = (event) => {
       if (!event || typeof event !== "object") return;
@@ -420,6 +446,29 @@ export function createRunner({ jobStore, engine = realEngine, localLibraryDir = 
             metadataProgressText(progress),
             progress.status === "failed" ? "error" : "info",
           );
+          // [#MEJORAS-4] Camino B del límite de tamaño: la metadata
+          // ya leyó la lista completa (el preflight no puede saberlo:
+          // el embed trunca a 100 pistas). Si supera el límite, se
+          // aborta el engine ANTES de descargar la primera pista.
+          // Llega antes que cualquier descarga porque fetch() emite
+          // el "ok" con el conteo al final de la lectura de metadata.
+          if (
+            progress.status === "ok" &&
+            typeof progress.count === "number" &&
+            !tooLarge
+          ) {
+            const sizeCheck = checkTrackCount(progress.count, maxPlaylistTracks);
+            if (!sizeCheck.ok) {
+              tooLarge = {
+                count: progress.count,
+                limit: maxPlaylistTracks,
+                detail: sizeCheck.detail,
+              };
+              currentController?.abort();
+              killAllChildren("SIGTERM");
+              jobStore.appendLine(id, `✖ ${sizeCheck.detail}`, "error");
+            }
+          }
           break;
         }
         case "line":
@@ -442,6 +491,24 @@ export function createRunner({ jobStore, engine = realEngine, localLibraryDir = 
       }
     };
 
+    // [#MEJORAS-16] Deadline global del job: al vencer se aborta el
+    // engine y se matan sus hijos (como en el apagado). Es un tope de
+    // seguridad contra un job atorado, no un fallo rápido: un job
+    // legítimo grande tiene horas por delante (ver limits.js). El
+    // timer no retiene el proceso (unref) y se limpia al terminar el
+    // engine: a partir de ahí todo es síncrono y no puede dispararse.
+    const deadlineTimer = setTimeout(() => {
+      timedOut = true;
+      currentController?.abort();
+      killAllChildren("SIGTERM");
+      jobStore.appendLine(
+        id,
+        `Tiempo máximo del job superado (${Math.round(jobTimeoutMs / 60000)} min).`,
+        "error",
+      );
+    }, jobTimeoutMs);
+    deadlineTimer.unref?.();
+
     let result = null;
     let thrown = null;
     try {
@@ -454,6 +521,7 @@ export function createRunner({ jobStore, engine = realEngine, localLibraryDir = 
     } catch (err) {
       thrown = err;
     }
+    clearTimeout(deadlineTimer);
 
     // Reconciliación final contra el disco (last-run.json). El reporte
     // manda sobre el progreso parcial: si el engine escribió el
@@ -482,6 +550,21 @@ export function createRunner({ jobStore, engine = realEngine, localLibraryDir = 
       error = "Cancelado: el servidor se está apagando.";
       errorCode = "JOB_ABORTED";
       errorDetail = error;
+    } else if (timedOut) {
+      // [#MEJORAS-16] El deadline manda sobre el resultado del
+      // engine (que puede haber devuelto exitCode 0 al abortar): el
+      // job no terminó a tiempo y la cola debe liberarse.
+      status = "failed";
+      error = `El job superó el tiempo máximo de ${Math.round(jobTimeoutMs / 60000)} minutos sin terminar.`;
+      errorCode = "JOB_TIMEOUT";
+      errorDetail = error;
+    } else if (tooLarge) {
+      // [#MEJORAS-4] Camino B: la metadata leyó más pistas que el
+      // límite; el engine se abortó antes de descargar la primera.
+      status = "failed";
+      error = tooLarge.detail;
+      errorCode = "PLAYLIST_TOO_LARGE";
+      errorDetail = tooLarge.detail;
     } else if (thrown) {
       status = "error";
       error = thrown?.message ?? String(thrown);
