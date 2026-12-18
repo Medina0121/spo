@@ -8,6 +8,7 @@ import { checkProxyHealth } from "./utils/proxyHealth.js";
 import { getConfig } from "./config.js";
 import logger from "./logger.js";
 import AppError from "./errors/AppError.js";
+import { classifyMetadataError } from "./spotify/metadataErrors.js";
 import ProcessFactory from "./utils/ProcessFactory.js";
 import { resolvePythonExecutable } from "./utils/python.js";
 import DownloadQueue from "./queue/DownloadQueue.js";
@@ -284,15 +285,24 @@ async function downloadPhase(
       // fase 4 y para el reporte final.
       let metadataTracks = [];
       let metadataOk = true;
+      let metadataError = null;
       try {
         metadataTracks = await metadata.fetch(source, signal, {
         forceRefresh: refreshMetadata,
+        // [#MEJORAS-1] El progreso de metadata (embed / página
+        // Pathfinder / chunk spotdl) se reenvía tal cual por SSE.
+        onProgress: (event) => emit(event),
       });
         logger.info(`  ${metadataTracks.length} pista(s) detectada(s).`);
         emit({ type: "line", text: `  ${metadataTracks.length} pista(s) detectada(s).`, level: "info" });
       } catch (err) {
         metadataOk = false;
+        // [#MEJORAS-1] La causa estructurada viaja con el job en
+        // vez de solo metadataOk:false: sin ella el job terminaba
+        // en failed con error:null y nadie sabía por qué.
+        metadataError = err?.metadataError ?? classifyMetadataError(err);
         logger.warn(`  No se pudieron leer metadatos: ${err.message}`);
+        emit({ type: "metadata", step: "metadata", status: "failed", code: metadataError.code, detail: metadataError.detail });
         emit({ type: "line", text: `  No se pudieron leer metadatos: ${err.message}`, level: "warn" });
       }
 
@@ -380,6 +390,7 @@ async function downloadPhase(
           source,
           metadataTracks,
           metadataOk,
+          metadataError,
           collectionName,
           stats: EMPTY_STATS(),
         };
@@ -399,7 +410,7 @@ async function downloadPhase(
       }
       try {
         const result = await downloader.download(source, runDestination, signal);
-        return { ...result, source, metadataTracks, metadataOk, collectionName };
+        return { ...result, source, metadataTracks, metadataOk, metadataError, collectionName };
       } catch (err) {
         // [#FIX-CRITICAL] Antes, si downloader.download() lanzaba (timeout
         // de spotdl, crash, etc.), perdíamos metadataTracks y TODAS las
@@ -408,6 +419,7 @@ async function downloadPhase(
         //   - recoveredFiles quedaba vacío → fase 7 no sincronizaba
         // Ahora adjuntamos metadataTracks al error para preservar el
         // pipeline. summarizeResults lo extrae de r.reason.
+        err.metadataError = metadataError;
         err.metadataTracks = metadataTracks;
         err.metadataOk = metadataOk;
         err.source = source;
@@ -434,11 +446,13 @@ function summarizeResults(results) {
       collectionName = null;
 
     let metadataOk = true;
+    let metadataError = null;
     if (r.status === "fulfilled") {
       stats = r.value.stats ?? EMPTY_STATS();
       source = r.value.source ?? null;
       metadataTracks = r.value.metadataTracks ?? [];
       metadataOk = r.value.metadataOk ?? true;
+      metadataError = r.value.metadataError ?? null;
       collectionName = r.value.collectionName ?? null;
     } else {
       stats = r.reason?.stats ?? EMPTY_STATS();
@@ -448,6 +462,7 @@ function summarizeResults(results) {
       source = r.reason?.source ?? r.reason?.url ?? null;
       metadataTracks = r.reason?.metadataTracks ?? [];
       metadataOk = r.reason?.metadataOk ?? true;
+      metadataError = r.reason?.metadataError ?? null;
       collectionName = r.reason?.collectionName ?? null;
       logger.error(`✖ ${r.reason?.message ?? r.reason}`);
     }
@@ -459,7 +474,7 @@ function summarizeResults(results) {
     // [#PUBLICA-CARPETA] El nombre resuelto viaja al reporte: sin esto
     // perJob.collectionName quedaba en null aunque el log mostrara
     // `Colección: "In"` (bug visto en el run 2026-11-28).
-    perJob.push({ status: r.status, source, stats, metadataTracks, metadataOk, collectionName });
+    perJob.push({ status: r.status, source, stats, metadataTracks, metadataOk, metadataError, collectionName });
   }
 
   const seenKeys = new Set();
@@ -1549,6 +1564,8 @@ export async function run(
         exitCode: 1,
         timestamp: new Date().toISOString(),
         error: err.message ?? String(err),
+        errorCode: err?.metadataError?.code ?? (typeof err?.code === "string" && err.code ? err.code : "JOB_FAILED"),
+        errorDetail: err?.metadataError?.detail ?? (err?.message ?? String(err)),
       }, ctx.logDir);
     } catch {
       /* ignorar */
@@ -2276,6 +2293,21 @@ function finalize(ctx, outcome) {
     }
   }
 
+  // [#MEJORAS-1] Error estructurado en last-run.json: si la metadata
+  // falló en todas las entradas, el código es el de metadata; si la
+  // playlist salió vacía, PLAYLIST_EMPTY. Nunca error sin código.
+  const metadataError = perJob.find((job) => job.metadataError)?.metadataError ?? null;
+  const errorCode = metadataFailedEverywhere
+    ? (metadataError?.code ?? "METADATA_UNKNOWN")
+    : exitCode === 2
+      ? "PLAYLIST_EMPTY"
+      : null;
+  const errorDetail = metadataFailedEverywhere
+    ? (metadataError?.detail ?? "No se pudo leer la metadata de ninguna entrada.")
+    : exitCode === 2
+      ? "La playlist se leyó bien pero no trae pistas."
+      : null;
+
   writeReport({
     version: 1,
     partial: false,
@@ -2365,6 +2397,9 @@ function finalize(ctx, outcome) {
       reason: notFoundReasons.get(trackDisplayName(t)) ?? null,
     })),
     perJob,
+    metadataError,
+    errorCode,
+    errorDetail,
   }, logDir);
 
   if (metadataFailedEverywhere) {

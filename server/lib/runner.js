@@ -36,6 +36,7 @@ import { listAudioFiles, sanitizeCollectionName } from "../../src/utils/files.js
 import { trackMatchesFile } from "../../src/spotify/YtDlpFallback.js";
 import { killAllChildren } from "../../src/utils/Process.js";
 import { checkProxyHealth } from "../../src/utils/proxyHealth.js";
+import { normalizeMetadataError } from "../../src/spotify/metadataErrors.js";
 
 // Timeout del health-check TCP del proxy al arrancar cada job: el
 // mismo que usa el motor en el CLI (3 s). Un proxy caído no debe
@@ -194,8 +195,38 @@ export function buildJobReport(jobDir, progressTracks = []) {
       }
     : null;
 
-  return { tracks, summary, report, collection };
+  // [#MEJORAS-1] Causa estructurada de metadata desde last-run.json:
+  // el reporte del motor ya trae metadataError/errorCode/errorDetail.
+  const metadataError =
+    report?.metadataError ??
+    (report?.perJob ?? []).find((j) => j.metadataError)?.metadataError ??
+    null;
+
+  return {
+    tracks,
+    summary,
+    report,
+    collection,
+    metadataError,
+    errorCode: report?.errorCode ?? metadataError?.code ?? null,
+    errorDetail: report?.errorDetail ?? metadataError?.detail ?? null,
+  };
 }
+
+// Texto legible de un evento de progreso de metadata para la terminal
+// (líneas que el SSE reenvía y el replay conserva).
+const metadataProgressText = (progress) => {
+  const base = `Metadata: ${progress.step ?? "metadata"} ${progress.status ?? ""}`.trim();
+  if (progress.status === "page" && progress.total != null)
+    return `${base} ${progress.offset}/${progress.total}`;
+  if (progress.status === "chunk" && progress.chunks != null)
+    return `${base} ${progress.chunk}/${progress.chunks}${progress.cached ? " (caché)" : ""}`;
+  if (progress.status === "failed" && progress.detail)
+    return `${base} (${progress.code ?? "METADATA_UNKNOWN"}): ${progress.detail}`;
+  if (progress.status === "ok" && progress.count != null)
+    return `${base}: ${progress.count} pista(s)`;
+  return base;
+};
 
 // Engine real: prepara la config del job y llama al orquestador.
 // El import de orchestrator es dinámico para que importar el runner
@@ -303,9 +334,41 @@ export function createRunner({ jobStore, engine = realEngine } = {}) {
       startedAt: new Date().toISOString(),
     });
 
+    // [#MEJORAS-1] Última causa estructurada de metadata que llegó
+    // por SSE (la usa el estado final si el reporte no la trae).
+    let lastMetadataError = null;
+
     const handleProgress = (event) => {
       if (!event || typeof event !== "object") return;
       switch (event.type) {
+        case "metadata": {
+          const progress = {
+            step: event.step ?? "metadata",
+            status: event.status ?? null,
+            code: event.code ?? event.metadataError?.code ?? null,
+            detail: event.detail ?? event.metadataError?.detail ?? null,
+            offset: event.offset ?? null,
+            total: event.total ?? null,
+            chunk: event.chunk ?? null,
+            chunks: event.chunks ?? null,
+            cached: Boolean(event.cached),
+            count: event.count ?? null,
+            elapsedMs: event.elapsedMs ?? null,
+          };
+          if (progress.code || progress.detail) {
+            lastMetadataError = normalizeMetadataError({
+              code: progress.code,
+              detail: progress.detail,
+            });
+          }
+          jobStore.setMetadataProgress(id, progress);
+          jobStore.appendLine(
+            id,
+            metadataProgressText(progress),
+            progress.status === "failed" ? "error" : "info",
+          );
+          break;
+        }
         case "line":
           jobStore.appendLine(id, event.text, event.level ?? "info");
           break;
@@ -343,22 +406,63 @@ export function createRunner({ jobStore, engine = realEngine } = {}) {
     // manda sobre el progreso parcial: si el engine escribió el
     // reporte, las pistas y el resumen salen de ahí.
     const current = jobStore.get(id);
-    const { tracks, summary, collection } = buildJobReport(jobDir, current?.tracks ?? []);
+    const {
+      tracks,
+      summary,
+      collection,
+      metadataError: reportMetadataError,
+      errorCode: reportErrorCode,
+      errorDetail: reportErrorDetail,
+    } = buildJobReport(jobDir, current?.tracks ?? []);
     if (tracks.length > 0) jobStore.replaceTracks(id, tracks);
     if (collection && !current?.collection) jobStore.setCollection(id, collection);
 
+    // [#MEJORAS-1] Nunca más error:null en un job failed: siempre hay
+    // errorCode + errorDetail. La causa de metadata manda (evento SSE
+    // o last-run.json); si no hay causa específica, JOB_FAILED.
     let status;
     let error = null;
+    let errorCode = null;
+    let errorDetail = null;
     if (aborted) {
       status = "error";
       error = "Cancelado: el servidor se está apagando.";
+      errorCode = "JOB_ABORTED";
+      errorDetail = error;
     } else if (thrown) {
       status = "error";
       error = thrown?.message ?? String(thrown);
+      const classified = thrown?.metadataError
+        ? normalizeMetadataError(thrown.metadataError)
+        : typeof thrown?.code === "string" && thrown.code
+          ? { code: thrown.code, detail: error }
+          : { code: "JOB_FAILED", detail: error };
+      errorCode = classified.code;
+      errorDetail = classified.detail;
     } else if (result?.exitCode === 0) {
       status = "done";
     } else {
       status = "failed";
+      const metaErr =
+        lastMetadataError ??
+        reportMetadataError ??
+        (reportErrorCode
+          ? { code: reportErrorCode, detail: reportErrorDetail }
+          : null);
+      if (metaErr) {
+        const normalized = normalizeMetadataError(metaErr);
+        errorCode = normalized.code;
+        errorDetail = normalized.detail;
+      } else if (reportErrorCode === "PLAYLIST_EMPTY" || result?.exitCode === 2) {
+        // Solo exitCode 2 (metadata OK, 0 pistas) es playlist vacía:
+        // un job sin pistas por otro motivo es JOB_FAILED, no vacía.
+        errorCode = "PLAYLIST_EMPTY";
+        errorDetail = "La playlist se leyó bien pero no trae pistas.";
+      } else {
+        errorCode = "JOB_FAILED";
+        errorDetail = `El job terminó con código ${result?.exitCode ?? "?"} sin completar las pistas.`;
+      }
+      error = errorDetail;
     }
     if (error) jobStore.appendLine(id, `✖ ${error}`, "error");
     jobStore.update(id, {
@@ -366,6 +470,8 @@ export function createRunner({ jobStore, engine = realEngine } = {}) {
       finishedAt: new Date().toISOString(),
       summary,
       error,
+      errorCode,
+      errorDetail,
     });
   }
 

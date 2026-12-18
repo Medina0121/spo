@@ -35,10 +35,18 @@ export function attachJobStream(req, res, jobStore, job) {
   if (job.collection) {
     sendSse(res, "collection", { collection: job.collection });
   }
+  // [#MEJORAS-1] Último progreso de metadata + causa estructurada del
+  // fallo, también en el replay (un cliente que conecta tarde no se
+  // pierde ni el progreso ni el motivo).
+  if (job.metadataProgress) {
+    sendSse(res, "metadata", job.metadataProgress);
+  }
   sendSse(res, "status", {
     status: job.status,
     summary: job.summary ?? null,
     error: job.error ?? null,
+    errorCode: job.errorCode ?? null,
+    errorDetail: job.errorDetail ?? null,
   });
 
   if (isTerminal(job.status)) {
@@ -46,6 +54,8 @@ export function attachJobStream(req, res, jobStore, job) {
       status: job.status,
       summary: job.summary ?? null,
       error: job.error ?? null,
+      errorCode: job.errorCode ?? null,
+      errorDetail: job.errorDetail ?? null,
     });
     res.end();
     return;

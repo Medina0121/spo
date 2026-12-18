@@ -63,6 +63,10 @@ function jobSummaryView(job) {
     status: job.status,
     createdAt: job.createdAt,
     summary: job.summary ?? null,
+    // [#MEJORAS-1] Campos nuevos, junto al `error` de siempre (que
+    // S!Play ya lee y no se quita).
+    errorCode: job.errorCode ?? null,
+    errorDetail: job.errorDetail ?? null,
   };
 }
 
@@ -77,6 +81,10 @@ function jobDetailView(job) {
     tracks: job.tracks ?? [],
     summary: job.summary ?? null,
     error: job.error ?? null,
+    // [#MEJORAS-1] Causa estructurada + último progreso de metadata.
+    errorCode: job.errorCode ?? null,
+    errorDetail: job.errorDetail ?? null,
+    metadataProgress: job.metadataProgress ?? null,
     // [#SPLAY-PROGRESO] { name, folder, kind } | null (track suelto).
     collection: job.collection ?? null,
   };
@@ -237,6 +245,9 @@ export function createJobsRouter({ jobStore, runner }) {
       summary: job.summary ?? null,
       tracks: job.tracks ?? [],
       error: job.error ?? null,
+      errorCode: job.errorCode ?? null,
+      errorDetail: job.errorDetail ?? null,
+      metadataProgress: job.metadataProgress ?? null,
       collection: job.collection ?? null,
     };
     archive.append(JSON.stringify(report, null, 2), { name: "report.json" });
