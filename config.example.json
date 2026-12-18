@@ -52,6 +52,11 @@
   "logging": {
     "level": "info"
   },
+  "server": {
+    "local_library_dir": "",
+    "max_playlist_tracks": 300,
+    "job_timeout_ms": 21600000
+  },
   "paths": {
     "music": "~/Music/Spotify",
     "log": "~/Music/Spotify/logs"

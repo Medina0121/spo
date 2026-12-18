@@ -13,6 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createApp } from "./app.js";
 import { resolveLocalLibraryDir } from "./lib/runner.js";
+import { resolveMaxPlaylistTracks, resolveJobTimeoutMs } from "./lib/limits.js";
 import { killAllChildren } from "../src/utils/Process.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -36,7 +37,25 @@ if (localLibraryDir) {
   console.log(`Biblioteca local activa: ${localLibraryDir}`);
 }
 
-const { app, jobStore, runner } = createApp({ dataDir, localLibraryDir });
+// [#MEJORAS-4+16] Límites del job desde el config.json del repo
+// (mismos defaults que server/lib/limits.js si no se configuran).
+const maxPlaylistTracks = resolveMaxPlaylistTracks({ repoConfig });
+const jobTimeoutMs = resolveJobTimeoutMs({ repoConfig });
+if (
+  repoConfig.server?.max_playlist_tracks !== undefined ||
+  repoConfig.server?.job_timeout_ms !== undefined
+) {
+  console.log(
+    `Límites de job: máx. ${maxPlaylistTracks} pistas, timeout ${Math.round(jobTimeoutMs / 60000)} min`,
+  );
+}
+
+const { app, jobStore, runner } = createApp({
+  dataDir,
+  localLibraryDir,
+  maxPlaylistTracks,
+  jobTimeoutMs,
+});
 jobStore.prune(); // limpieza al arrancar (máx. 20 jobs / 7 días)
 
 const server = http.createServer(app);

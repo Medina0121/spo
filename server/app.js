@@ -73,13 +73,15 @@ const codeMatches = (given, expected) => {
   return crypto.timingSafeEqual(a, b);
 };
 
-export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetchFn, localLibraryDir } = {}) {
+export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetchFn, localLibraryDir, maxPlaylistTracks, jobTimeoutMs } = {}) {
   const expectedCode = String(accessCode ?? process.env.SPO_ACCESS_CODE ?? "").trim();
   const resolvedDataDir = dataDir ?? path.join(__dirname, "data");
   fs.mkdirSync(resolvedDataDir, { recursive: true });
 
   const jobStore = createJobStore(resolvedDataDir);
-  const runner = createRunner({ jobStore, engine, localLibraryDir });
+  // [#MEJORAS-4+16] Los límites viajan al runner y al router; si no
+  // se pasan, cada uno usa su default (ver server/lib/limits.js).
+  const runner = createRunner({ jobStore, engine, localLibraryDir, maxPlaylistTracks, jobTimeoutMs });
 
   const app = express();
   app.use(securityHeaders);
@@ -93,7 +95,7 @@ export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetch
       res.status(401).json({ error: "Código de acceso incorrecto o ausente." });
     });
   }
-  app.use("/api/jobs", createJobsRouter({ jobStore, runner, metadataFetchFn }));
+  app.use("/api/jobs", createJobsRouter({ jobStore, runner, metadataFetchFn, maxPlaylistTracks, jobTimeoutMs }));
   app.use("/api/cast", createCastRouter({ musicDir }));
 
   const distDir = path.join(REPO_ROOT, "web", "dist");

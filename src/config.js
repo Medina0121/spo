@@ -118,7 +118,15 @@ const DEFAULTS = {
   // (audio + .lrc) a esta carpeta, que es la que S!Play escanea, para
   // que la biblioteca la vea sin descargar por la API. "" (default) =
   // desactivado: en el Debian no se configura y no cambia nada.
-  server: { local_library_dir: "" },
+  // [#MEJORAS-4+16] Limites del job: max. pistas por playlist (300)
+  // y timeout global del job (360 min = 6 h; el calculo esta en
+  // server/lib/limits.js). Ver tambien ese modulo, que resuelve
+  // estos mismos valores desde el JSON crudo del repo.
+  server: {
+    local_library_dir: "",
+    max_playlist_tracks: 300,
+    job_timeout_ms: 360 * 60_000,
+  },
 };
 
 function expandPath(p, homedir = os.homedir()) {
@@ -345,6 +353,8 @@ export class Config {
     rawNum("spotify.metadata_cache_ttl_ms", { min: 1 });
     rawNum("spotify.search_cache_ttl_ms", { min: 1 });
     rawNum("spotify.known_failed_urls_max", { integer: true, min: 1 });
+    rawNum("server.max_playlist_tracks", { integer: true, min: 1 });
+    rawNum("server.job_timeout_ms", { min: 1 });
     rawNum("spotify.spotdl_token_retries", { integer: true, min: 0 });
     rawNum("spotify.lyrics_circuit_breaker.hard_threshold", { integer: true, min: 1 });
     rawNum("spotify.lyrics_circuit_breaker.soft_threshold", { integer: true, min: 1 });
@@ -538,6 +548,15 @@ export class Config {
     const rawF4 = this.#config.spotify.force_ipv4;
     this.#config.spotify.force_ipv4 =
       rawF4 === true || rawF4 === "true" || rawF4 === 1 || rawF4 === "1";
+
+    // [#MEJORAS-4+16] Normalizar limites del job (ver DEFAULTS y
+    // server/lib/limits.js): entero >= 1 o default.
+    const mpt = Number(this.#config.server?.max_playlist_tracks);
+    this.#config.server.max_playlist_tracks =
+      Number.isInteger(mpt) && mpt >= 1 ? mpt : 300;
+    const jto = Number(this.#config.server?.job_timeout_ms);
+    this.#config.server.job_timeout_ms =
+      Number.isFinite(jto) && jto >= 1 ? jto : 360 * 60_000;
   }
 
   get(key, fallback) {
