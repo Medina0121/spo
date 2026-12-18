@@ -46,6 +46,7 @@ import { trackMatchesFile } from "../../src/spotify/YtDlpFallback.js";
 import { killAllChildren } from "../../src/utils/Process.js";
 import { checkProxyHealth } from "../../src/utils/proxyHealth.js";
 import { normalizeMetadataError } from "../../src/spotify/metadataErrors.js";
+import logger from "../../src/logger.js";
 import {
   DEFAULT_MAX_PLAYLIST_TRACKS,
   DEFAULT_JOB_TIMEOUT_MS,
@@ -342,12 +343,16 @@ export async function realEngine({ url, jobDir, onProgress, signal, _run } = {})
   if (!proxyActive) delete env.SPOTIFY_PROXY_URL;
 
   // Sin emoji: la línea pasa por el sanitizador de jobStore igual que
-  // todas, pero se escribe limpia desde aquí.
+  // todas, pero se escribe limpia desde aquí. También va al log del
+  // motor para que el archivo del job la tenga (el runner no la
+  // re-loguea: esta línea solo se emite aquí).
+  const proxyLine = proxyActive
+    ? "Proxy activo: las letras usan qqmusic y lrclib"
+    : "Sin proxy: las letras usan lrclib";
+  logger.info(proxyLine);
   onProgress?.({
     type: "line",
-    text: proxyActive
-      ? "Proxy activo: las letras usan qqmusic y lrclib"
-      : "Sin proxy: las letras usan lrclib",
+    text: proxyLine,
     level: "info",
   });
 
@@ -389,6 +394,10 @@ export function createRunner({
         /* processJob ya deja el job en estado terminal */
       })
       .finally(() => {
+        // [#MEJORAS-5] El archivo de log del job se cierra aquí, no
+        // en processJob: este finally corre siempre, también si
+        // processJob lanzara algo inesperado.
+        logger.clearJobLogFile();
         processing = false;
         currentId = null;
         currentController = null;
@@ -402,6 +411,11 @@ export function createRunner({
     if (!job) return;
     const jobDir = jobStore.dirFor(id);
     fs.mkdirSync(jobDir, { recursive: true });
+    // [#MEJORAS-5] Log del job en su carpeta (server/data/jobs/<id>/
+    // spotify-dl.log): el logger del motor escribe ahí además del log
+    // compartido, y se cierra en el finally de pump. Se lee sin
+    // journalctl y está completo al terminar (escritura síncrona).
+    logger.setJobLogFile(path.join(jobDir, "spotify-dl.log"));
     currentController = new AbortController();
     jobStore.update(id, {
       status: "running",
@@ -466,6 +480,9 @@ export function createRunner({
               };
               currentController?.abort();
               killAllChildren("SIGTERM");
+              // [#MEJORAS-5] Línea propia del runner: también va al
+              // log del job (las del motor ya las loguea el motor).
+              logger.error(sizeCheck.detail);
               jobStore.appendLine(id, `✖ ${sizeCheck.detail}`, "error");
             }
           }
@@ -501,6 +518,10 @@ export function createRunner({
       timedOut = true;
       currentController?.abort();
       killAllChildren("SIGTERM");
+      // [#MEJORAS-5] Línea propia del runner: también va al log del job.
+      logger.error(
+        `Tiempo máximo del job superado (${Math.round(jobTimeoutMs / 60000)} min).`,
+      );
       jobStore.appendLine(
         id,
         `Tiempo máximo del job superado (${Math.round(jobTimeoutMs / 60000)} min).`,
@@ -600,7 +621,11 @@ export function createRunner({
       }
       error = errorDetail;
     }
-    if (error) jobStore.appendLine(id, `✖ ${error}`, "error");
+    // [#MEJORAS-5] Línea propia del runner: también va al log del job.
+    if (error) {
+      logger.error(error);
+      jobStore.appendLine(id, `✖ ${error}`, "error");
+    }
     jobStore.update(id, {
       status,
       finishedAt: new Date().toISOString(),
@@ -620,6 +645,10 @@ export function createRunner({
         localLibraryDir,
       });
       if (copied.length > 0) {
+        // [#MEJORAS-5] Línea propia del runner: también va al log del job.
+        logger.info(
+          `Biblioteca local: ${copied.length} archivo(s) copiados a ${localLibraryDir}`,
+        );
         jobStore.appendLine(
           id,
           `Biblioteca local: ${copied.length} archivo(s) copiados a ${localLibraryDir}`,
@@ -629,10 +658,24 @@ export function createRunner({
       if (copyErrors.length > 0) {
         const first = copyErrors[0];
         const detail = `Biblioteca local: no se pudieron copiar ${copyErrors.length} archivo(s) (${first.file}: ${first.message})`;
+        // [#MEJORAS-5] Línea propia del runner: también va al log del job.
+        logger.warn(detail);
         jobStore.appendLine(id, detail, "warn");
         console.warn(`[runner] job ${id}: ${detail}`);
       }
     }
+
+    // [#MEJORAS-5] Línea de cierre del job: marca el final del log
+    // (prueba de que está completo) y resume el resultado.
+    logger.info(
+      `Job terminado: ${status}${summary ? ` (${summary.totalOk ?? 0}/${summary.totalPistas ?? 0} pistas)` : ""}`,
+    );
+
+    // [#MEJORAS-5] Flush del log compartido al terminar el job: la
+    // cola del transporte pino ya no puede faltar en disco. El archivo
+    // del job no lo necesita (escritura síncrona) y se cierra en el
+    // finally de pump.
+    await logger.flush();
   }
 
   return {
