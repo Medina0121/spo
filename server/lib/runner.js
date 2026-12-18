@@ -143,6 +143,18 @@ export function buildJobProxyConfig({ repoConfig = {}, proxyUrl, proxyActive }) 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, "..", "..");
 
+// [#MEJORAS-7] Carpeta compartida de caché de metadata/search entre
+// jobs: server/data/cache/ (o SPO_DATA_DIR/cache si se configuró).
+// Los chunks ya leídos viven ahí, no en la carpeta del job, así un
+// reintento de la misma playlist los reutiliza sin volver a leerlos.
+export function resolveSharedCacheDir({ dataDir = null } = {}) {
+  const base =
+    dataDir ??
+    process.env.SPO_DATA_DIR ??
+    path.join(REPO_ROOT, "server", "data");
+  return path.join(base, "cache");
+}
+
 function readJsonIfExists(filePath) {
   try {
     return JSON.parse(fs.readFileSync(filePath, "utf8"));
@@ -306,7 +318,11 @@ const metadataProgressText = (progress) => {
 // emite una línea en la terminal; si no responde o no hay proxy
 // configurado, el job sigue sin proxy y también se avisa. Sin UI de
 // proxy: el visitante no configura nada.
-export async function realEngine({ url, jobDir, onProgress, signal, _run } = {}) {
+export async function realEngine({ url, jobDir, onProgress, signal, _run, sharedCacheDir = null } = {}) {
+  // [#MEJORAS-7] La caché del motor vive en la carpeta compartida,
+  // no en la del job: sin esto cada job estrenaba cachés vacíos.
+  const cacheDir = sharedCacheDir ?? resolveSharedCacheDir();
+  fs.mkdirSync(cacheDir, { recursive: true });
   const repoConfig = readJsonIfExists(path.join(REPO_ROOT, "config.json")) ?? {};
   const proxy = resolveServerProxy({ env: process.env, repoConfig });
   let proxyActive = false;
@@ -317,7 +333,7 @@ export async function realEngine({ url, jobDir, onProgress, signal, _run } = {})
     proxyActive = health.ok;
   }
   const jobConfig = deepMerge(repoConfig, {
-    paths: { music: jobDir, log: jobDir },
+    paths: { music: jobDir, log: jobDir, cache: cacheDir },
     spotify: {
       proxy: buildJobProxyConfig({
         repoConfig,
@@ -365,6 +381,9 @@ export function createRunner({
   jobStore,
   engine = realEngine,
   localLibraryDir = null,
+  // [#MEJORAS-7] Carpeta compartida de caché; null = la default
+  // (server/data/cache). createApp la fija a <dataDir>/cache.
+  sharedCacheDir = null,
   // [#MEJORAS-4+16] Límites del job (defaults en server/lib/limits.js;
   // server/index.js los resuelve desde el config.json del repo).
   maxPlaylistTracks = DEFAULT_MAX_PLAYLIST_TRACKS,
@@ -538,6 +557,7 @@ export function createRunner({
         jobDir,
         onProgress: handleProgress,
         signal: currentController.signal,
+        sharedCacheDir,
       });
     } catch (err) {
       thrown = err;
@@ -668,7 +688,7 @@ export function createRunner({
     // [#MEJORAS-5] Línea de cierre del job: marca el final del log
     // (prueba de que está completo) y resume el resultado.
     logger.info(
-      `Job terminado: ${status}${summary ? ` (${summary.totalOk ?? 0}/${summary.totalPistas ?? 0} pistas)` : ""}`,
+      `Job terminado: ${status}${summary ? ` (${summary.ok ?? 0}/${summary.total ?? 0} pistas)` : ""}`,
     );
 
     // [#MEJORAS-5] Flush del log compartido al terminar el job: la

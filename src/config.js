@@ -112,7 +112,12 @@ const DEFAULTS = {
     quality: 3,
   },
   logging: { level: "info", file: "spotify-dl.log" },
-  paths: { music: "~/Music/Spotify", log: "~/Music/Spotify/logs" },
+  // [#MEJORAS-7] paths.cache: carpeta de los cachés de disco
+  // (metadata/search/enriquecimiento). "" = no configurada → cae a
+  // paths.log (comportamiento de hoy en el CLI). El servidor la fija
+  // a server/data/cache/ en el config de cada job, así los chunks ya
+  // leídos sobreviven entre jobs y reintentos.
+  paths: { music: "~/Music/Spotify", log: "~/Music/Spotify/logs", cache: "" },
   // [#MEJORAS-19] Biblioteca local del servidor: cuando el servidor
   // corre en Termux, al terminar un job copia la musica terminada
   // (audio + .lrc) a esta carpeta, que es la que S!Play escanea, para
@@ -431,6 +436,17 @@ export class Config {
     fs.mkdirSync(log, { recursive: true });
     this.#config.paths.log = log;
 
+    // [#MEJORAS-7] Caché compartida: "" = no configurada → cae a
+    // paths.log (comportamiento de hoy). Si hay ruta explícita, se
+    // expande ~ y se resuelve a absoluta.
+    const rawCache = rawPaths.cache;
+    const cache =
+      typeof rawCache === "string" && rawCache.trim() !== ""
+        ? expandPath(rawCache.trim(), home)
+        : log;
+    fs.mkdirSync(cache, { recursive: true });
+    this.#config.paths.cache = cache;
+
     // [#MEJORAS-19] Biblioteca local: "" = desactivado. Si hay ruta,
     // se expande ~ y se resuelve a absoluta; el mkdir lo hace la
     // copia al terminar el job, no la carga de config.
@@ -441,7 +457,7 @@ export class Config {
         : "";
 
     for (const key of Object.keys(this.#config.paths)) {
-      if (key === "music" || key === "log") continue;
+      if (key === "music" || key === "log" || key === "cache") continue;
       const resolved = expandPath(this.#config.paths[key]);
       fs.mkdirSync(resolved, { recursive: true });
       this.#config.paths[key] = resolved;

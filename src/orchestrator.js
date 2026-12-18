@@ -1695,10 +1695,16 @@ async function buildPipeline(
   // [#MEJORA-CACHE] Cachés persistentes entre runs. Se crean ANTES de
   // instanciar SpotifyMetadata y YtDlpFallback para inyectarlos.
   const logDir = config.get("paths.log");
+  // [#MEJORAS-7] Caché compartida entre jobs del servidor: el runner
+  // fija paths.cache a server/data/cache/ en el config del job; en el
+  // CLI no se configura y cae a paths.log (comportamiento de hoy).
+  // Sin esto, cada job creaba sus cachés dentro de su propia carpeta
+  // y un reintento volvía a leer toda la metadata desde cero.
+  const cacheDir = config.get("paths.cache") || logDir;
   const metadataCache =
     deps.metadataCache ??
     new PersistentCache({
-    filePath: path.join(logDir, "metadata-cache.json"),
+    filePath: path.join(cacheDir, "metadata-cache.json"),
     logger,
     ttlMs: config.get("spotify.metadata_cache_ttl_ms", 24 * 3600 * 1000),
     maxEntries: 200,
@@ -1706,7 +1712,7 @@ async function buildPipeline(
   const searchCache =
     deps.searchCache ??
     new PersistentCache({
-    filePath: path.join(logDir, "search-cache.json"),
+    filePath: path.join(cacheDir, "search-cache.json"),
     logger,
     ttlMs: config.get("spotify.search_cache_ttl_ms", 7 * 24 * 3600 * 1000),
     maxEntries: 500,
@@ -1714,7 +1720,7 @@ async function buildPipeline(
   const enrichCache =
     deps.enrichCache ??
     new PersistentCache({
-      filePath: path.join(logDir, "deezer-enrich-cache.json"),
+      filePath: path.join(cacheDir, "deezer-enrich-cache.json"),
       logger,
       ttlMs: 365 * 24 * 3600 * 1000,
       maxEntries: 2000,
