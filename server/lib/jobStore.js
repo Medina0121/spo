@@ -114,7 +114,14 @@ export function createJobStore(dataDir) {
     try {
       fs.writeFileSync(tmpPath, JSON.stringify(job, null, 2));
       fs.renameSync(tmpPath, finalPath);
-    } catch {
+    } catch (err) {
+      // [#MEJORAS-1] Un fallo al persistir ya no es silencioso: si el
+      // estado no se guarda, el errorCode/errorDetail del job se pierde
+      // y el cliente vuelve a ver error:null. Se avisa en el log del
+      // servidor (el job sigue en memoria).
+      console.error(
+        `[jobStore] No se pudo persistir el job ${job.id}: ${err?.message ?? err}`,
+      );
       try {
         fs.rmSync(tmpPath, { force: true });
       } catch {
@@ -145,6 +152,11 @@ export function createJobStore(dataDir) {
     try {
       const job = JSON.parse(fs.readFileSync(statePath, "utf8"));
       if (!job?.id || job.id !== entry.name) continue;
+      // [#MEJORAS-1] Estados viejos sin los campos nuevos: se normalizan
+      // para que GET /api/jobs/:id siempre los devuelva (null, no undefined).
+      if (job.errorCode === undefined) job.errorCode = null;
+      if (job.errorDetail === undefined) job.errorDetail = null;
+      if (job.metadataProgress === undefined) job.metadataProgress = null;
       if (job.status === "running" || job.status === "queued") {
         job.status = "error";
         job.finishedAt = new Date().toISOString();
@@ -177,6 +189,13 @@ export function createJobStore(dataDir) {
         tracks: [],
         summary: null,
         error: null,
+        // [#MEJORAS-1] Causa estructurada del fallo (null en done o al
+        // inicio): errorCode p. ej. METADATA_PATHFINDER_429 y su detalle.
+        errorCode: null,
+        errorDetail: null,
+        // [#MEJORAS-1] Último evento de progreso de metadata
+        // { step, status, code, detail, offset, total, chunk, chunks }.
+        metadataProgress: null,
         // [#SPLAY-PROGRESO] { name, folder, kind } de la playlist/álbum
         // cuando el motor la conoce; null en track suelto o al inicio.
         collection: null,
@@ -206,7 +225,13 @@ export function createJobStore(dataDir) {
       persist(job);
       const statusEvent = {
         type: "status",
-        data: { status: job.status, summary: job.summary, error: job.error },
+        data: {
+          status: job.status,
+          summary: job.summary,
+          error: job.error,
+          errorCode: job.errorCode ?? null,
+          errorDetail: job.errorDetail ?? null,
+        },
       };
       emit(id, statusEvent);
       if (patch.status && isTerminal(patch.status)) {
@@ -280,8 +305,45 @@ export function createJobStore(dataDir) {
       persist(job);
       emit(id, {
         type: "status",
-        data: { status: job.status, summary: job.summary, error: job.error },
+        data: {
+          status: job.status,
+          summary: job.summary,
+          error: job.error,
+          errorCode: job.errorCode ?? null,
+          errorDetail: job.errorDetail ?? null,
+        },
       });
+    },
+
+    // [#MEJORAS-1] Último progreso de metadata del job: se guarda en
+    // el estado (para el replay del SSE) y se emite en vivo como
+    // evento `metadata`. Solo campos conocidos; el detalle se sanea
+    // por si trajera un token.
+    setMetadataProgress(id, progress) {
+      const job = jobs.get(id);
+      if (!job || !progress || typeof progress !== "object") return;
+      const cleanDetail =
+        typeof progress.detail === "string"
+          ? progress.detail
+              .replace(/Bearer\s+[^\s]+/gi, "Bearer [oculto]")
+              .slice(0, 300)
+          : null;
+      job.metadataProgress = {
+        step: progress.step ?? "metadata",
+        status: progress.status ?? null,
+        code: progress.code ?? null,
+        detail: cleanDetail,
+        offset: progress.offset ?? null,
+        total: progress.total ?? null,
+        chunk: progress.chunk ?? null,
+        chunks: progress.chunks ?? null,
+        cached: Boolean(progress.cached),
+        count: progress.count ?? null,
+        elapsedMs: progress.elapsedMs ?? null,
+        at: new Date().toISOString(),
+      };
+      persist(job);
+      emit(id, { type: "metadata", data: clone(job.metadataProgress) });
     },
 
     subscribe(id, fn) {

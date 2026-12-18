@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import AppError from "../errors/AppError.js";
 import SpotifyUrl from "./SpotifyUrl.js";
 import fetch from "node-fetch";
+import { classifyMetadataError } from "./metadataErrors.js";
 
 // [#FASE7-CACHE] Tipo de recurso Spotify para decidir el disco-caché.
 // null si la URL no se puede clasificar (comportamiento anterior: cacheable).
@@ -59,6 +60,12 @@ const mapPathfinderTrack = (data, listName) => {
   };
 };
 
+// Emite un evento de progreso de metadata sin tumbar el run si el
+// callback falla. Forma: { type: "metadata", step, status, ... }.
+const emitMetadata = (cb, event) => {
+  try { cb?.(event); } catch { /* el progreso nunca tumba el run */ }
+};
+
 export default class SpotifyMetadata {
   #cache = new Map();
   // [#MEJORA-7] Cap del caché en RAM. 100 entradas es ~1 MB y cubre
@@ -70,12 +77,17 @@ export default class SpotifyMetadata {
   #diskCache;
   // [#PUBLICA-NOMBRE] Fetch inyectable (tests): por defecto node-fetch.
   #fetchFn;
+  // Callback de progreso de metadata (opcional, constructor o fetch).
+  #onProgress;
+  // Última causa estructurada { code, detail } del camino sin spotdl.
+  lastMetadataError = null;
 
   constructor({
     processFactory,
     logger,
     diskCache = null,
     fetchFn = null,
+    onProgress = null,
     // Chunk de 25 pistas: acota cada spotdl save (timeout/reintento
     // por bloque) sin multiplicar procesos en playlists chicas.
     chunkSize = 25,
@@ -88,6 +100,7 @@ export default class SpotifyMetadata {
     this.logger = logger;
     this.#diskCache = diskCache;
     this.#fetchFn = fetchFn ?? fetch;
+    this.#onProgress = typeof onProgress === "function" ? onProgress : null;
     this.chunkSize = Math.max(1, chunkSize);
     this.timeoutMs = timeoutMs;
     this.attempts = Math.max(1, attempts);
@@ -151,23 +164,35 @@ export default class SpotifyMetadata {
   // 100 pistas: si devuelve 100 puede haber más y NO se usa por
   // chunks (sería una lista parcial silenciosa); se cae a spotdl save
   // de la playlist completa. Con <100 la lista está completa.
-  async #embedTrackIds(url, signal) {
+  async #embedTrackIds(url, signal, emitMeta) {
     try {
       const u = new URL(url);
       const parts = u.pathname.split("/").filter(Boolean);
       if (!["playlist", "album"].includes(parts[0]) || !parts[1]) return null;
       const endpoint = `https://open.spotify.com/embed/${parts[0]}/${parts[1]}`;
+      emitMeta({ step: "embed", status: "started" });
       const timeout = AbortSignal.timeout(15000);
       const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
       const res = await this.#fetchFn(endpoint, { signal: combined });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        const cause = classifyMetadataError(new Error(`Embed HTTP ${res.status}`));
+        this.lastMetadataError = cause;
+        emitMeta({ step: "embed", status: "failed", code: cause.code, detail: cause.detail, httpStatus: res.status });
+        return null;
+      }
       const html = await res.text();
       const ids = [];
       const seen = new Set();
       for (const m of html.matchAll(/(?:spotify:track:|\/track\/)([A-Za-z0-9]{22})/g)) {
         if (!seen.has(m[1])) { seen.add(m[1]); ids.push(m[1]); }
       }
-      if (ids.length === 0) return null;
+      if (ids.length === 0) {
+        const cause = { code: "METADATA_EMBED_FAILED", detail: "El embed de Spotify no devolvió pistas." };
+        this.lastMetadataError = cause;
+        emitMeta({ step: "embed", status: "failed", ...cause });
+        return null;
+      }
+      emitMeta({ step: "embed", status: "ok", count: ids.length });
       if (ids.length < 100) return ids;
       // Playlist >100: el embed trunca sin paginación ni total
       // (verificado en vivo 2026-12-13, Todo 155 pistas). Se pagina
@@ -176,8 +201,15 @@ export default class SpotifyMetadata {
       if (parts[0] !== "playlist") return null;
       const token = html.match(/"accessToken":"([^"]+)"/)?.[1];
       if (!token) return null;
-      return await this.#pathfinderTrackIds(parts[1], token, ids, seen, signal);
-    } catch {
+      return await this.#pathfinderTrackIds(parts[1], token, ids, seen, signal, emitMeta);
+    } catch (err) {
+      // Sin catch silencioso: se registra la causa y se devuelve null
+      // para que el caller pruebe el fallback, pero la causa queda en
+      // lastMetadataError y en el evento de progreso.
+      if (signal?.aborted) throw err;
+      const cause = classifyMetadataError(err);
+      this.lastMetadataError = cause;
+      emitMeta({ step: "embed", status: "failed", code: cause.code, detail: cause.detail });
       return null;
     }
   }
@@ -185,7 +217,7 @@ export default class SpotifyMetadata {
   // Query persistida fetchPlaylistContents (api-partner). Ruta no
   // oficial: el hash rota de vez en cuando. Verificado en vivo
   // 2026-12-13: offset=100 devolvió 55 items, totalCount=155.
-  async #pathfinderTrackIds(playlistId, token, ids, seen, signal) {
+  async #pathfinderTrackIds(playlistId, token, ids, seen, signal, emitMeta) {
     const hash = "21ea11a6ac75a5f3e01fd365d29c18e0a4a8b7dc09f89bbb5d73910190c6acaf";
     let offset = ids.length;
     let total = null;
@@ -223,6 +255,7 @@ export default class SpotifyMetadata {
         if (m && !seen.has(m[1])) { seen.add(m[1]); ids.push(m[1]); }
       }
       offset += content.items.length;
+      emitMeta({ step: "pathfinder", status: "page", offset: Math.min(offset, total), total });
       this.logger.info(`  📄 Playlist grande: ${Math.min(offset, total)}/${total} pista(s) listadas…`);
     }
     if (total !== null && offset < total) throw new Error("Pathfinder devolvió lista incompleta");
@@ -246,11 +279,13 @@ export default class SpotifyMetadata {
   // Playlist sin spotdl: Pathfinder pagina TODOS los items con
   // metadata completa; se mapea y se cachea por chunks de 25 como
   // antes (reanudación: chunk cacheado no se re-mapea ni se pide).
-  async #fetchPlaylistPathfinder(url, cacheKey, signal, forceRefresh = false) {
+  async #fetchPlaylistPathfinder(url, cacheKey, signal, forceRefresh = false, emitMeta) {
     const parts = new URL(url).pathname.split("/").filter(Boolean);
     if (parts[0] !== "playlist" || !parts[1]) return null;
+    emitMeta({ step: "embed", status: "started" });
     const { entity, token } = await this.#embedEntity("playlist", parts[1], signal);
     if (!token) throw new Error("Embed sin token anónimo");
+    emitMeta({ step: "embed", status: "ok" });
     const listName = entity.name ?? entity.title ?? null;
     const hash = "21ea11a6ac75a5f3e01fd365d29c18e0a4a8b7dc09f89bbb5d73910190c6acaf";
     const items = [];
@@ -286,6 +321,7 @@ export default class SpotifyMetadata {
       if (content.items.length === 0) break;
       items.push(...content.items);
       offset += content.items.length;
+      emitMeta({ step: "pathfinder", status: "page", offset: Math.min(offset, total), total });
       this.logger.info(`  📄 Playlist: ${Math.min(offset, total)}/${total} pista(s) listadas…`);
     }
     if (total !== null && offset < total) throw new Error("Pathfinder devolvió lista incompleta");
@@ -310,10 +346,12 @@ export default class SpotifyMetadata {
       const chunkKey = `${cacheKey}::chunk::${crypto.createHash("sha1").update(chunks[i].map((t) => t.song_id).join(",")).digest("hex")}`;
       const cached = forceRefresh ? null : this.#diskCache?.get(chunkKey, { maxAgeMs: this.volatileTtlMs });
       if (cached) {
+        emitMeta({ step: "spotdl", status: "chunk", chunk: i + 1, chunks: chunks.length, cached: true, count: cached.length });
         this.logger.info(`  💾 Chunk ${i + 1}/${chunks.length} desde caché (${cached.length} pista(s)).`);
         tracks.push(...cached);
         continue;
       }
+      emitMeta({ step: "spotdl", status: "chunk", chunk: i + 1, chunks: chunks.length, count: chunks[i].length });
       this.#diskCache?.set(chunkKey, chunks[i], { ttlMs: this.volatileTtlMs });
       this.#diskCache?.save?.();
       this.logger.info(`  ✔ Chunk ${i + 1}/${chunks.length}: ${chunks[i].length} pista(s) (${tracks.length + chunks[i].length}/${mapped.length}).`);
@@ -364,8 +402,8 @@ export default class SpotifyMetadata {
     });
   }
 
-  async #fetchChunked(url, cacheKey, signal, forceRefresh = false) {
-    const ids = await this.#embedTrackIds(url, signal);
+  async #fetchChunked(url, cacheKey, signal, forceRefresh = false, emitMeta) {
+    const ids = await this.#embedTrackIds(url, signal, emitMeta);
     if (!ids) return null;
     const chunks = [];
     for (let i = 0; i < ids.length; i += this.chunkSize) chunks.push(ids.slice(i, i + this.chunkSize));
@@ -375,10 +413,12 @@ export default class SpotifyMetadata {
       const chunkKey = `${cacheKey}::chunk::${crypto.createHash("sha1").update(chunks[i].join(",")).digest("hex")}`;
       const cached = forceRefresh ? null : this.#diskCache?.get(chunkKey, { maxAgeMs: this.volatileTtlMs });
       if (cached) {
+        emitMeta({ step: "spotdl", status: "chunk", chunk: i + 1, chunks: chunks.length, cached: true, count: cached.length });
         this.logger.info(`  💾 Chunk ${i + 1}/${chunks.length} desde caché (${cached.length} pista(s)).`);
         tracks.push(...cached);
         continue;
       }
+      emitMeta({ step: "spotdl", status: "chunk", chunk: i + 1, chunks: chunks.length, count: chunks[i].length });
       const urls = chunks[i].map((id) => `https://open.spotify.com/track/${id}`);
       const part = await this.#runSpotdlSave(urls, signal, `chunk ${i + 1}/${chunks.length}`);
       // Caché incremental inmediata: si un chunk posterior falla o
@@ -391,7 +431,7 @@ export default class SpotifyMetadata {
     return tracks;
   }
 
-  async fetch(url, signal = null, { forceRefresh = false } = {}) {
+  async fetch(url, signal = null, { forceRefresh = false, onProgress = null } = {}) {
     const cacheKey = this.#cacheKey(url);
     const type = sourceType(url);
     const volatile = type === "playlist" || type === "artist";
@@ -411,21 +451,65 @@ export default class SpotifyMetadata {
       }
     }
     this.logger.info(`  ⏳ Leyendo metadata de Spotify: ${url}`);
+    const startedAt = Date.now();
+    const emitMeta = (event) => emitMetadata(
+      typeof onProgress === "function" ? onProgress : this.#onProgress,
+      { type: "metadata", elapsedMs: Date.now() - startedAt, ...event },
+    );
+    this.lastMetadataError = null;
     // Primera opción sin spotdl (Pathfinder/embed): spotdl save con
     // credenciales compartidas se rate-limita y cuelga minutos por
     // chunk de 25 (Termux 2026-12-13). spotdl queda SOLO fallback.
     let result = null;
+    let primaryError = null;
     try {
-      if (type === "playlist") result = await this.#fetchPlaylistPathfinder(url, cacheKey, signal, forceRefresh);
+      if (type === "playlist") result = await this.#fetchPlaylistPathfinder(url, cacheKey, signal, forceRefresh, emitMeta);
       else if (type === "album" || type === "track") result = await this.#fetchEmbedEntity(url, signal);
     } catch (err) {
       if (signal?.aborted) throw err;
+      // La causa del camino sin spotdl se registra y se emite: es la
+      // pista diagnóstica principal aunque el fallback también falle.
+      const cause = classifyMetadataError(err);
+      this.lastMetadataError = cause;
+      primaryError = cause;
+      emitMeta({ step: "metadata", status: "failed", code: cause.code, detail: cause.detail });
       this.logger.warn(`  ⚠️ Metadata sin spotdl falló (${err.message}); fallback a spotdl save.`);
       result = null;
     }
-    result ??= ((type === "playlist" || type === "album")
-      ? await this.#fetchChunked(url, cacheKey, signal, forceRefresh)
-      : null) ?? await this.#runSpotdlSave([url], signal, url);
+    try {
+      result ??= ((type === "playlist" || type === "album")
+        ? await this.#fetchChunked(url, cacheKey, signal, forceRefresh, emitMeta)
+        : null) ?? await this.#runSpotdlSave([url], signal, url);
+    } catch (err) {
+      // Si el fallback también falla, la causa raíz suele ser la del
+      // camino sin spotdl (p. ej. Pathfinder 429): se conserva cuando
+      // es específica, en vez de taparla con el timeout genérico.
+      const fallbackError = classifyMetadataError(err);
+      // El error del fallback es el operativo (p. ej. el timeout de
+      // spotdl, que trae la pista de rate-limit). Solo un 429/403 de
+      // Pathfinder se conserva como código: es la señal de que el
+      // respaldo también se va a rate-limitar, y no un fallo de paso.
+      const cause = (primaryError && (primaryError.code === "METADATA_PATHFINDER_429" || primaryError.code === "METADATA_PATHFINDER_403"))
+        ? { code: primaryError.code, detail: `${fallbackError.detail} (antes: ${primaryError.detail})` }
+        : fallbackError;
+      this.lastMetadataError = cause;
+      const structured = new AppError(
+        `No se pudo leer la metadata de ${url}: ${cause.detail}`,
+        cause.code,
+      );
+      structured.metadataError = cause;
+      emitMeta({ step: "metadata", status: "failed", code: cause.code, detail: cause.detail });
+      throw structured;
+    }
+    if (!result || (Array.isArray(result) && result.length === 0)) {
+      const cause = { code: "PLAYLIST_EMPTY", detail: "La playlist se leyó bien pero no trae pistas." };
+      this.lastMetadataError = cause;
+      const structured = new AppError(cause.detail, cause.code);
+      structured.metadataError = cause;
+      emitMeta({ step: "metadata", status: "failed", ...cause });
+      throw structured;
+    }
+    emitMeta({ step: "metadata", status: "ok", count: result.length });
     this.#setCache(cacheKey, result);
     if (this.#diskCache) {
       this.#diskCache.set(cacheKey, result, volatile ? { ttlMs: this.volatileTtlMs } : {});
