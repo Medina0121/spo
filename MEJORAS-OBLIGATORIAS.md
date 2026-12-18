@@ -3,9 +3,9 @@
 Lista de todo lo que sí o sí se tiene que hacer, basada en la revisión de
 `master` en `f7120f2` (merge PR #19, 16 dic 2026). El ítem 1 ya se subió
 y mergeó a `master` como PR #20 (merge commit `8f9c5cc`, 17 dic 2026);
-el ítem 2 quedó saltado por Toon (17 dic 23:22) y el ítem 3 está hecho
-en local en la rama `mejoras/preflight-link`, sin subir; los ítems
-4–18 siguen pendientes, sin subir.
+el ítem 2 quedó saltado por Toon (17 dic 23:22); el ítem 3 se subió
+y mergeó a `master` como PR #21 (merge commit `b9e0cbd`, 17 dic 2026);
+los ítems 4–18 siguen pendientes, sin subir; el ítem 19 (biblioteca local en Termux, fuera de la revisión) está hecho en local en la rama `mejoras/biblioteca-local-termux`, sin subir.
 
 Reglas: código nuevo solo con arrow functions; clases solo cuando ya
 existan o sean necesarias. Sin dependencias nuevas. Compatible hacia
@@ -107,3 +107,12 @@ atrás: no quitar campos que S!Play ya lee.
   - Archivos: `src/orchestrator.js`, `server/lib/runner.js`.
   - Criterio: el resumen distingue «sin letra» de «sin letra por
     rate-limit»; hoy se mezclan.
+
+## Fuera de la revisión — pedido por Toon el 18 dic 2026
+
+El servidor corre en dos sitios: en el Debian (remoto, la app baja los archivos por la API) y en Termux en el celular (local). En Termux la música quedaba solo en `server/data/jobs/<id>/` y S!Play no la veía, porque solo escanea la carpeta compartida `~/storage/music/Spotify` y no puede leer la carpeta privada de Termux.
+
+- [x] **19) Copiar la música terminada a la biblioteca local cuando el servidor corre en Termux** — HECHO (rama `mejoras/biblioteca-local-termux`, tests nuevos 16/16 en `test/biblioteca-local.test.js`)
+  - Archivos: `src/config.js` (nueva opción `server.local_library_dir`), `server/lib/runner.js` (resolvedor `resolveLocalLibraryDir` y copiador `copyFinishedTracksToLocalLibrary`, llamados al terminar el job), `server/app.js` (pasa la opción al runner), `server/index.js` (la lee del `config.json` del repo al arrancar), `test/biblioteca-local.test.js` (nuevo).
+  - Criterio de aceptación: con `server.local_library_dir` configurado, al terminar un job (también parcial, 49/52) las pistas ok se copian con audio + `.lrc` a esa carpeta preservando las rutas relativas (`Cumbia/Artista - Tema.opus`); las fallidas no se copian; la carpeta del job queda intacta para la descarga por API; sin la opción no se copia nada; un fallo de copia no cambia el estado del job y queda como aviso en el log; en el Debian no se configura y no cambia nada; los tests nuevos pasan.
+  - Para probarlo en Termux hay que añadir `"server": { "local_library_dir": "~/storage/music/Spotify" }` al `config.json` del repo en Termux y luego `git pull` + reiniciar el servidor. En el Debian NO se pone nada.

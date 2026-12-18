@@ -29,6 +29,7 @@
 // en disco; solo `queued`/`running` devuelven 409 en download/files.
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Config, deepMerge } from "../../src/config.js";
@@ -57,6 +58,58 @@ export function resolveServerProxy({ env = process.env, repoConfig = {} } = {}) 
     return { url: cfg.url.trim(), source: "config" };
   }
   return null;
+}
+
+// [#MEJORAS-19] Biblioteca local (Termux): la app S!Play solo
+// escanea la carpeta compartida de musica y no puede leer la carpeta
+// privada de Termux donde caen los jobs. Con `server.local_library_dir`
+// en el config.json del repo, al terminar un job el servidor copia la
+// musica terminada (audio + .lrc de cada pista ok) a esa carpeta,
+// preservando las rutas relativas (p. ej. `Cumbia/Artista - Tema.opus`).
+// Es copia, no se mueve nada: la carpeta del job queda intacta para la
+// descarga por API y la limpieza de 7 dias. En el Debian no se
+// configura y no cambia nada. La resolucion es pura (sin construir un
+// Config: el servidor tolera que no exista config.json) y el copiador
+// nunca lanza: un fallo de copia se registra y el job no se ve afectado.
+export function resolveLocalLibraryDir({ repoConfig = {}, homedir = os.homedir() } = {}) {
+  const raw = repoConfig?.server?.local_library_dir;
+  if (typeof raw !== "string" || raw.trim() === "") return null;
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("~")) return path.join(homedir, trimmed.slice(1));
+  return path.resolve(trimmed);
+}
+
+// Copia audio + .lrc de las pistas ok de un job terminado. Devuelve
+// { copied: [rel, ...], errors: [{ file, message }, ...] }. Nunca
+// lanza: cada fallo de copia queda en `errors` y se sigue con el resto.
+// El .lrc ausente no es error (pista sin letra); el audio ausente de
+// una pista marcada ok si se registra.
+export function copyFinishedTracksToLocalLibrary({ jobDir, tracks, localLibraryDir } = {}) {
+  const copied = [];
+  const errors = [];
+  if (!localLibraryDir || typeof localLibraryDir !== "string") return { copied, errors };
+  for (const track of tracks ?? []) {
+    if (track?.status !== "ok" || !track.file) continue;
+    const rel = String(track.file);
+    if (path.isAbsolute(rel) || rel.split(path.sep).includes("..")) continue;
+    const siblings = [rel, rel.replace(/\.[^.]+$/, ".lrc")];
+    for (const [i, sibling] of siblings.entries()) {
+      const src = path.join(jobDir, sibling);
+      if (!fs.existsSync(src)) {
+        if (i === 0) errors.push({ file: sibling, message: "audio no encontrado en la carpeta del job" });
+        continue;
+      }
+      const dest = path.join(localLibraryDir, sibling);
+      try {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.copyFileSync(src, dest);
+        copied.push(sibling);
+      } catch (err) {
+        errors.push({ file: sibling, message: err?.message ?? String(err) });
+      }
+    }
+  }
+  return { copied, errors };
 }
 
 // Config de proxy que lleva el config.json del job. `providers` sale
@@ -290,7 +343,7 @@ export async function realEngine({ url, jobDir, onProgress, signal, _run } = {})
   return run([url], { config, onProgress, signal });
 }
 
-export function createRunner({ jobStore, engine = realEngine } = {}) {
+export function createRunner({ jobStore, engine = realEngine, localLibraryDir = null } = {}) {
   const queue = []; // ids en espera
   let currentId = null;
   let currentController = null;
@@ -473,6 +526,30 @@ export function createRunner({ jobStore, engine = realEngine } = {}) {
       errorCode,
       errorDetail,
     });
+
+    // [#MEJORAS-19] Biblioteca local: solo cuando el job ya quedo
+    // terminal y el servidor no se esta apagando. Un fallo de copia
+    // no cambia el estado del job: solo se avisa en el log.
+    if (!aborted && localLibraryDir) {
+      const { copied, errors: copyErrors } = copyFinishedTracksToLocalLibrary({
+        jobDir,
+        tracks,
+        localLibraryDir,
+      });
+      if (copied.length > 0) {
+        jobStore.appendLine(
+          id,
+          `Biblioteca local: ${copied.length} archivo(s) copiados a ${localLibraryDir}`,
+          "info",
+        );
+      }
+      if (copyErrors.length > 0) {
+        const first = copyErrors[0];
+        const detail = `Biblioteca local: no se pudieron copiar ${copyErrors.length} archivo(s) (${first.file}: ${first.message})`;
+        jobStore.appendLine(id, detail, "warn");
+        console.warn(`[runner] job ${id}: ${detail}`);
+      }
+    }
   }
 
   return {

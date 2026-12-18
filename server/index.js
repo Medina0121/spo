@@ -8,16 +8,35 @@
 // atasca, SIGKILL a los hijos y salida forzada a los 5 s.
 
 import http from "node:http";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createApp } from "./app.js";
+import { resolveLocalLibraryDir } from "./lib/runner.js";
 import { killAllChildren } from "../src/utils/Process.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 3000);
 const dataDir = process.env.SPO_DATA_DIR ?? path.join(__dirname, "data");
 
-const { app, jobStore, runner } = createApp({ dataDir });
+// [#MEJORAS-19] Biblioteca local (Termux): se lee del config.json
+// del repo (sin construir un Config: el servidor arranca aunque no
+// exista). Si no hay ruta, null = desactivado (caso del Debian).
+const repoConfig = (() => {
+  try {
+    return JSON.parse(
+      fs.readFileSync(path.join(__dirname, "..", "config.json"), "utf8"),
+    );
+  } catch {
+    return {};
+  }
+})();
+const localLibraryDir = resolveLocalLibraryDir({ repoConfig });
+if (localLibraryDir) {
+  console.log(`Biblioteca local activa: ${localLibraryDir}`);
+}
+
+const { app, jobStore, runner } = createApp({ dataDir, localLibraryDir });
 jobStore.prune(); // limpieza al arrancar (máx. 20 jobs / 7 días)
 
 const server = http.createServer(app);
