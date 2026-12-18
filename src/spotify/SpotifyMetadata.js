@@ -66,6 +66,35 @@ const emitMetadata = (cb, event) => {
   try { cb?.(event); } catch { /* el progreso nunca tumba el run */ }
 };
 
+// [#MEJORAS-3] Parseo mínimo de la página embed pública, compartido
+// por el preflight y por la lectura de metadata. Puro y sin red.
+// - parseEmbedEntity: entidad __NEXT_DATA__ o null (sin script o
+//   JSON inválido: el caller decide; nunca lanza).
+// - extractEmbedTrackIds: IDs únicos de pista del HTML (los que el
+//   embed trae en la lista), en orden de aparición.
+const parseEmbedEntity = (html) => {
+  const raw = html.match(/<script id="__NEXT_DATA__"[^>]*>(.*?)<\/script>/s)?.[1];
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw)?.props?.pageProps?.state?.data?.entity ?? null;
+  } catch {
+    return null;
+  }
+};
+const extractEmbedTrackIds = (html) => {
+  const ids = [];
+  const seen = new Set();
+  for (const m of html.matchAll(/(?:spotify:track:|\/track\/)([A-Za-z0-9]{22})/g)) {
+    if (!seen.has(m[1])) { seen.add(m[1]); ids.push(m[1]); }
+  }
+  return ids;
+};
+
+// [#MEJORAS-3] Presupuesto total del preflight: una sola petición al
+// embed con este timeout duro. 9 s deja margen bajo el tope de 10 s
+// del criterio (el parseo posterior son milisegundos).
+export const PREFLIGHT_TIMEOUT_MS = 9000;
+
 export default class SpotifyMetadata {
   #cache = new Map();
   // [#MEJORA-7] Cap del caché en RAM. 100 entradas es ~1 MB y cubre
@@ -181,11 +210,7 @@ export default class SpotifyMetadata {
         return null;
       }
       const html = await res.text();
-      const ids = [];
-      const seen = new Set();
-      for (const m of html.matchAll(/(?:spotify:track:|\/track\/)([A-Za-z0-9]{22})/g)) {
-        if (!seen.has(m[1])) { seen.add(m[1]); ids.push(m[1]); }
-      }
+      const ids = extractEmbedTrackIds(html);
       if (ids.length === 0) {
         const cause = { code: "METADATA_EMBED_FAILED", detail: "El embed de Spotify no devolvió pistas." };
         this.lastMetadataError = cause;
@@ -269,8 +294,7 @@ export default class SpotifyMetadata {
     const res = await this.#fetchFn(`https://open.spotify.com/embed/${type}/${id}`, { signal: combined });
     if (!res.ok) throw new Error(`Embed HTTP ${res.status}`);
     const html = await res.text();
-    const raw = html.match(/<script id="__NEXT_DATA__"[^>]*>(.*?)<\/script>/s)?.[1];
-    const entity = raw ? JSON.parse(raw)?.props?.pageProps?.state?.data?.entity : null;
+    const entity = parseEmbedEntity(html);
     const token = html.match(/"accessToken":"([^"]+)"/)?.[1] ?? null;
     if (!entity) throw new Error("Embed sin entidad");
     return { entity, token };
@@ -516,6 +540,84 @@ export default class SpotifyMetadata {
       this.#diskCache.save?.();
     }
     return result;
+  }
+
+  // [#MEJORAS-3] Preflight del link antes de encolar: una sola
+  // petición al embed público de Spotify. No toca la cola, no crea
+  // carpetas ni llama a spotdl/Pathfinder: solo responde si el link
+  // existe, es público y trae al menos una pista.
+  //
+  // Devuelve { ok: true, type, trackCount, name } o
+  // { ok: false, code, detail }. `trackCount` es null cuando el
+  // embed trunca (≥100 pistas: hay pistas, no se sabe cuántas).
+  //
+  // Fail open a propósito: si Spotify no responde, da 429/5xx o la
+  // página no se puede interpretar, devuelve ok:true con
+  // unverified:true y el job se encola igual. Un preflight no puede
+  // distinguir "Spotify caído" de "link malo" en esos casos, y un
+  // 400 falso sería peor: el fallo real llega después con el error
+  // estructurado del ítem 1. Solo un abort explícito del caller
+  // lanza.
+  async preflight(url, { signal = null, timeoutMs = PREFLIGHT_TIMEOUT_MS } = {}) {
+    const typeLabels = { playlist: "La playlist", album: "El álbum", track: "El track" };
+    let type;
+    let id;
+    try {
+      const parts = new URL(url).pathname.split("/").filter(Boolean);
+      [type, id] = parts;
+    } catch {
+      return { ok: false, code: "METADATA_UNKNOWN", detail: "URL de Spotify inválida." };
+    }
+    if (!["playlist", "album", "track"].includes(type) || !id) {
+      return { ok: false, code: "METADATA_UNKNOWN", detail: "URL de Spotify inválida." };
+    }
+    const unverified = (reason) => ({ ok: true, type, trackCount: null, name: null, unverified: true, reason });
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    let res;
+    try {
+      res = await this.#fetchFn(`https://open.spotify.com/embed/${type}/${id}`, { signal: combined });
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      return unverified(combined.aborted ? "timeout" : "network");
+    }
+    if (!res.ok) {
+      // 404 en el embed: Spotify no distingue "no existe" de "no es
+      // pública" en esta vía; el detalle lo dice tal cual.
+      if (res.status === 404) {
+        return { ok: false, code: "PLAYLIST_NOT_FOUND", detail: `${typeLabels[type]} no existe o no es pública en Spotify.` };
+      }
+      // 429/403/5xx: Spotify flaqueando o anti-bot; no se puede
+      // afirmar que el link sea malo → fail open.
+      if (res.status === 429 || res.status === 403 || res.status >= 500) {
+        return unverified(`http-${res.status}`);
+      }
+      return { ok: false, code: "METADATA_EMBED_FAILED", detail: `Spotify devolvió HTTP ${res.status} al verificar el link.` };
+    }
+    let html;
+    try {
+      html = await res.text();
+    } catch {
+      return unverified("read");
+    }
+    const entity = parseEmbedEntity(html);
+    // Sin entidad no se puede afirmar nada del recurso (el embed
+    // puede haber cambiado de forma): fail open, no rechazo.
+    if (!entity) return unverified("no-entity");
+    const name = entity.name ?? entity.title ?? null;
+    if (type === "track") {
+      const artists = (entity.artists ?? []).map((a) => a?.name).filter(Boolean);
+      if (!entity.title || artists.length === 0 || !entity.duration) return unverified("incomplete");
+      return { ok: true, type, trackCount: 1, name: entity.title };
+    }
+    if (type === "album") {
+      const list = entity.trackList ?? [];
+      if (list.length === 0) return { ok: false, code: "PLAYLIST_EMPTY", detail: "El álbum no trae pistas." };
+      return { ok: true, type, trackCount: list.length >= 100 ? null : list.length, name };
+    }
+    const ids = extractEmbedTrackIds(html);
+    if (ids.length === 0) return { ok: false, code: "PLAYLIST_EMPTY", detail: "La playlist no tiene pistas." };
+    return { ok: true, type, trackCount: ids.length >= 100 ? null : ids.length, name };
   }
 
   // artista) vía oEmbed de Spotify, sin auth. Es el RESPALDO: la fuente

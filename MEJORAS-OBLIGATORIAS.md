@@ -1,9 +1,11 @@
 # Mejoras obligatorias — spo
 
 Lista de todo lo que sí o sí se tiene que hacer, basada en la revisión de
-`master` en `f7120f2` (merge PR #19, 16 dic 2026). Nada de esto se ha
-subido a GitHub: trabajo local en la rama `mejoras/progreso-error-metadata`
-hasta que Toon autorice el push/merge a `master`.
+`master` en `f7120f2` (merge PR #19, 16 dic 2026). El ítem 1 ya se subió
+y mergeó a `master` como PR #20 (merge commit `8f9c5cc`, 17 dic 2026);
+el ítem 2 quedó saltado por Toon (17 dic 23:22) y el ítem 3 está hecho
+en local en la rama `mejoras/preflight-link`, sin subir; los ítems
+4–18 siguen pendientes, sin subir.
 
 Reglas: código nuevo solo con arrow functions; clases solo cuando ya
 existan o sean necesarias. Sin dependencias nuevas. Compatible hacia
@@ -21,15 +23,19 @@ atrás: no quitar campos que S!Play ya lee.
     emiten eventos SSE de metadata (embed, página Pathfinder, chunk spotdl);
     `GET /api/jobs/:id`, el SSE y `report.json` exponen `errorCode` y
     `errorDetail` junto al `error` existente; los tests nuevos pasan.
-- [ ] **2) Tope global de metadata 8–10 min con fallo rápido**
+- [ ] **2) Tope global de metadata 8–10 min con fallo rápido** — SALTADO por Toon (17 dic 23:22), queda pendiente, no se hace ahora
   - Archivos: `src/spotify/SpotifyMetadata.js`, `src/orchestrator.js`.
   - Criterio: una playlist de ≤100 pistas no pasa de 8–10 min en metadata;
     si Pathfinder da 429 no se entra al fallback spotdl de inmediato;
     el fallo llega con código y tiempo total medible en el log.
-- [ ] **3) Preflight del link antes de encolar**
-  - Archivos: `server/routes/jobs.js`, `src/spotify/SpotifyMetadata.js`.
-  - Criterio: `POST /api/jobs` rechaza en 5–10 s (400 con motivo) un link
-    inexistente, no público o sin pistas, sin ocupar la cola de 1 en 1.
+- [x] **3) Preflight del link antes de encolar** — HECHO (rama `mejoras/preflight-link`, tests nuevos 21/21 en `test/preflight-link.test.js`)
+  - Archivos: `src/spotify/SpotifyMetadata.js`, `server/routes/jobs.js`,
+    `server/app.js`, `test/preflight-link.test.js` (nuevo).
+  - Criterio de aceptación: `POST /api/jobs` rechaza en ≤10 s (400 con
+    `errorCode`/`errorDetail`) un link inexistente, no público o sin
+    pistas, sin crear el job (ni su carpeta) y sin ocupar la cola de
+    1 en 1; si Spotify no se puede verificar (caído, 429/5xx, página
+    sin entidad), fail open y se encola igual; los tests nuevos pasan.
 - [ ] **4) Límite de tamaño de playlist**
   - Archivos: `server/routes/jobs.js`, `src/spotify/SpotifyMetadata.js`.
   - Criterio: por encima de 200–300 pistas el job se rechaza o se procesa

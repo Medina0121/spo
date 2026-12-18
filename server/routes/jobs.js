@@ -2,6 +2,8 @@
 //
 // Endpoints de jobs (el frontend los consume tal cual):
 //   POST   /api/jobs                  → 201 { id, status: 'queued', url, createdAt, position }
+//                                       o 400 { error, errorCode, errorDetail } si el preflight
+//                                       rechaza el link (no existe, no público, sin pistas)
 //   GET    /api/jobs                  → [{ id, url, status, createdAt, summary|null }]
 //   GET    /api/jobs/:id              → detalle con tracks[] y summary
 //   GET    /api/jobs/:id/events       → SSE (line/track/status/done/error)
@@ -14,6 +16,15 @@
 //   album caen en subcarpeta con su nombre (job.collection). La URL pasa por
 //   el allowlist estricto de server/lib/spotifyAllowlist.js (hosts y
 //   charset de ID acotados), no por el parser permisivo del CLI.
+// - [#MEJORAS-3] Preflight del link antes de encolar: tras validar la
+//   forma, una sola petición al embed público de Spotify decide si el
+//   link existe, es público y trae al menos una pista. Si no, 400 con
+//   motivo estructurado (errorCode/errorDetail del ítem 1), sin crear
+//   el job (ni su carpeta) y sin ocupar la cola de 1 en 1. Si Spotify
+//   no se puede verificar (caído, 429, página sin entidad), fail open:
+//   se encola igual y el fallo —si lo hay— llega con el error
+//   estructurado del ítem 1. El fetch es inyectable para tests
+//   (metadataFetchFn); en producción es el node-fetch de siempre.
 // - El `:id` de las rutas es un UUID v4 (lo que genera jobStore con
 //   crypto.randomUUID()): cualquier otra forma → 400 antes de tocar
 //   el store o el filesystem.
@@ -38,6 +49,18 @@ import { createRateLimiter, createSseLimiter } from "../lib/rateLimit.js";
 import { sanitizeFileName } from "../../src/utils/files.js";
 import { attachJobStream } from "../lib/sse.js";
 import { isTerminal } from "../lib/jobStore.js";
+import SpotifyMetadata from "../../src/spotify/SpotifyMetadata.js";
+
+// [#MEJORAS-3] Lector solo para el preflight: una petición al embed,
+// sin spotdl (el preflight nunca lo llama) así que el processFactory
+// es un stub que revienta si alguien lo usa. Sin logger ruidoso: el
+// preflight no escribe al log del motor.
+const SILENT_LOGGER = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
+const NO_SPOTDL_FACTORY = {
+  create: () => {
+    throw new Error("El preflight no usa spotdl.");
+  },
+};
 
 // Formato real de los ids que genera jobStore.create():
 // crypto.randomUUID() → 8-4-4-4-12 hex con guiones, 36 caracteres.
@@ -90,8 +113,13 @@ function jobDetailView(job) {
   };
 }
 
-export function createJobsRouter({ jobStore, runner }) {
+export function createJobsRouter({ jobStore, runner, metadataFetchFn = null }) {
   const router = express.Router();
+  const metadata = new SpotifyMetadata({
+    processFactory: NO_SPOTDL_FACTORY,
+    logger: SILENT_LOGGER,
+    fetchFn: metadataFetchFn,
+  });
 
   // 10 creaciones de job por hora y por IP: un job tarda minutos y
   // la cola es de 1 en 1, así que 10/hora ya es generoso; por encima
@@ -121,7 +149,7 @@ export function createJobsRouter({ jobStore, runner }) {
     return job;
   }
 
-  router.post("/", jobCreationLimiter.middleware, (req, res) => {
+  router.post("/", jobCreationLimiter.middleware, async (req, res) => {
     const url = req.body?.url;
     if (typeof url !== "string" || !url.trim()) {
       return res.status(400).json({ error: "Falta 'url' (string)." });
@@ -137,6 +165,27 @@ export function createJobsRouter({ jobStore, runner }) {
       canonical = parsed.canonical;
     } catch (err) {
       return res.status(400).json({ error: err?.message ?? "URL de Spotify inválida." });
+    }
+
+    // [#MEJORAS-3] Preflight antes de encolar: un link inexistente,
+    // no público o sin pistas se rechaza en ≤10 s con su motivo, sin
+    // crear el job (ni su carpeta) y sin ocupar la cola de 1 en 1.
+    // Un fallo inesperado del preflight nunca tumba la creación del
+    // job: se encola sin verificar (fail open) y el error
+    // estructurado del ítem 1 decide si el link vale.
+    let check;
+    try {
+      check = await metadata.preflight(canonical);
+    } catch (err) {
+      console.warn("Preflight falló, se encola sin verificar:", err?.message ?? err);
+      check = { ok: true, unverified: true };
+    }
+    if (!check.ok) {
+      return res.status(400).json({
+        error: check.detail,
+        errorCode: check.code,
+        errorDetail: check.detail,
+      });
     }
 
     const job = jobStore.create(canonical);
