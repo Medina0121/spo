@@ -121,6 +121,58 @@ export function sanitizeSecrets(msg, secrets = getSecretValues()) {
   return out;
 }
 
+// [#MEJORAS-5] Redacción de meta para el log de texto del job:
+// pino `redact` solo cubre el transporte principal; el archivo del
+// job se escribe a mano, así que aquí se censuran las claves de
+// secreto conocidas (mismo conjunto que REDACT_PATHS en su forma
+// simple). Además el JSON pasa por sanitizeSecrets como segunda red.
+// Mismo conjunto que REDACT_PATHS del serializador pino (arriba), en
+// forma simple y con las variantes camelCase que usa el código
+// (accessToken, apiKey...). No incluye "code" a secas: los códigos de
+// error (p. ej. METADATA_429) son diagnóstico y deben leerse; el código
+// de acceso va por "accesscode"/"access_code"/"x-spo-access-code".
+const SECRET_META_KEYS = new Set([
+  "client_id",
+  "client_secret",
+  "access_token",
+  "accesstoken",
+  "refresh_token",
+  "refreshtoken",
+  "arl",
+  "token",
+  "cookie",
+  "cookies",
+  "authorization",
+  "auth",
+  "password",
+  "passwd",
+  "pwd",
+  "secret",
+  "bearer",
+  "api_key",
+  "apikey",
+  "access_code",
+  "accesscode",
+  "x-spo-access-code",
+  "proxy",
+  "proxyurl",
+  "proxy_url",
+]);
+
+function redactMeta(value) {
+  if (Array.isArray(value)) return value.map(redactMeta);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = SECRET_META_KEYS.has(String(k).toLowerCase())
+        ? "[REDACTED]"
+        : redactMeta(v);
+    }
+    return out;
+  }
+  return value;
+}
+
 function createPinoLogger() {
   const config = getConfig();
   const LOG_LEVEL = config.get("logging.level", "info");
@@ -164,23 +216,102 @@ function createPinoLogger() {
 
 class Logger {
   #pino = null;
+  // [#MEJORAS-5] Si el pino no se pudo crear (p. ej. sin config.json),
+  // no se reintenta en cada llamada: el log nunca tumba el run y el
+  // archivo del job sigue funcionando.
+  #pinoFailed = false;
+  // [#MEJORAS-5] Archivo de log del job en curso (server/data/jobs/
+  // <id>/spotify-dl.log): lo abre el runner al arrancar el job y lo
+  // cierra al terminar. Escritura sincrona: al terminar el job el
+  // archivo esta completo en disco sin necesidad de flush. Sin
+  // archivo de job, el comportamiento es el de antes.
+  #jobLogFd = null;
+  #jobLogPath = null;
 
   #ensure() {
-    if (!this.#pino) this.#pino = createPinoLogger();
+    if (this.#pino || this.#pinoFailed) return this.#pino;
+    try {
+      this.#pino = createPinoLogger();
+    } catch {
+      this.#pinoFailed = true;
+    }
     return this.#pino;
   }
 
+  // Escribe una linea de texto plano en el archivo del job, si hay
+  // uno. Nunca lanza: si la escritura falla, el archivo se desactiva
+  // solo y el log compartido sigue.
+  #writeJobLog(level, msg, meta) {
+    if (this.#jobLogFd === null) return;
+    try {
+      let metaText = "";
+      if (meta && typeof meta === "object" && Object.keys(meta).length > 0) {
+        try {
+          metaText = ` ${sanitizeSecrets(JSON.stringify(redactMeta(meta)))}`;
+        } catch {
+          metaText = " [meta no serializable]";
+        }
+      }
+      const line =
+        `${new Date().toISOString()} [${String(level).toUpperCase()}] ${sanitizeSecrets(String(msg ?? ""))}${metaText}`
+          .replace(/\n/g, " ") + "\n";
+      fs.writeSync(this.#jobLogFd, line);
+    } catch {
+      this.clearJobLogFile();
+    }
+  }
+
+  // Abre (crea si no existe) el archivo de log del job. Devuelve
+  // true si quedo activo. Nunca lanza: si no se puede abrir, el job
+  // sigue con el log compartido.
+  setJobLogFile(filePath) {
+    this.clearJobLogFile();
+    if (typeof filePath !== "string" || filePath.trim() === "") return false;
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      this.#jobLogFd = fs.openSync(filePath, "a");
+      this.#jobLogPath = filePath;
+      return true;
+    } catch {
+      this.#jobLogFd = null;
+      this.#jobLogPath = null;
+      return false;
+    }
+  }
+
+  // Cierra el archivo de log del job, si hay uno. Seguro si no hay.
+  clearJobLogFile() {
+    if (this.#jobLogFd !== null) {
+      try {
+        fs.closeSync(this.#jobLogFd);
+      } catch {
+        /* ignorar */
+      }
+      this.#jobLogFd = null;
+      this.#jobLogPath = null;
+    }
+  }
+
+  #log(level, msg, meta) {
+    this.#writeJobLog(level, msg, meta);
+    try {
+      this.#ensure()?.[level](meta, sanitizeSecrets(msg));
+    } catch {
+      /* el log nunca tumba el run */
+    }
+  }
+
   info(msg, meta = {}) {
-    this.#ensure().info(meta, sanitizeSecrets(msg));
+    this.#log("info", msg, meta);
   }
   warn(msg, meta = {}) {
-    this.#ensure().warn(meta, sanitizeSecrets(msg));
+    this.#log("warn", msg, meta);
   }
   error(msg, meta = {}) {
-    this.#ensure().error(meta, sanitizeSecrets(msg));
+    this.#log("error", msg, meta);
   }
   debug(msg, meta = {}) {
-    this.#ensure().debug(meta, sanitizeSecrets(msg));
+    this.#log("debug", msg, meta);
   }
 
   async flush() {

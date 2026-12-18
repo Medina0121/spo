@@ -5,7 +5,7 @@ Lista de todo lo que sí o sí se tiene que hacer, basada en la revisión de
 y mergeó a `master` como PR #20 (merge commit `8f9c5cc`, 17 dic 2026);
 el ítem 2 quedó saltado por Toon (17 dic 23:22); el ítem 3 se subió
 y mergeó a `master` como PR #21 (merge commit `b9e0cbd`, 17 dic 2026);
-los ítems 4 y 16 están hechos en local en la rama `mejoras/limites-job-4-16`, sin subir; el resto (5–15, 17–18) siguen pendientes, sin subir; el ítem 19 (biblioteca local en Termux, fuera de la revisión) se subió y mergeó a `master` como PR #22 (merge commit `10655ab`, 18 dic 2026); los ítems 20–26 son ideas nuevas de Toon del 18 dic 2026, pendientes de priorizar, sin hacer.
+los ítems 4 y 16 se subieron y mergearon a `master` como PR #23 (merge commit `5d95100`, 18 dic 2026); los ítems 5 y 6 están hechos en local en la rama `mejoras/diagnostico-5-6`, sin subir; el resto (7–15, 17–18) siguen pendientes, sin subir; el ítem 19 (biblioteca local en Termux, fuera de la revisión) se subió y mergeó a `master` como PR #22 (merge commit `10655ab`, 18 dic 2026); los ítems 20–26 son ideas nuevas de Toon del 18 dic 2026, pendientes de priorizar, sin hacer. Estado: 7 hechos (1, 3, 4, 5, 6, 16, 19), 1 saltado (2), 18 pendientes.
 
 Reglas: código nuevo solo con arrow functions; clases solo cuando ya
 existan o sean necesarias. Sin dependencias nuevas. Compatible hacia
@@ -53,15 +53,17 @@ calidad falsa y grafo de versiones); 21+25 (audio y letra: generar
 
 ## P1 — Diagnóstico
 
-- [ ] **5) Log por job en su carpeta + flush al terminar**
-  - Archivos: `src/logger.js`, `server/lib/runner.js`.
-  - Criterio: cada job deja su log en `server/data/jobs/<id>/` y se puede
-    leer sin `journalctl`; tras terminar, el log está completo en disco.
-- [ ] **6) No tragar errores en embed/Pathfinder, guardar última causa**
-  - Archivos: `src/spotify/SpotifyMetadata.js`, `server/lib/jobStore.js`.
-  - Criterio: un 429/403/timeout queda registrado con status HTTP y causa
-    en `state.json` / `last-run.json`, sin tokens; no más `catch { return null; }`
-    silencioso en ese camino.
+- [x] **5) Log por job en su carpeta + flush al terminar** — HECHO (rama `mejoras/diagnostico-5-6`, junto con el 6, tests nuevos 13/13 en `test/diagnostico-5-6.test.js`)
+  - Archivos: `src/logger.js`, `server/lib/runner.js`, `test/diagnostico-5-6.test.js` (nuevo).
+  - Brecha real (verificada en código): el log del motor NO era el archivo del job. El logger pino es un singleton creado de la config global (`paths.log` = carpeta compartida `~/Music/Spotify/logs`), no del `paths.log = jobDir` del job (ese solo lo usan los PersistentCache); `logger.flush()` solo se llamaba en el CLI, nunca en el runner, así que la cola del transporte podía faltar en disco al terminar; y las líneas del servidor (proxy, límite, timeout, error final, copia local) solo iban a `state.json`/`appendLine`, nunca a un archivo de log. Además `state.json` solo guarda las `terminalLines` que el orquestador emite como eventos `{type:"line"}` (tope 2000): `YtDlpFallback`, `SpotifyDownloader`, `DeezerDownloader` y `LyricsFetcher` no emiten nada, solo loguean por pino, así que sus líneas nunca llegaban a la carpeta del job.
+  - Diseño: `src/logger.js` gana `setJobLogFile(ruta)` (crea dirs, abre en append, nunca lanza) y `clearJobLogFile()` (idempotente), y escribe cada línea también al archivo del job con `fs.writeSync` (`ISO [NIVEL] mensaje`, meta como JSON) — completo por construcción, sin flush. El meta se redacta (`redactMeta` con el mismo conjunto que `REDACT_PATHS` del serializador pino, más variantes camelCase; `sanitizeSecrets` sobre el JSON como segunda red; sin tokens; el `code` a secas NO se redacta porque los códigos de error son diagnóstico). El logger degrada con gracia: si pino no se puede crear (p. ej. sin `config.json`), `#pinoFailed` y solo escribe el archivo del job, sin tumbar el job. `server/lib/runner.js`: en `processJob` abre `server/data/jobs/<id>/spotify-dl.log` tras crear la carpeta; las líneas propias del runner (proxy, límite, timeout, error final, copia local, cierre `Job terminado: <status>`) también van por el logger (las del motor NO se re-loguean: el motor ya las loguea por pino); al terminar, `await logger.flush()` (log compartido completo) y el `finally` de `pump` cierra el archivo del job. El log compartido sigue existiendo: el archivo por job es adicional, no reemplazo.
+  - Efecto colateral medido: al no lanzar ya `logger.warn` sin `config.json`, 21 fallos preexistentes de la suite se arreglaron solos (de 26 a 5).
+  - Criterio de aceptación: cada job deja su log en `server/data/jobs/<id>/` y se puede leer sin `journalctl`; tras terminar, el log está completo en disco.
+- [x] **6) No tragar errores en embed/Pathfinder, guardar última causa** — HECHO (rama `mejoras/diagnostico-5-6`, junto con el 5, tests nuevos 13/13 en `test/diagnostico-5-6.test.js`)
+  - Archivos: `src/spotify/SpotifyMetadata.js`, `test/diagnostico-5-6.test.js` (nuevo). No hizo falta tocar `server/lib/jobStore.js`: los campos del ítem 1 (`metadataError` / `errorCode` / `errorDetail` en `last-run.json` y `state.json`) alcanzan.
+  - Silencios encontrados (verificados en código): (1) `#embedTrackIds`, embed sin token anónimo para paginar una playlist de 100+ (`if (!token) return null;`); (2) `#embedTrackIds`, álbum de 100+ pistas (`if (parts[0] !== "playlist") return null;`); (3) `#fetchEmbedEntity`, álbum vacío o de 100+ pistas (`if (list.length === 0 || list.length >= 100) return null;`). Ya estaban bien y no se tocaron: los fallos HTTP de `#embedTrackIds` (se registran vía `classifyMetadataError` + evento failed), `#embedEntity` (lanza), `#pathfinderTrackIds` (lanza y se registra) y el catch primario de `fetch()`.
+  - Diseño: cada bail registra la causa en `this.lastMetadataError` (`{code: "METADATA_EMBED_FAILED", detail: ...}`); el de sin-token además emite un evento failed (se ve en el SSE). En `fetch()`: si el primario devuelve null sin lanzar, se adopta `lastMetadataError` como `primaryError`; en el catch del fallback la preservación se generaliza — la causa primaria sobrevive en el detalle como `(antes: <detalle>)` siempre que sea distinta a la del fallback, y solo un 429/403 de Pathfinder conserva además el código; al terminar con éxito se limpia `lastMetadataError` para no dejar una causa vieja. Sin cambios en reintentos ni en el comportamiento de fallback: solo queda registrado el porqué.
+  - Criterio: un 429/403/timeout queda registrado con status HTTP y causa en `state.json` / `last-run.json`, sin tokens; no más `catch { return null; }` silencioso en ese camino.
 - [ ] **7) Caché compartida entre jobs del servidor**
   - Archivos: `server/lib/runner.js`, `src/orchestrator.js`.
   - Criterio: reintentar la misma playlist reutiliza los chunks ya leídos

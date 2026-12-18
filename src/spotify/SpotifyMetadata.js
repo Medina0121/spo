@@ -223,9 +223,26 @@ export default class SpotifyMetadata {
       // (verificado en vivo 2026-12-13, Todo 155 pistas). Se pagina
       // el resto vía Pathfinder con el token anónimo del propio
       // embed; si falla, null y spotdl save completo, nunca parcial.
-      if (parts[0] !== "playlist") return null;
+      if (parts[0] !== "playlist") {
+        // [#MEJORAS-6] Álbum de 100+ pistas: el embed trunca sin
+        // paginación y no hay Pathfinder para álbumes; se cae a
+        // spotdl save. No es un error, pero la causa queda registrada
+        // para que, si el fallback también falla, el reporte final
+        // diga por qué el camino sin spotdl no pudo.
+        this.lastMetadataError = { code: "METADATA_EMBED_FAILED", detail: "El embed trunca álbumes de 100+ pistas; se usa spotdl save." };
+        return null;
+      }
       const token = html.match(/"accessToken":"([^"]+)"/)?.[1];
-      if (!token) return null;
+      if (!token) {
+        // [#MEJORAS-6] Sin token no se puede paginar el resto vía
+        // Pathfinder: se cae a spotdl save, pero la causa queda
+        // registrada (antes era un return null silencioso y nadie
+        // sabía por qué el camino sin spotdl no pudo).
+        const cause = { code: "METADATA_EMBED_FAILED", detail: "El embed no trae token anónimo para paginar la playlist." };
+        this.lastMetadataError = cause;
+        emitMeta({ step: "embed", status: "failed", ...cause });
+        return null;
+      }
       return await this.#pathfinderTrackIds(parts[1], token, ids, seen, signal, emitMeta);
     } catch (err) {
       // Sin catch silencioso: se registra la causa y se devuelve null
@@ -405,7 +422,18 @@ export default class SpotifyMetadata {
       }];
     }
     const list = entity.trackList ?? [];
-    if (list.length === 0 || list.length >= 100) return null;
+    if (list.length === 0 || list.length >= 100) {
+      // [#MEJORAS-6] El camino sin spotdl no puede con este álbum
+      // (vacío o 100+ pistas): se cae a spotdl save, pero la causa
+      // queda registrada en vez de un return null silencioso.
+      this.lastMetadataError = {
+        code: "METADATA_EMBED_FAILED",
+        detail: list.length === 0
+          ? "El álbum no trae pistas en el embed."
+          : "El embed trunca álbumes de 100+ pistas; se usa spotdl save.",
+      };
+      return null;
+    }
     return list.map((t, i) => {
       const id = trackIdOf(t.uri);
       const artists = (t.subtitle ?? "").split(/,\s*/).map((s) => s.trim()).filter(Boolean);
@@ -500,6 +528,13 @@ export default class SpotifyMetadata {
       this.logger.warn(`  ⚠️ Metadata sin spotdl falló (${err.message}); fallback a spotdl save.`);
       result = null;
     }
+    // [#MEJORAS-6] El camino primario puede devolver null sin lanzar
+    // (álbum de 100+ pistas, embed sin token): la causa quedó
+    // registrada en lastMetadataError y se adopta para que el fallo
+    // del fallback la mencione.
+    if (result === null && !primaryError && this.lastMetadataError) {
+      primaryError = this.lastMetadataError;
+    }
     try {
       result ??= ((type === "playlist" || type === "album")
         ? await this.#fetchChunked(url, cacheKey, signal, forceRefresh, emitMeta)
@@ -509,12 +544,19 @@ export default class SpotifyMetadata {
       // camino sin spotdl (p. ej. Pathfinder 429): se conserva cuando
       // es específica, en vez de taparla con el timeout genérico.
       const fallbackError = classifyMetadataError(err);
+      // La causa del camino sin spotdl puede venir del catch primario
+      // o de un bail registrado en lastMetadataError (p. ej. el embed
+      // sin token, en #embedTrackIds durante el propio fallback).
       // El error del fallback es el operativo (p. ej. el timeout de
       // spotdl, que trae la pista de rate-limit). Solo un 429/403 de
       // Pathfinder se conserva como código: es la señal de que el
       // respaldo también se va a rate-limitar, y no un fallo de paso.
-      const cause = (primaryError && (primaryError.code === "METADATA_PATHFINDER_429" || primaryError.code === "METADATA_PATHFINDER_403"))
-        ? { code: primaryError.code, detail: `${fallbackError.detail} (antes: ${primaryError.detail})` }
+      // Cualquier otra causa específica se conserva en el detalle
+      // ("antes: ...") para que el reporte final no pierda el porqué.
+      const primaryCause = primaryError ?? this.lastMetadataError ?? null;
+      const isRateLimit = primaryCause && (primaryCause.code === "METADATA_PATHFINDER_429" || primaryCause.code === "METADATA_PATHFINDER_403");
+      const cause = primaryCause && primaryCause.detail && primaryCause.detail !== fallbackError.detail
+        ? { code: isRateLimit ? primaryCause.code : fallbackError.code, detail: `${fallbackError.detail} (antes: ${primaryCause.detail})` }
         : fallbackError;
       this.lastMetadataError = cause;
       const structured = new AppError(
@@ -534,6 +576,10 @@ export default class SpotifyMetadata {
       throw structured;
     }
     emitMeta({ step: "metadata", status: "ok", count: result.length });
+    // [#MEJORAS-6] La metadata se leyó: no queda causa pendiente.
+    // (Un bail registrado durante el run — p. ej. álbum de 100+ —
+    // no debe sobrevivir como lastMetadataError en un fetch ok.)
+    this.lastMetadataError = null;
     this.#setCache(cacheKey, result);
     if (this.#diskCache) {
       this.#diskCache.set(cacheKey, result, volatile ? { ttlMs: this.volatileTtlMs } : {});
