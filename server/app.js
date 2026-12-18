@@ -81,7 +81,9 @@ export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetch
   const jobStore = createJobStore(resolvedDataDir);
   // [#MEJORAS-4+16] Los límites viajan al runner y al router; si no
   // se pasan, cada uno usa su default (ver server/lib/limits.js).
-  const runner = createRunner({ jobStore, engine, localLibraryDir, maxPlaylistTracks, jobTimeoutMs });
+  // [#MEJORAS-7] Caché compartida de metadata/search entre jobs:
+  // <dataDir>/cache (en producción, server/data/cache).
+  const runner = createRunner({ jobStore, engine, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, sharedCacheDir: path.join(dataDir, "cache") });
 
   const app = express();
   app.use(securityHeaders);

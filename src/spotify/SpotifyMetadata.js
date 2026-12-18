@@ -193,7 +193,7 @@ export default class SpotifyMetadata {
   // 100 pistas: si devuelve 100 puede haber más y NO se usa por
   // chunks (sería una lista parcial silenciosa); se cae a spotdl save
   // de la playlist completa. Con <100 la lista está completa.
-  async #embedTrackIds(url, signal, emitMeta) {
+  async #embedTrackIds(url, signal, emitMeta, forceRefresh = false) {
     try {
       const u = new URL(url);
       const parts = u.pathname.split("/").filter(Boolean);
@@ -243,7 +243,8 @@ export default class SpotifyMetadata {
         emitMeta({ step: "embed", status: "failed", ...cause });
         return null;
       }
-      return await this.#pathfinderTrackIds(parts[1], token, ids, seen, signal, emitMeta);
+      const seen = new Set(ids);
+      return await this.#pathfinderTrackIds(parts[1], token, ids, seen, signal, emitMeta, forceRefresh);
     } catch (err) {
       // Sin catch silencioso: se registra la causa y se devuelve null
       // para que el caller pruebe el fallback, pero la causa queda en
@@ -259,46 +260,74 @@ export default class SpotifyMetadata {
   // Query persistida fetchPlaylistContents (api-partner). Ruta no
   // oficial: el hash rota de vez en cuando. Verificado en vivo
   // 2026-12-13: offset=100 devolvió 55 items, totalCount=155.
-  async #pathfinderTrackIds(playlistId, token, ids, seen, signal, emitMeta) {
+  // [#MEJORAS-9] Una página de Pathfinder (fetchPlaylistContents)
+  // con persistencia por página: la página ya mapeada queda en el
+  // disco-caché (misma TTL volátil de 30 min que los chunks) antes de
+  // pedir la siguiente, así un reintento tras un 429 reanuda desde la
+  // página que sigue sin repetir las ya mapeadas. Devuelve
+  // { total, items, nextOffset, cached }. Sin disco-caché inyectado,
+  // comportamiento idéntico al anterior. La clave es por playlist +
+  // offset, así los dos caminos de paginación (lista completa y solo
+  // IDs del fallback) comparten las mismas páginas.
+  async #fetchPathfinderPage({ playlistId, token, offset, cacheKey, signal, forceRefresh = false }) {
+    const pageKey = `${cacheKey}::pathfinder::page::${offset}`;
+    if (!forceRefresh) {
+      const cached = this.#diskCache?.get(pageKey, { maxAgeMs: this.volatileTtlMs });
+      if (cached && Array.isArray(cached.items) && typeof cached.total === "number" && typeof cached.nextOffset === "number") {
+        return { ...cached, cached: true };
+      }
+    }
     const hash = "21ea11a6ac75a5f3e01fd365d29c18e0a4a8b7dc09f89bbb5d73910190c6acaf";
+    const timeout = AbortSignal.timeout(20000);
+    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const res = await this.#fetchFn("https://api-partner.spotify.com/pathfinder/v1/query", {
+      method: "POST",
+      signal: combined,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "app-platform": "WebPlayer",
+      },
+      body: JSON.stringify({
+        operationName: "fetchPlaylistContents",
+        variables: {
+          uri: `spotify:playlist:${playlistId}`,
+          offset,
+          limit: 100,
+          enableWatchFeedEntrypoint: true,
+          includeEpisodeContentRatingsV2: true,
+        },
+        extensions: { persistedQuery: { version: 1, sha256Hash: hash } },
+      }),
+    });
+    if (!res.ok) throw new Error(`Pathfinder HTTP ${res.status}`);
+    const data = await res.json();
+    const content = data?.data?.playlistV2?.content;
+    if (!content || !Array.isArray(content.items)) throw new Error("Pathfinder sin contenido");
+    const total = typeof content.totalCount === "number" ? content.totalCount : offset + content.items.length;
+    const page = { total, items: content.items, nextOffset: offset + content.items.length };
+    this.#diskCache?.set(pageKey, page, { ttlMs: this.volatileTtlMs });
+    this.#diskCache?.save?.();
+    return { ...page, cached: false };
+  }
+
+  async #pathfinderTrackIds(playlistId, token, ids, seen, signal, emitMeta, forceRefresh = false) {
+    // Misma clave de caché que #fetchPlaylistPathfinder para la misma
+    // playlist: las páginas se comparten entre ambos caminos.
+    const cacheKey = this.#cacheKey(`https://open.spotify.com/playlist/${playlistId}`);
     let offset = ids.length;
     let total = null;
     while (total === null || offset < total) {
-      const timeout = AbortSignal.timeout(20000);
-      const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-      const res = await this.#fetchFn("https://api-partner.spotify.com/pathfinder/v1/query", {
-        method: "POST",
-        signal: combined,
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-          "app-platform": "WebPlayer",
-        },
-        body: JSON.stringify({
-          operationName: "fetchPlaylistContents",
-          variables: {
-            uri: `spotify:playlist:${playlistId}`,
-            offset,
-            limit: 100,
-            enableWatchFeedEntrypoint: true,
-            includeEpisodeContentRatingsV2: true,
-          },
-          extensions: { persistedQuery: { version: 1, sha256Hash: hash } },
-        }),
-      });
-      if (!res.ok) throw new Error(`Pathfinder HTTP ${res.status}`);
-      const data = await res.json();
-      const content = data?.data?.playlistV2?.content;
-      if (!content || !Array.isArray(content.items)) throw new Error("Pathfinder sin contenido");
-      total = typeof content.totalCount === "number" ? content.totalCount : offset + content.items.length;
-      if (content.items.length === 0) break;
-      for (const item of content.items) {
+      const page = await this.#fetchPathfinderPage({ playlistId, token, offset, cacheKey, signal, forceRefresh });
+      total = page.total;
+      if (page.items.length === 0) break;
+      for (const item of page.items) {
         const m = (item?.itemV2?.data?.uri ?? "").match(/^spotify:track:([A-Za-z0-9]{22})$/);
         if (m && !seen.has(m[1])) { seen.add(m[1]); ids.push(m[1]); }
       }
-      offset += content.items.length;
-      emitMeta({ step: "pathfinder", status: "page", offset: Math.min(offset, total), total });
-      this.logger.info(`  📄 Playlist grande: ${Math.min(offset, total)}/${total} pista(s) listadas…`);
+      offset = page.nextOffset;
+      emitMeta({ step: "pathfinder", status: "page", offset: Math.min(offset, total), total, ...(page.cached ? { cached: true } : {}) });
+      this.logger.info(`  📄 Playlist grande: ${Math.min(offset, total)}/${total} pista(s) listadas…${page.cached ? " (caché)" : ""}`);
     }
     if (total !== null && offset < total) throw new Error("Pathfinder devolvió lista incompleta");
     return ids;
@@ -328,42 +357,17 @@ export default class SpotifyMetadata {
     if (!token) throw new Error("Embed sin token anónimo");
     emitMeta({ step: "embed", status: "ok" });
     const listName = entity.name ?? entity.title ?? null;
-    const hash = "21ea11a6ac75a5f3e01fd365d29c18e0a4a8b7dc09f89bbb5d73910190c6acaf";
     const items = [];
     let offset = 0;
     let total = null;
     while (total === null || offset < total) {
-      const timeout = AbortSignal.timeout(20000);
-      const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-      const res = await this.#fetchFn("https://api-partner.spotify.com/pathfinder/v1/query", {
-        method: "POST",
-        signal: combined,
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-          "app-platform": "WebPlayer",
-        },
-        body: JSON.stringify({
-          operationName: "fetchPlaylistContents",
-          variables: {
-            uri: `spotify:playlist:${parts[1]}`,
-            offset,
-            limit: 100,
-            enableWatchFeedEntrypoint: true,
-            includeEpisodeContentRatingsV2: true,
-          },
-          extensions: { persistedQuery: { version: 1, sha256Hash: hash } },
-        }),
-      });
-      if (!res.ok) throw new Error(`Pathfinder HTTP ${res.status}`);
-      const content = (await res.json())?.data?.playlistV2?.content;
-      if (!content || !Array.isArray(content.items)) throw new Error("Pathfinder sin contenido");
-      total = typeof content.totalCount === "number" ? content.totalCount : offset + content.items.length;
-      if (content.items.length === 0) break;
-      items.push(...content.items);
-      offset += content.items.length;
-      emitMeta({ step: "pathfinder", status: "page", offset: Math.min(offset, total), total });
-      this.logger.info(`  📄 Playlist: ${Math.min(offset, total)}/${total} pista(s) listadas…`);
+      const page = await this.#fetchPathfinderPage({ playlistId: parts[1], token, offset, cacheKey, signal, forceRefresh });
+      total = page.total;
+      if (page.items.length === 0) break;
+      items.push(...page.items);
+      offset = page.nextOffset;
+      emitMeta({ step: "pathfinder", status: "page", offset: Math.min(offset, total), total, ...(page.cached ? { cached: true } : {}) });
+      this.logger.info(`  📄 Playlist: ${Math.min(offset, total)}/${total} pista(s) listadas…${page.cached ? " (caché)" : ""}`);
     }
     if (total !== null && offset < total) throw new Error("Pathfinder devolvió lista incompleta");
     const mapped = [];
@@ -455,7 +459,7 @@ export default class SpotifyMetadata {
   }
 
   async #fetchChunked(url, cacheKey, signal, forceRefresh = false, emitMeta) {
-    const ids = await this.#embedTrackIds(url, signal, emitMeta);
+    const ids = await this.#embedTrackIds(url, signal, emitMeta, forceRefresh);
     if (!ids) return null;
     const chunks = [];
     for (let i = 0; i < ids.length; i += this.chunkSize) chunks.push(ids.slice(i, i + this.chunkSize));
