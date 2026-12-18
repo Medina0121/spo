@@ -113,6 +113,12 @@ const DEFAULTS = {
   },
   logging: { level: "info", file: "spotify-dl.log" },
   paths: { music: "~/Music/Spotify", log: "~/Music/Spotify/logs" },
+  // [#MEJORAS-19] Biblioteca local del servidor: cuando el servidor
+  // corre en Termux, al terminar un job copia la musica terminada
+  // (audio + .lrc) a esta carpeta, que es la que S!Play escanea, para
+  // que la biblioteca la vea sin descargar por la API. "" (default) =
+  // desactivado: en el Debian no se configura y no cambia nada.
+  server: { local_library_dir: "" },
 };
 
 function expandPath(p, homedir = os.homedir()) {
@@ -193,7 +199,7 @@ export class Config {
   }
 
   #validate() {
-    for (const key of ["spotify", "paths", "logging", "deezer"]) {
+    for (const key of ["spotify", "paths", "logging", "deezer", "server"]) {
       if (!this.#config[key]) {
         throw new AppError(`Falta la sección "${key}"`, "INVALID_CONFIG");
       }
@@ -283,6 +289,13 @@ export class Config {
     checkKeys(this.#rawUser.deezer, Object.keys(DEFAULTS.deezer), "deezer.");
     checkKeys(this.#rawUser.paths, Object.keys(DEFAULTS.paths), "paths.");
     checkKeys(this.#rawUser.logging, Object.keys(DEFAULTS.logging), "logging.");
+    checkKeys(this.#rawUser.server, Object.keys(DEFAULTS.server), "server.");
+    if (
+      this.#rawUser.server?.local_library_dir !== undefined &&
+      typeof this.#rawUser.server.local_library_dir !== "string"
+    ) {
+      errors.push("server.local_library_dir debe ser una ruta (string)");
+    }
     checkKeys(this.#rawUser.spotify?.proxy, Object.keys(DEFAULTS.spotify.proxy), "spotify.proxy.");
     checkKeys(
       this.#rawUser.spotify?.lyrics_circuit_breaker,
@@ -407,6 +420,15 @@ export class Config {
     }
     fs.mkdirSync(log, { recursive: true });
     this.#config.paths.log = log;
+
+    // [#MEJORAS-19] Biblioteca local: "" = desactivado. Si hay ruta,
+    // se expande ~ y se resuelve a absoluta; el mkdir lo hace la
+    // copia al terminar el job, no la carga de config.
+    const rawLocal = this.#config.server?.local_library_dir;
+    this.#config.server.local_library_dir =
+      typeof rawLocal === "string" && rawLocal.trim() !== ""
+        ? expandPath(rawLocal.trim(), home)
+        : "";
 
     for (const key of Object.keys(this.#config.paths)) {
       if (key === "music" || key === "log") continue;

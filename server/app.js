@@ -73,13 +73,13 @@ const codeMatches = (given, expected) => {
   return crypto.timingSafeEqual(a, b);
 };
 
-export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetchFn } = {}) {
+export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetchFn, localLibraryDir } = {}) {
   const expectedCode = String(accessCode ?? process.env.SPO_ACCESS_CODE ?? "").trim();
   const resolvedDataDir = dataDir ?? path.join(__dirname, "data");
   fs.mkdirSync(resolvedDataDir, { recursive: true });
 
   const jobStore = createJobStore(resolvedDataDir);
-  const runner = createRunner({ jobStore, engine });
+  const runner = createRunner({ jobStore, engine, localLibraryDir });
 
   const app = express();
   app.use(securityHeaders);
