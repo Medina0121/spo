@@ -27,7 +27,7 @@ import {
   validateServerSecurity,
 } from "./lib/serverSecurity.js";
 import { createJobsRouter } from "./routes/jobs.js";
-import { createCastRouter } from "./routes/cast.js";
+import { createCastRouter, DEFAULT_COVER_TIMEOUT_MS } from "./routes/cast.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, "..");
@@ -84,7 +84,7 @@ const codeMatches = (given, expected) => {
   return crypto.timingSafeEqual(a, b);
 };
 
-export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetchFn, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, maxJobMb = DEFAULT_MAX_JOB_MB, minFreeDiskMb = DEFAULT_MIN_FREE_DISK_MB, statfsFn, trustProxy = DEFAULT_TRUST_PROXY, authMaxAttempts = DEFAULT_AUTH_MAX_ATTEMPTS, authBlockMs = DEFAULT_AUTH_BLOCK_MS, requireAccessCode = false } = {}) {
+export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetchFn, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, maxJobMb = DEFAULT_MAX_JOB_MB, minFreeDiskMb = DEFAULT_MIN_FREE_DISK_MB, statfsFn, trustProxy = DEFAULT_TRUST_PROXY, authMaxAttempts = DEFAULT_AUTH_MAX_ATTEMPTS, authBlockMs = DEFAULT_AUTH_BLOCK_MS, requireAccessCode = false, coverTimeoutMs = DEFAULT_COVER_TIMEOUT_MS, coverSpawnFn } = {}) {
   const expectedCode = String(accessCode ?? process.env.SPO_ACCESS_CODE ?? "").trim();
   // [#MEJORAS-12] Despliegue marcado como expuesto sin código: no
   // arrancar. La validación completa (con host y avisos) vive en
@@ -146,7 +146,10 @@ export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetch
     });
   }
   app.use("/api/jobs", createJobsRouter({ jobStore, runner, metadataFetchFn, maxPlaylistTracks, jobTimeoutMs, maxJobMb, minFreeDiskMb, ...(statfsFn ? { statfsFn } : {}) }));
-  app.use("/api/cast", createCastRouter({ musicDir }));
+  // [#MEJORAS-14] Timeout duro del ffmpeg de la portada y caché en
+  // memoria (ver server/routes/cast.js); `coverSpawnFn` solo se pasa
+  // en tests, en producción es el spawn real.
+  app.use("/api/cast", createCastRouter({ musicDir, coverTimeoutMs, ...(coverSpawnFn ? { spawnFn: coverSpawnFn } : {}) }));
 
   const distDir = path.join(REPO_ROOT, "web", "dist");
   if (fs.existsSync(path.join(distDir, "index.html"))) {

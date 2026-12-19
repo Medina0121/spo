@@ -62,7 +62,8 @@
     "access_code_max_attempts": 5,
     "access_code_block_ms": 900000,
     "max_job_mb": 2048,
-    "min_free_disk_mb": 256
+    "min_free_disk_mb": 256,
+    "cover_timeout_ms": 10000
   },
   "paths": {
     "music": "~/Music/Spotify",
