@@ -13,7 +13,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createApp } from "./app.js";
 import { resolveLocalLibraryDir } from "./lib/runner.js";
-import { resolveMaxPlaylistTracks, resolveJobTimeoutMs } from "./lib/limits.js";
+import {
+  resolveMaxJobMb,
+  resolveMaxPlaylistTracks,
+  resolveMinFreeDiskMb,
+  resolveJobTimeoutMs,
+} from "./lib/limits.js";
 import {
   resolveAuthAttempts,
   resolveRequireAccessCode,
@@ -57,6 +62,20 @@ if (
   );
 }
 
+// [#MEJORAS-13] Tope de disco: mismo origen (config.json del repo o
+// env SPO_MAX_JOB_MB / SPO_MIN_FREE_DISK_MB). El env gana, como en
+// serverSecurity.js.
+const maxJobMb = resolveMaxJobMb({ repoConfig });
+const minFreeDiskMb = resolveMinFreeDiskMb({ repoConfig });
+if (
+  repoConfig.server?.max_job_mb !== undefined ||
+  repoConfig.server?.min_free_disk_mb !== undefined
+) {
+  console.log(
+    `Tope de disco: máx. ${maxJobMb} MB por job, reserva mínima ${minFreeDiskMb} MB libres`,
+  );
+}
+
 // [#MEJORAS-10+11+12] Seguridad del servidor: trust proxy, límite
 // de intentos del código y negarse a arrancar expuesto sin código.
 // El host default sigue 0.0.0.0 (el Cast necesita la LAN: la TV
@@ -87,6 +106,8 @@ const { app, jobStore, runner } = createApp({
   localLibraryDir,
   maxPlaylistTracks,
   jobTimeoutMs,
+  maxJobMb,
+  minFreeDiskMb,
   trustProxy,
   authMaxAttempts,
   authBlockMs,

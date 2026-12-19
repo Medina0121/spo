@@ -36,6 +36,11 @@
 // termina `failed` con PLAYLIST_TOO_LARGE. job_timeout_ms (default
 // 360 min) es un deadline global: al vencer se aborta el engine y
 // el job termina `failed` con JOB_TIMEOUT, y la cola se libera.
+// [#MEJORAS-13] Tope de disco: mismo patrón en dos caminos (A en el
+// preflight, B aquí con el conteo real): si el job estimado supera
+// max_job_mb (default 2048) o el espacio libre no deja la reserva
+// min_free_disk_mb (default 1024), el job termina `failed` con
+// JOB_TOO_LARGE o DISK_SPACE_LOW antes de descargar nada.
 
 import fs from "node:fs";
 import os from "node:os";
@@ -50,10 +55,35 @@ import { checkProxyHealth } from "../../src/utils/proxyHealth.js";
 import { normalizeMetadataError } from "../../src/spotify/metadataErrors.js";
 import logger from "../../src/logger.js";
 import {
+  DEFAULT_MAX_JOB_MB,
   DEFAULT_MAX_PLAYLIST_TRACKS,
+  DEFAULT_MIN_FREE_DISK_MB,
   DEFAULT_JOB_TIMEOUT_MS,
+  MB_BYTES,
+  checkDiskSpace,
   checkTrackCount,
+  estimateJobBytes,
 } from "./limits.js";
+
+// [#MEJORAS-13] Espacio libre en el filesystem de `dir` (donde caen
+// los jobs y la caché), en bytes. Usa bavail (disponible para el
+// usuario sin privilegios), no bfree (incluye la reserva de root que
+// el proceso no puede usar). `statfsFn` es inyectable para tests.
+// Devuelve null si no se puede medir (statfsSync no existe en Node
+// viejos o el path falla): quien llama decide fail open, nunca se
+// bloquea un job por no poder medir.
+export function getFreeDiskBytes(dir, statfsFn = fs.statfsSync) {
+  try {
+    if (typeof statfsFn !== "function") return null;
+    const st = statfsFn(dir);
+    const bavail = Number(st?.bavail);
+    const bsize = Number(st?.bsize);
+    if (!Number.isFinite(bavail) || !Number.isFinite(bsize)) return null;
+    return bavail * bsize;
+  } catch {
+    return null;
+  }
+}
 
 // Timeout del health-check TCP del proxy al arrancar cada job: el
 // mismo que usa el motor en el CLI (3 s). Un proxy caído no debe
@@ -390,6 +420,15 @@ export function createRunner({
   // server/index.js los resuelve desde el config.json del repo).
   maxPlaylistTracks = DEFAULT_MAX_PLAYLIST_TRACKS,
   jobTimeoutMs = DEFAULT_JOB_TIMEOUT_MS,
+  // [#MEJORAS-13] Tope de disco (defaults en server/lib/limits.js).
+  // `statfsFn` es inyectable para tests (misma idea que
+  // metadataFetchFn en el router): getFreeDiskBytes atrapa sus
+  // errores y devuelve null, así una medición rota nunca tumba el
+  // job — fail open. Por defecto mide el disco del job (mismo
+  // filesystem que el dataDir).
+  maxJobMb = DEFAULT_MAX_JOB_MB,
+  minFreeDiskMb = DEFAULT_MIN_FREE_DISK_MB,
+  statfsFn = fs.statfsSync,
 } = {}) {
   const queue = []; // ids en espera
   let currentId = null;
@@ -456,6 +495,9 @@ export function createRunner({
     // sigue usando el flag `aborted` de fuera (manda sobre estas).
     let timedOut = false;
     let tooLarge = null;
+    // [#MEJORAS-13] Disco insuficiente para el job estimado (tope
+    // por job o espacio libre): mismo patrón que tooLarge.
+    let diskFail = null;
 
     const handleProgress = (event) => {
       if (!event || typeof event !== "object") return;
@@ -510,6 +552,32 @@ export function createRunner({
               // log del job (las del motor ya las loguea el motor).
               logger.error(sizeCheck.detail);
               jobStore.appendLine(id, `✖ ${sizeCheck.detail}`, "error");
+            }
+          }
+          // [#MEJORAS-13] Camino B del tope de disco: con el conteo
+          // real se repite el chequeo del camino A (preflight) antes
+          // de descargar la primera pista. Si el disco no da, se
+          // aborta el engine igual que con tooLarge.
+          if (
+            progress.status === "ok" &&
+            typeof progress.count === "number" &&
+            !tooLarge &&
+            !diskFail
+          ) {
+            const diskCheck = checkDiskSpace({
+              freeBytes: getFreeDiskBytes(jobDir, statfsFn),
+              estimatedBytes: estimateJobBytes(progress.count),
+              maxJobBytes: maxJobMb * MB_BYTES,
+              minFreeBytes: minFreeDiskMb * MB_BYTES,
+            });
+            if (!diskCheck.ok) {
+              diskFail = { code: diskCheck.code, detail: diskCheck.detail };
+              currentController?.abort();
+              killAllChildren("SIGTERM");
+              // [#MEJORAS-5] Línea propia del runner: también va al
+              // log del job.
+              logger.error(diskCheck.detail);
+              jobStore.appendLine(id, `✖ ${diskCheck.detail}`, "error");
             }
           }
           break;
@@ -629,6 +697,14 @@ export function createRunner({
       error = tooLarge.detail;
       errorCode = "PLAYLIST_TOO_LARGE";
       errorDetail = tooLarge.detail;
+    } else if (diskFail) {
+      // [#MEJORAS-13] Camino B: el disco no da para el job estimado
+      // (tope por job o espacio libre); el engine se abortó antes de
+      // descargar la primera pista.
+      status = "failed";
+      error = diskFail.detail;
+      errorCode = diskFail.code;
+      errorDetail = diskFail.detail;
     } else if (thrown) {
       status = "error";
       error = thrown?.message ?? String(thrown);

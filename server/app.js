@@ -17,6 +17,10 @@ import { createJobStore } from "./lib/jobStore.js";
 import { createRunner } from "./lib/runner.js";
 import { createAuthAttemptLimiter } from "./lib/rateLimit.js";
 import {
+  DEFAULT_MAX_JOB_MB,
+  DEFAULT_MIN_FREE_DISK_MB,
+} from "./lib/limits.js";
+import {
   DEFAULT_AUTH_BLOCK_MS,
   DEFAULT_AUTH_MAX_ATTEMPTS,
   DEFAULT_TRUST_PROXY,
@@ -80,7 +84,7 @@ const codeMatches = (given, expected) => {
   return crypto.timingSafeEqual(a, b);
 };
 
-export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetchFn, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, trustProxy = DEFAULT_TRUST_PROXY, authMaxAttempts = DEFAULT_AUTH_MAX_ATTEMPTS, authBlockMs = DEFAULT_AUTH_BLOCK_MS, requireAccessCode = false } = {}) {
+export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetchFn, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, maxJobMb = DEFAULT_MAX_JOB_MB, minFreeDiskMb = DEFAULT_MIN_FREE_DISK_MB, statfsFn, trustProxy = DEFAULT_TRUST_PROXY, authMaxAttempts = DEFAULT_AUTH_MAX_ATTEMPTS, authBlockMs = DEFAULT_AUTH_BLOCK_MS, requireAccessCode = false } = {}) {
   const expectedCode = String(accessCode ?? process.env.SPO_ACCESS_CODE ?? "").trim();
   // [#MEJORAS-12] Despliegue marcado como expuesto sin código: no
   // arrancar. La validación completa (con host y avisos) vive en
@@ -92,9 +96,12 @@ export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetch
   const jobStore = createJobStore(resolvedDataDir);
   // [#MEJORAS-4+16] Los límites viajan al runner y al router; si no
   // se pasan, cada uno usa su default (ver server/lib/limits.js).
+  // [#MEJORAS-13] El tope de disco también viaja a ambos (camino A
+  // en el router, camino B en el runner); `statfsFn` solo se pasa en
+  // tests, en producción mide el disco real.
   // [#MEJORAS-7] Caché compartida de metadata/search entre jobs:
   // <dataDir>/cache (en producción, server/data/cache).
-  const runner = createRunner({ jobStore, engine, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, sharedCacheDir: path.join(dataDir, "cache") });
+  const runner = createRunner({ jobStore, engine, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, maxJobMb, minFreeDiskMb, ...(statfsFn ? { statfsFn } : {}), sharedCacheDir: path.join(dataDir, "cache") });
 
   const app = express();
   // [#MEJORAS-10] Trust proxy acotado: solo los saltos de proxy de
@@ -138,7 +145,7 @@ export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetch
       res.status(401).json({ error: "Código de acceso incorrecto o ausente." });
     });
   }
-  app.use("/api/jobs", createJobsRouter({ jobStore, runner, metadataFetchFn, maxPlaylistTracks, jobTimeoutMs }));
+  app.use("/api/jobs", createJobsRouter({ jobStore, runner, metadataFetchFn, maxPlaylistTracks, jobTimeoutMs, maxJobMb, minFreeDiskMb, ...(statfsFn ? { statfsFn } : {}) }));
   app.use("/api/cast", createCastRouter({ musicDir }));
 
   const distDir = path.join(REPO_ROOT, "web", "dist");

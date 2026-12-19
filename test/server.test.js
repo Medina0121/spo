@@ -64,7 +64,10 @@ function fakeEngine({ fail = false } = {}) {
 
 async function startTestServer(engine) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "spo-server-test-"));
-  const { app, jobStore, runner } = createApp({ dataDir, engine });
+  // [#MEJORAS-13] Disco falso de 100 GB: el tmpfs del sandbox (/tmp, 512 MB)
+  // no da para el piso de 100 pistas (500 MB estimados) y el camino A
+  // rechazaría todos los POST. En producción la medición es real.
+  const { app, jobStore, runner } = createApp({ dataDir, engine, statfsFn: () => ({ bavail: 100000, bsize: 1024 * 1024 }) });
   const server = await new Promise((resolve) => {
     const s = app.listen(0, () => resolve(s));
   });
