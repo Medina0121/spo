@@ -34,6 +34,13 @@
 //   nunca supera el límite: el rechazo real vive en el runner
 //   (camino B, server/lib/runner.js) cuando la metadata ya leyó la
 //   lista completa. Si el conteo es null, fail open como el resto.
+// - [#MEJORAS-13] Tope de disco (camino A): antes de encolar se
+//   comprueba que el job estimado cabe en server.max_job_mb (default
+//   2048) y que tras él quedan server.min_free_disk_mb libres
+//   (default 1024): si no, 400 con JOB_TOO_LARGE o DISK_SPACE_LOW,
+//   sin crear el job. La estimación es 5 MB/pista (ver limits.js);
+//   con conteo null se estima con el piso de 100 pistas y el camino
+//   B decide con el conteo real. Sin medición de espacio, fail open.
 // - [#MEJORAS-16] GET /api/jobs/:id expone etaMs (ms restantes o
 //   null, solo en curso, estimada con progreso real) y deadlineAt
 //   (startedAt + server.job_timeout_ms). Sin progreso no hay ETA:
@@ -63,12 +70,18 @@ import { sanitizeFileName } from "../../src/utils/files.js";
 import { attachJobStream } from "../lib/sse.js";
 import { isTerminal } from "../lib/jobStore.js";
 import {
+  DEFAULT_MAX_JOB_MB,
   DEFAULT_MAX_PLAYLIST_TRACKS,
+  DEFAULT_MIN_FREE_DISK_MB,
   DEFAULT_JOB_TIMEOUT_MS,
+  MB_BYTES,
+  checkDiskSpace,
   checkTrackCount,
   estimateEtaMs,
+  estimateJobBytes,
   deadlineAtIso,
 } from "../lib/limits.js";
+import { getFreeDiskBytes } from "../lib/runner.js";
 import SpotifyMetadata from "../../src/spotify/SpotifyMetadata.js";
 
 // [#MEJORAS-3] Lector solo para el preflight: una petición al embed,
@@ -159,6 +172,13 @@ export function createJobsRouter({
   metadataFetchFn = null,
   maxPlaylistTracks = DEFAULT_MAX_PLAYLIST_TRACKS,
   jobTimeoutMs = DEFAULT_JOB_TIMEOUT_MS,
+  // [#MEJORAS-13] Tope de disco (defaults en server/lib/limits.js).
+  // `statfsFn` es inyectable para tests: getFreeDiskBytes atrapa sus
+  // errores y devuelve null (fail open). Por defecto mide el disco
+  // del dataDir.
+  maxJobMb = DEFAULT_MAX_JOB_MB,
+  minFreeDiskMb = DEFAULT_MIN_FREE_DISK_MB,
+  statfsFn = fs.statfsSync,
 }) {
   const router = express.Router();
   const metadata = new SpotifyMetadata({
@@ -250,6 +270,32 @@ export function createJobsRouter({
           errorDetail: sizeCheck.detail,
         });
       }
+    }
+
+    // [#MEJORAS-13] Camino A del tope de disco: antes de encolar se
+    // comprueba que el job estimado cabe (tope por job) y que tras
+    // él queda la reserva mínima libre. La estimación es por nº de
+    // pistas (5 MB/pista, ver limits.js); con conteo null (≥100
+    // pistas) se estima con el piso de 100 y el camino B decide con
+    // el conteo real. Si el espacio no se puede medir, fail open con
+    // aviso, como el preflight: sin medición no se bloquea nada.
+    const diskCheck = checkDiskSpace({
+      freeBytes: getFreeDiskBytes(jobStore.dataDir, statfsFn),
+      estimatedBytes: estimateJobBytes(check.trackCount),
+      maxJobBytes: maxJobMb * MB_BYTES,
+      minFreeBytes: minFreeDiskMb * MB_BYTES,
+    });
+    if (!diskCheck.ok) {
+      return res.status(400).json({
+        error: diskCheck.detail,
+        errorCode: diskCheck.code,
+        errorDetail: diskCheck.detail,
+      });
+    }
+    if (diskCheck.unverified) {
+      console.warn(
+        "Tope de disco: no se pudo medir el espacio libre, se encola sin verificar.",
+      );
     }
 
     const job = jobStore.create(canonical);

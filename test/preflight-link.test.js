@@ -201,6 +201,7 @@ async function startTestServer() {
     dataDir,
     engine: async () => ({ exitCode: 0 }),
     metadataFetchFn: serverFetch,
+    statfsFn: () => ({ bavail: 100000, bsize: 1024 * 1024 }), // disco falso de 100 GB (ítem 13: el tmpfs del sandbox no da para el piso de 100 pistas),
   });
   const server = await new Promise((resolve) => {
     const s = app.listen(0, () => resolve(s));

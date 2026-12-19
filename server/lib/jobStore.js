@@ -180,6 +180,11 @@ export function createJobStore(dataDir) {
   return {
     dirFor,
 
+    // [#MEJORAS-13] Carpeta raíz de datos del servidor (los jobs
+    // viven en <dataDir>/jobs): el router la necesita para medir el
+    // espacio libre del disco antes de encolar (camino A).
+    dataDir,
+
     create(url) {
       const now = new Date().toISOString();
       const job = {

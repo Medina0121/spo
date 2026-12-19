@@ -60,7 +60,9 @@
     "trust_proxy": 0,
     "require_access_code": false,
     "access_code_max_attempts": 5,
-    "access_code_block_ms": 900000
+    "access_code_block_ms": 900000,
+    "max_job_mb": 2048,
+    "min_free_disk_mb": 256
   },
   "paths": {
     "music": "~/Music/Spotify",

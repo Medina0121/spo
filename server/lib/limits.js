@@ -35,10 +35,37 @@
 // La ETA es honesta: solo se estima con progreso real (pistas
 // hechas/total y tiempo transcurrido); sin progreso, null, nunca un
 // número inventado.
+//
+// Ítem 13 — tope de disco/tamaño por job + chequeo de espacio
+// (DISK_SPACE_LOW / JOB_TOO_LARGE):
+// El chequeo corre ANTES de encolar (camino A, routes/jobs.js, como
+// el preflight y el límite de pistas) y se repite en el runner cuando
+// la metadata trae el conteo real (camino B, como el ítem 4): el
+// preflight solo conoce el conteo exacto hasta 99 pistas (el embed
+// trunca a 100), así que con conteo null se estima con el piso de
+// 100 pistas y el camino B decide con el conteo real.
+// Estimación honesta, con datos reales: los opus salen a ~140 kbps
+// (Cumbia 18 dic 2026: promedio 140.4-141.2 kbps, mediana 141) y una
+// pista dura 3-4 min → ~3.5 MB por pista. Se estima a 5 MB/pista:
+// cubre una pista de 4.5 min a ~150 kbps + su .lrc + overhead, sin
+// inflar el número. Una playlist de 300 pistas (el máximo del ítem
+// 4) ≈ 1.5 GB estimados, ~1.1 GB reales. Defaults: tope por job
+// 2048 MB (una playlist máxima cabe con margen; el tope solo muerde
+// más allá del límite de pistas o si se sube) y reserva mínima de
+// 256 MB libres tras el job estimado. El espacio libre se mide en
+// el filesystem del dataDir (donde caen los jobs y la caché), con
+// fs.statfsSync (bavail: disponible para el usuario, no bfree); si
+// no se puede medir, fail open con aviso, como el preflight.
 
 export const DEFAULT_MAX_PLAYLIST_TRACKS = 300;
 export const DEFAULT_JOB_TIMEOUT_MS = 360 * 60_000; // 6 h
 export const MAX_JOB_TIMEOUT_MS = 7 * 24 * 3600 * 1000; // 7 días (tope del resolver)
+
+export const MB_BYTES = 1024 * 1024;
+export const BYTES_PER_TRACK_ESTIMATE_MB = 5;
+export const EMBED_TRACK_COUNT_FLOOR = 100;
+export const DEFAULT_MAX_JOB_MB = 2048;
+export const DEFAULT_MIN_FREE_DISK_MB = 256;
 
 const asPositiveInt = (value) => {
   const n = Number(value);
@@ -56,6 +83,94 @@ export function resolveJobTimeoutMs({ repoConfig = {} } = {}) {
   const n = Number(repoConfig?.server?.job_timeout_ms);
   if (!Number.isFinite(n) || n < 1) return DEFAULT_JOB_TIMEOUT_MS;
   return Math.min(Math.floor(n), MAX_JOB_TIMEOUT_MS);
+}
+
+// [#MEJORAS-13] Tope de MB por job y reserva mínima de espacio libre.
+// Precedencia env > config, como en serverSecurity.js (SPO_MAX_JOB_MB
+// / SPO_MIN_FREE_DISK_MB). Un valor basura cae al default.
+export function resolveMaxJobMb({ repoConfig = {}, env = process.env } = {}) {
+  return (
+    asPositiveInt(env?.SPO_MAX_JOB_MB) ??
+    asPositiveInt(repoConfig?.server?.max_job_mb) ??
+    DEFAULT_MAX_JOB_MB
+  );
+}
+
+export function resolveMinFreeDiskMb({ repoConfig = {}, env = process.env } = {}) {
+  return (
+    asPositiveInt(env?.SPO_MIN_FREE_DISK_MB) ??
+    asPositiveInt(repoConfig?.server?.min_free_disk_mb) ??
+    DEFAULT_MIN_FREE_DISK_MB
+  );
+}
+
+// Estimación del tamaño de un job en bytes: nº de pistas × 5 MB.
+// Conteo null/undefined (embed truncado a 100: el preflight no sabe
+// si son 100 o 900) → piso de 100 pistas: la estimación es un mínimo
+// honesto, y el camino B la corrige con el conteo real. Ojo:
+// Number(null) es 0, así que null se comprueba explícito, no con
+// Number().
+export function estimateJobBytes(trackCount) {
+  if (trackCount === null || trackCount === undefined) {
+    return EMBED_TRACK_COUNT_FLOOR * BYTES_PER_TRACK_ESTIMATE_MB * MB_BYTES;
+  }
+  const n = Number(trackCount);
+  const tracks =
+    Number.isFinite(n) && n >= 0 ? Math.floor(n) : EMBED_TRACK_COUNT_FLOOR;
+  return tracks * BYTES_PER_TRACK_ESTIMATE_MB * MB_BYTES;
+}
+
+// Decisión de disco para un job estimado. `freeBytes` null/undefined
+// = no se pudo medir → ok con unverified (fail open, decide el
+// camino B o el job corre: sin medición no se bloquea nada).
+// Orden: primero el tope por job (JOB_TOO_LARGE), luego el espacio
+// libre (DISK_SPACE_LOW: tras el job estimado deben quedar al menos
+// minFreeBytes libres).
+export function checkDiskSpace({
+  freeBytes,
+  estimatedBytes,
+  maxJobBytes = DEFAULT_MAX_JOB_MB * MB_BYTES,
+  minFreeBytes = DEFAULT_MIN_FREE_DISK_MB * MB_BYTES,
+} = {}) {
+  const est = Number(estimatedBytes);
+  const max = Number(maxJobBytes);
+  const minFree = Number(minFreeBytes);
+  const estimatedMb = Number.isFinite(est) ? Math.round(est / MB_BYTES) : null;
+  const freeMb =
+    freeBytes === null || freeBytes === undefined
+      ? null
+      : Math.floor(Number(freeBytes) / MB_BYTES);
+  if (Number.isFinite(est) && Number.isFinite(max) && est > max) {
+    return {
+      ok: false,
+      code: "JOB_TOO_LARGE",
+      estimatedMb,
+      freeMb,
+      detail:
+        `El job estimado ocupa ~${estimatedMb} MB y el tope por job es ${Math.round(max / MB_BYTES)} MB. ` +
+        `Reduce la playlist o sube server.max_job_mb en config.json.`,
+    };
+  }
+  if (freeBytes === null || freeBytes === undefined) {
+    return { ok: true, unverified: true, estimatedMb, freeMb: null };
+  }
+  const free = Number(freeBytes);
+  if (!Number.isFinite(free)) {
+    return { ok: true, unverified: true, estimatedMb, freeMb: null };
+  }
+  if (free < est + minFree) {
+    return {
+      ok: false,
+      code: "DISK_SPACE_LOW",
+      estimatedMb,
+      freeMb,
+      detail:
+        `Espacio libre insuficiente: quedan ${freeMb} MB y el job estimado ocupa ~${estimatedMb} MB ` +
+        `(se reservan ${Math.round(minFree / MB_BYTES)} MB libres). ` +
+        `Libera espacio o baja server.min_free_disk_mb en config.json.`,
+    };
+  }
+  return { ok: true, estimatedMb, freeMb };
 }
 
 // Decisión de tamaño para un conteo conocido. `count` null/undefined

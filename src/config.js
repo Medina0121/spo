@@ -141,6 +141,11 @@ const DEFAULTS = {
     require_access_code: false,
     access_code_max_attempts: 5,
     access_code_block_ms: 15 * 60_000,
+    // [#MEJORAS-13] Tope de disco: máx. MB por job (2048) y reserva
+    // mínima de MB libres tras el job estimado (256). Ver
+    // server/lib/limits.js para la fórmula de estimación.
+    max_job_mb: 2048,
+    min_free_disk_mb: 256,
   },
 };
 
@@ -385,6 +390,8 @@ export class Config {
     rawNum("server.trust_proxy", { integer: true, min: 0 });
     rawNum("server.access_code_max_attempts", { integer: true, min: 1 });
     rawNum("server.access_code_block_ms", { min: 1 });
+    rawNum("server.max_job_mb", { integer: true, min: 1 });
+    rawNum("server.min_free_disk_mb", { integer: true, min: 1 });
     rawNum("spotify.spotdl_token_retries", { integer: true, min: 0 });
     rawNum("spotify.lyrics_circuit_breaker.hard_threshold", { integer: true, min: 1 });
     rawNum("spotify.lyrics_circuit_breaker.soft_threshold", { integer: true, min: 1 });
@@ -598,6 +605,12 @@ export class Config {
     const jto = Number(this.#config.server?.job_timeout_ms);
     this.#config.server.job_timeout_ms =
       Number.isFinite(jto) && jto >= 1 ? jto : 360 * 60_000;
+    const mjm = Number(this.#config.server?.max_job_mb);
+    this.#config.server.max_job_mb =
+      Number.isInteger(mjm) && mjm >= 1 ? mjm : 2048;
+    const mfd = Number(this.#config.server?.min_free_disk_mb);
+    this.#config.server.min_free_disk_mb =
+      Number.isInteger(mfd) && mfd >= 1 ? mfd : 256;
   }
 
   get(key, fallback) {
