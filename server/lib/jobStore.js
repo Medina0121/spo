@@ -25,7 +25,10 @@ export const TERMINAL_LINE_LIMIT = 2000;
 export const MAX_JOBS = 20;
 export const MAX_JOB_AGE_MS = 7 * 24 * 3600 * 1000;
 
-const TERMINAL_STATUSES = new Set(["done", "failed", "error"]);
+// [#MEJORAS-8] `cancelled` es terminal como `failed`: un job
+// cancelado sirve lo parcial por download/files, el SSE emite `done`
+// y la limpieza lo poda como al resto de terminados.
+const TERMINAL_STATUSES = new Set(["done", "failed", "error", "cancelled"]);
 export function isTerminal(status) {
   return TERMINAL_STATUSES.has(status);
 }

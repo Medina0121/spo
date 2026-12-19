@@ -6,6 +6,8 @@
 //                                       rechaza el link (no existe, no público, sin pistas)
 //   GET    /api/jobs                  → [{ id, url, status, createdAt, summary|null }]
 //   GET    /api/jobs/:id              → detalle con tracks[] y summary
+//   POST   /api/jobs/:id/cancel       → cancela el job (200 con el detalle;
+//                                       404 si no existe, 409 si ya es terminal)
 //   GET    /api/jobs/:id/events       → SSE (line/track/status/done/error)
 //   GET    /api/jobs/:id/download     → ZIP con audio + .lrc + report.json
 //   GET    /api/jobs/:id/files/:name  → archivo individual
@@ -269,6 +271,39 @@ export function createJobsRouter({
     const job = loadJob(req, res);
     if (!job) return;
     res.json(jobDetailView(job, jobTimeoutMs));
+  });
+
+  // [#MEJORAS-8] Cancelar un job. Es POST y no DELETE a propósito:
+  // DELETE sugiere borrar el recurso, y el criterio prohíbe borrar la
+  // carpeta del job y sus archivos (lo parcial se descarga como en un
+  // job failed, y el log queda para diagnosticar). 404 si no existe;
+  // 409 si ya es terminal (done/failed/error/cancelled). En curso:
+  // se pide el aborto (signal + matar hijos spotdl/yt-dlp) y el job
+  // queda `cancelled` con JOB_CANCELLED al finalizar; la respuesta NO
+  // espera a la finalización: la app sigue con GET /:id hasta ver el
+  // estado terminal (el status de la respuesta puede ser todavía
+  // `running`). En cola: se finaliza en el acto y la respuesta ya
+  // trae `cancelled`. La cola se libera para el siguiente job.
+  router.post("/:id/cancel", (req, res) => {
+    const job = loadJob(req, res);
+    if (!job) return;
+    if (isTerminal(job.status)) {
+      return res.status(409).json({
+        error: `El job ya terminó (status: ${job.status}).`,
+        status: job.status,
+      });
+    }
+    if (!runner.cancel(job.id)) {
+      const current = jobStore.get(job.id);
+      if (current && isTerminal(current.status)) {
+        return res.status(409).json({
+          error: `El job ya terminó (status: ${current.status}).`,
+          status: current.status,
+        });
+      }
+      return res.status(500).json({ error: "No se pudo cancelar el job." });
+    }
+    return res.json(jobDetailView(jobStore.get(job.id), jobTimeoutMs));
   });
 
   router.get("/:id/events", (req, res) => {

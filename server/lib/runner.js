@@ -24,9 +24,10 @@
 // solo las pistas de progreso.
 //
 // Estados finales: `done` (exitCode 0), `failed` (exitCode != 0 con
-// reporte parcial o total) y `error` (el engine lanzó, o el servidor
-// se apagó a mitad de run). Los tres permiten descargar lo que haya
-// en disco; solo `queued`/`running` devuelven 409 en download/files.
+// reporte parcial o total), `error` (el engine lanzó, o el servidor
+// se apagó a mitad de run) y `cancelled` (el usuario lo canceló, ítem
+// 8). Los cuatro permiten descargar lo que haya en disco; solo
+// `queued`/`running` devuelven 409 en download/files.
 //
 // [#MEJORAS-4+16] Límites del job (ver server/lib/limits.js):
 // max_playlist_tracks (default 300) se aplica en el preflight
@@ -44,6 +45,7 @@ import { Config, deepMerge } from "../../src/config.js";
 import { listAudioFiles, sanitizeCollectionName } from "../../src/utils/files.js";
 import { trackMatchesFile } from "../../src/spotify/YtDlpFallback.js";
 import { killAllChildren } from "../../src/utils/Process.js";
+import { isTerminal } from "./jobStore.js";
 import { checkProxyHealth } from "../../src/utils/proxyHealth.js";
 import { normalizeMetadataError } from "../../src/spotify/metadataErrors.js";
 import logger from "../../src/logger.js";
@@ -394,6 +396,11 @@ export function createRunner({
   let currentController = null;
   let processing = false;
   let aborted = false;
+  // [#MEJORAS-8] Jobs en curso cuya cancelación pidió el usuario:
+  // `cancel()` los anota aquí y `processJob` los deja `cancelled`
+  // con JOB_CANCELLED al finalizar (el apagado del servidor sigue
+  // mandando: `aborted` se comprueba antes).
+  const cancelledIds = new Set();
 
   function position(jobId) {
     if (currentId === jobId) return 1;
@@ -579,6 +586,11 @@ export function createRunner({
     if (tracks.length > 0) jobStore.replaceTracks(id, tracks);
     if (collection && !current?.collection) jobStore.setCollection(id, collection);
 
+    // [#MEJORAS-8] La cancelación pedida por el usuario se consume
+    // aquí (una sola vez): si el apagado del servidor también llegó,
+    // manda `aborted` (se comprueba antes en la cadena).
+    const wasCancelled = cancelledIds.delete(id);
+
     // [#MEJORAS-1] Nunca más error:null en un job failed: siempre hay
     // errorCode + errorDetail. La causa de metadata manda (evento SSE
     // o last-run.json); si no hay causa específica, JOB_FAILED.
@@ -590,6 +602,17 @@ export function createRunner({
       status = "error";
       error = "Cancelado: el servidor se está apagando.";
       errorCode = "JOB_ABORTED";
+      errorDetail = error;
+    } else if (wasCancelled) {
+      // [#MEJORAS-8] Cancelación del usuario: manda sobre el timeout
+      // y sobre lo que devuelva o lance el engine al abortar (puede
+      // ser exitCode 0 o un error de aborto: el job no terminó, se
+      // canceló). La cola se libera en el finally de pump, como
+      // siempre; la copia a la biblioteca local sigue como en un
+      // failed (lo ya descargado se aprovecha).
+      status = "cancelled";
+      error = "El job fue cancelado.";
+      errorCode = "JOB_CANCELLED";
       errorDetail = error;
     } else if (timedOut) {
       // [#MEJORAS-16] El deadline manda sobre el resultado del
@@ -722,6 +745,62 @@ export function createRunner({
       aborted = true;
       currentController?.abort();
       killAllChildren("SIGTERM");
+    },
+
+    // [#MEJORAS-8] Cancelar un job (POST /:id/cancel). Devuelve true
+    // si la cancelación quedó aceptada, false si el job ya no está
+    // en curso ni en cola (el router re-lee el estado y devuelve 409
+    // si ya es terminal: el job pudo terminar entre la lectura del
+    // router y esta llamada).
+    // - En curso: misma vía que el timeout (signal + killAllChildren);
+    //   processJob lo deja `cancelled` con JOB_CANCELLED al finalizar
+    //   y la cola se libera en el finally de pump. La respuesta del
+    //   endpoint NO espera a la finalización: la app sigue con GET
+    //   /:id hasta ver el estado terminal.
+    // - En cola (nunca arrancó): se saca de la cola y se finaliza en
+    //   el acto, sin tocar el logger singleton (el job en curso —si lo
+    //   hay— sigue escribiendo su propio log): la línea de cierre se
+    //   escribe directa al archivo del job. Un job cancelado en cola
+    //   nunca corrió: sus conteos reales son 0/0.
+    // La carpeta del job y sus archivos nunca se borran: lo parcial
+    // se descarga como en un job failed.
+    cancel(jobId) {
+      const job = jobStore.get(jobId);
+      if (!job || isTerminal(job.status)) return false;
+      if (jobId === currentId && job.status === "running") {
+        cancelledIds.add(jobId);
+        currentController?.abort();
+        killAllChildren("SIGTERM");
+        return true;
+      }
+      const idx = queue.indexOf(jobId);
+      if (idx !== -1 && job.status === "queued") {
+        queue.splice(idx, 1);
+        const jobDir = jobStore.dirFor(jobId);
+        fs.mkdirSync(jobDir, { recursive: true });
+        const { summary } = buildJobReport(jobDir, job.tracks ?? []);
+        const now = new Date().toISOString();
+        jobStore.appendLine(jobId, "✖ El job fue cancelado.", "error");
+        jobStore.update(jobId, {
+          status: "cancelled",
+          finishedAt: now,
+          summary,
+          error: "El job fue cancelado.",
+          errorCode: "JOB_CANCELLED",
+          errorDetail: "El job fue cancelado.",
+        });
+        const line = (level, text) => `${now} [${level}] ${text}\n`;
+        fs.appendFileSync(
+          path.join(jobDir, "spotify-dl.log"),
+          line("ERROR", "El job fue cancelado.") +
+            line(
+              "INFO",
+              `Job terminado: cancelled (${summary.ok ?? 0}/${summary.total ?? 0} pistas)`,
+            ),
+        );
+        return true;
+      }
+      return false;
     },
   };
 }
