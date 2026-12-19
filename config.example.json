@@ -55,7 +55,12 @@
   "server": {
     "local_library_dir": "",
     "max_playlist_tracks": 300,
-    "job_timeout_ms": 21600000
+    "job_timeout_ms": 21600000,
+    "host": "0.0.0.0",
+    "trust_proxy": 0,
+    "require_access_code": false,
+    "access_code_max_attempts": 5,
+    "access_code_block_ms": 900000
   },
   "paths": {
     "music": "~/Music/Spotify",

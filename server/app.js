@@ -15,6 +15,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createJobStore } from "./lib/jobStore.js";
 import { createRunner } from "./lib/runner.js";
+import { createAuthAttemptLimiter } from "./lib/rateLimit.js";
+import {
+  DEFAULT_AUTH_BLOCK_MS,
+  DEFAULT_AUTH_MAX_ATTEMPTS,
+  DEFAULT_TRUST_PROXY,
+  validateServerSecurity,
+} from "./lib/serverSecurity.js";
 import { createJobsRouter } from "./routes/jobs.js";
 import { createCastRouter } from "./routes/cast.js";
 
@@ -73,8 +80,12 @@ const codeMatches = (given, expected) => {
   return crypto.timingSafeEqual(a, b);
 };
 
-export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetchFn, localLibraryDir, maxPlaylistTracks, jobTimeoutMs } = {}) {
+export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetchFn, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, trustProxy = DEFAULT_TRUST_PROXY, authMaxAttempts = DEFAULT_AUTH_MAX_ATTEMPTS, authBlockMs = DEFAULT_AUTH_BLOCK_MS, requireAccessCode = false } = {}) {
   const expectedCode = String(accessCode ?? process.env.SPO_ACCESS_CODE ?? "").trim();
+  // [#MEJORAS-12] Despliegue marcado como expuesto sin código: no
+  // arrancar. La validación completa (con host y avisos) vive en
+  // server/index.js; aquí el freno mínimo para no depender de ella.
+  validateServerSecurity({ host: "0.0.0.0", accessCode: expectedCode, requireAccessCode });
   const resolvedDataDir = dataDir ?? path.join(__dirname, "data");
   fs.mkdirSync(resolvedDataDir, { recursive: true });
 
@@ -86,14 +97,44 @@ export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetch
   const runner = createRunner({ jobStore, engine, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, sharedCacheDir: path.join(dataDir, "cache") });
 
   const app = express();
+  // [#MEJORAS-10] Trust proxy acotado: solo los saltos de proxy de
+  // confianza que diga la config (1 detrás de Funnel, 0 sin proxy).
+  // Con él, `req.ip` es la IP real del cliente y el rate-limit de
+  // 10 jobs/hora se aplica por cliente, no por proxy.
+  if (Number(trustProxy) > 0) app.set("trust proxy", Math.floor(Number(trustProxy)));
   app.use(securityHeaders);
   // 10kb basta de sobra para { url }: un JSON mayor es abuso o un
   // cliente roto, no una playlist.
   app.use(express.json({ limit: "10kb" }));
 
   if (expectedCode) {
+    // [#MEJORAS-11] Tras N fallos consecutivos desde una IP, esa IP
+    // queda bloqueada (429 con Retry-After); un acierto limpia el
+    // contador. La IP es `req.ip`: con trust proxy, la real del
+    // cliente detrás de Funnel.
+    const authLimiter = createAuthAttemptLimiter({ maxFailures: authMaxAttempts, blockMs: authBlockMs });
     app.use("/api", (req, res, next) => {
-      if (codeMatches(req.get(ACCESS_CODE_HEADER), expectedCode)) return next();
+      const ip = req.ip ?? "unknown";
+      const blocked = authLimiter.isBlocked(ip);
+      if (blocked) {
+        res.setHeader("Retry-After", String(blocked.retryAfterSec));
+        return res.status(429).json({
+          error: "Demasiados intentos fallidos con el código de acceso. Espera un rato.",
+          retryAfterSec: blocked.retryAfterSec,
+        });
+      }
+      if (codeMatches(req.get(ACCESS_CODE_HEADER), expectedCode)) {
+        authLimiter.recordSuccess(ip);
+        return next();
+      }
+      const failed = authLimiter.recordFailure(ip);
+      if (failed.blocked) {
+        res.setHeader("Retry-After", String(failed.retryAfterSec));
+        return res.status(429).json({
+          error: "Demasiados intentos fallidos con el código de acceso. Espera un rato.",
+          retryAfterSec: failed.retryAfterSec,
+        });
+      }
       res.status(401).json({ error: "Código de acceso incorrecto o ausente." });
     });
   }

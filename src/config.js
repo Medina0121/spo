@@ -131,6 +131,16 @@ const DEFAULTS = {
     local_library_dir: "",
     max_playlist_tracks: 300,
     job_timeout_ms: 360 * 60_000,
+    // [#MEJORAS-10+11+12] Seguridad del servidor: host de escucha
+    // (0.0.0.0 = todas las interfaces; el Cast necesita la LAN),
+    // saltos de proxy de confianza (1 detras de Funnel, 0 sin proxy),
+    // negarse a arrancar expuesto sin codigo, y tope de intentos del
+    // codigo de acceso (5 fallos seguidos -> bloqueo 15 min).
+    host: "0.0.0.0",
+    trust_proxy: 0,
+    require_access_code: false,
+    access_code_max_attempts: 5,
+    access_code_block_ms: 15 * 60_000,
   },
 };
 
@@ -309,6 +319,18 @@ export class Config {
     ) {
       errors.push("server.local_library_dir debe ser una ruta (string)");
     }
+    if (
+      this.#rawUser.server?.host !== undefined &&
+      typeof this.#rawUser.server.host !== "string"
+    ) {
+      errors.push("server.host debe ser una direccion (string)");
+    }
+    if (
+      this.#rawUser.server?.require_access_code !== undefined &&
+      typeof this.#rawUser.server.require_access_code !== "boolean"
+    ) {
+      errors.push("server.require_access_code debe ser true o false");
+    }
     checkKeys(this.#rawUser.spotify?.proxy, Object.keys(DEFAULTS.spotify.proxy), "spotify.proxy.");
     checkKeys(
       this.#rawUser.spotify?.lyrics_circuit_breaker,
@@ -360,6 +382,9 @@ export class Config {
     rawNum("spotify.known_failed_urls_max", { integer: true, min: 1 });
     rawNum("server.max_playlist_tracks", { integer: true, min: 1 });
     rawNum("server.job_timeout_ms", { min: 1 });
+    rawNum("server.trust_proxy", { integer: true, min: 0 });
+    rawNum("server.access_code_max_attempts", { integer: true, min: 1 });
+    rawNum("server.access_code_block_ms", { min: 1 });
     rawNum("spotify.spotdl_token_retries", { integer: true, min: 0 });
     rawNum("spotify.lyrics_circuit_breaker.hard_threshold", { integer: true, min: 1 });
     rawNum("spotify.lyrics_circuit_breaker.soft_threshold", { integer: true, min: 1 });
