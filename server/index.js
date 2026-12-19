@@ -26,6 +26,7 @@ import {
   resolveTrustProxy,
   validateServerSecurity,
 } from "./lib/serverSecurity.js";
+import { resolveCoverTimeoutMs } from "./routes/cast.js";
 import { killAllChildren } from "../src/utils/Process.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -83,6 +84,13 @@ if (
 // "expuesto" se declara explícito con SPO_REQUIRE_ACCESS_CODE=1
 // (o server.require_access_code) en el despliegue detrás de Funnel.
 // Sin esa marca, arranca igual pero con aviso fuerte en la terminal.
+// [#MEJORAS-14] Portada del Cast: timeout duro del ffmpeg por
+// petición (config.json del repo o env SPO_COVER_TIMEOUT_MS).
+const coverTimeoutMs = resolveCoverTimeoutMs({ repoConfig });
+if (repoConfig.server?.cover_timeout_ms !== undefined) {
+  console.log(`Portada (Cast): timeout ffmpeg ${coverTimeoutMs} ms`);
+}
+
 const host = resolveServerHost({ repoConfig });
 const trustProxy = resolveTrustProxy({ repoConfig });
 const requireAccessCode = resolveRequireAccessCode({ repoConfig });
@@ -112,6 +120,7 @@ const { app, jobStore, runner } = createApp({
   authMaxAttempts,
   authBlockMs,
   requireAccessCode,
+  coverTimeoutMs,
 });
 jobStore.prune(); // limpieza al arrancar (máx. 20 jobs / 7 días)
 

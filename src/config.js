@@ -141,6 +141,10 @@ const DEFAULTS = {
     require_access_code: false,
     access_code_max_attempts: 5,
     access_code_block_ms: 15 * 60_000,
+    // [#MEJORAS-14] Portada del Cast: timeout duro del ffmpeg por
+    // petición (10 s; extraer un frame de un archivo local tarda
+    // < 1 s). Ver server/routes/cast.js.
+    cover_timeout_ms: 10_000,
     // [#MEJORAS-13] Tope de disco: máx. MB por job (2048) y reserva
     // mínima de MB libres tras el job estimado (256). Ver
     // server/lib/limits.js para la fórmula de estimación.
@@ -392,6 +396,7 @@ export class Config {
     rawNum("server.access_code_block_ms", { min: 1 });
     rawNum("server.max_job_mb", { integer: true, min: 1 });
     rawNum("server.min_free_disk_mb", { integer: true, min: 1 });
+    rawNum("server.cover_timeout_ms", { min: 1 });
     rawNum("spotify.spotdl_token_retries", { integer: true, min: 0 });
     rawNum("spotify.lyrics_circuit_breaker.hard_threshold", { integer: true, min: 1 });
     rawNum("spotify.lyrics_circuit_breaker.soft_threshold", { integer: true, min: 1 });
@@ -611,6 +616,9 @@ export class Config {
     const mfd = Number(this.#config.server?.min_free_disk_mb);
     this.#config.server.min_free_disk_mb =
       Number.isInteger(mfd) && mfd >= 1 ? mfd : 256;
+    const cto = Number(this.#config.server?.cover_timeout_ms);
+    this.#config.server.cover_timeout_ms =
+      Number.isFinite(cto) && cto >= 1 ? cto : 10_000;
   }
 
   get(key, fallback) {
