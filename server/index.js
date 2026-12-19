@@ -14,6 +14,13 @@ import { fileURLToPath } from "node:url";
 import { createApp } from "./app.js";
 import { resolveLocalLibraryDir } from "./lib/runner.js";
 import { resolveMaxPlaylistTracks, resolveJobTimeoutMs } from "./lib/limits.js";
+import {
+  resolveAuthAttempts,
+  resolveRequireAccessCode,
+  resolveServerHost,
+  resolveTrustProxy,
+  validateServerSecurity,
+} from "./lib/serverSecurity.js";
 import { killAllChildren } from "../src/utils/Process.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -50,11 +57,40 @@ if (
   );
 }
 
+// [#MEJORAS-10+11+12] Seguridad del servidor: trust proxy, límite
+// de intentos del código y negarse a arrancar expuesto sin código.
+// El host default sigue 0.0.0.0 (el Cast necesita la LAN: la TV
+// descarga audio/portada/letra del servidor del celular), así que
+// "expuesto" se declara explícito con SPO_REQUIRE_ACCESS_CODE=1
+// (o server.require_access_code) en el despliegue detrás de Funnel.
+// Sin esa marca, arranca igual pero con aviso fuerte en la terminal.
+const host = resolveServerHost({ repoConfig });
+const trustProxy = resolveTrustProxy({ repoConfig });
+const requireAccessCode = resolveRequireAccessCode({ repoConfig });
+const { maxAttempts: authMaxAttempts, blockMs: authBlockMs } = resolveAuthAttempts({ repoConfig });
+let security;
+try {
+  security = validateServerSecurity({
+    host,
+    accessCode: process.env.SPO_ACCESS_CODE,
+    requireAccessCode,
+  });
+} catch (err) {
+  console.error(`\n⛔ No arranca: ${err.message}`);
+  process.exit(1);
+}
+for (const warning of security.warnings) console.warn(`\n⚠️  ${warning}`);
+if (trustProxy > 0) console.log(`Trust proxy: ${trustProxy} salto(s) de confianza.`);
+
 const { app, jobStore, runner } = createApp({
   dataDir,
   localLibraryDir,
   maxPlaylistTracks,
   jobTimeoutMs,
+  trustProxy,
+  authMaxAttempts,
+  authBlockMs,
+  requireAccessCode,
 });
 jobStore.prune(); // limpieza al arrancar (máx. 20 jobs / 7 días)
 
@@ -67,8 +103,9 @@ server.on("error", (err) => {
   }
   process.exit(1);
 });
-server.listen(PORT, () => {
-  console.log(`spo web escuchando en http://localhost:${PORT}`);
+server.listen(PORT, host, () => {
+  const shownHost = host === "0.0.0.0" ? "localhost" : host;
+  console.log(`spo web escuchando en http://${shownHost}:${PORT}${host === "0.0.0.0" ? " (todas las interfaces)" : ""}`);
 });
 
 let shuttingDown = false;

@@ -5,7 +5,7 @@ Lista de todo lo que sí o sí se tiene que hacer, basada en la revisión de
 y mergeó a `master` como PR #20 (merge commit `8f9c5cc`, 17 dic 2026);
 el ítem 2 quedó saltado por Toon (17 dic 23:22); el ítem 3 se subió
 y mergeó a `master` como PR #21 (merge commit `b9e0cbd`, 17 dic 2026);
-los ítems 4 y 16 se subieron y mergearon a `master` como PR #23 (merge commit `5d95100`, 18 dic 2026); los ítems 5 y 6 se subieron y mergearon a `master` como PR #24 (merge commit `2460e3b`, 18 dic 2026); los ítems 7 y 9 se subieron y mergearon a `master` como PR #25 (merge commit `f548579`, 18 dic 2026); el ítem 8 está hecho en local en la rama `mejoras/cancelar-job-8`, sin subir; el resto (10–15, 17–18) siguen pendientes, sin subir; el ítem 19 (biblioteca local en Termux, fuera de la revisión) se subió y mergeó a `master` como PR #22 (merge commit `10655ab`, 18 dic 2026); los ítems 20–26 son ideas nuevas de Toon del 18 dic 2026, pendientes de priorizar, sin hacer. Estado: 10 hechos (1, 3, 4, 5, 6, 7, 8, 9, 16, 19), 1 saltado (2), 15 pendientes.
+los ítems 4 y 16 se subieron y mergearon a `master` como PR #23 (merge commit `5d95100`, 18 dic 2026); los ítems 5 y 6 se subieron y mergearon a `master` como PR #24 (merge commit `2460e3b`, 18 dic 2026); los ítems 7 y 9 se subieron y mergearon a `master` como PR #25 (merge commit `f548579`, 18 dic 2026); el ítem 8 se subió y mergeó a `master` como PR #26 (merge commit `cdb74ac`, 18 dic 2026); los ítems 10, 11 y 12 están hechos en local en la rama `mejoras/seguridad-10-11-12`, sin subir; el resto (13–15, 17–18) siguen pendientes, sin subir; el ítem 19 (biblioteca local en Termux, fuera de la revisión) se subió y mergeó a `master` como PR #22 (merge commit `10655ab`, 18 dic 2026); los ítems 20–26 son ideas nuevas de Toon del 18 dic 2026, pendientes de priorizar, sin hacer. Estado: 13 hechos (1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 19), 1 saltado (2), 12 pendientes.
 
 Reglas: código nuevo solo con arrow functions; clases solo cuando ya
 existan o sean necesarias. Sin dependencias nuevas. Compatible hacia
@@ -84,18 +84,18 @@ calidad falsa y grafo de versiones); 21+25 (audio y letra: generar
 
 ## Seguridad
 
-- [ ] **10) `trust proxy`**
-  - Archivos: `server/app.js`, `server/lib/rateLimit.js`.
-  - Criterio: detrás de Funnel, `req.ip` es la IP real del cliente y el
-    límite de 10 jobs/hora se aplica por cliente, no por proxy.
-- [ ] **11) Límite de intentos del código de acceso**
-  - Archivos: `server/app.js` y/o `server/lib/rateLimit.js`.
-  - Criterio: tras N intentos 401 seguidos desde una IP, bloqueo temporal;
-    no se puede probar el código sin freno.
-- [ ] **12) Negarse a arrancar expuesto sin código configurado**
-  - Archivos: `server/index.js`, `server/app.js`.
-  - Criterio: si no hay código de acceso configurado, el servidor no
-    arranca expuesto (o avisa fuerte y no sirve la API sin auth).
+- [x] **10) `trust proxy`** — HECHO (rama `mejoras/seguridad-10-11-12`, junto con el 11 y el 12, tests nuevos 14/14 en `test/seguridad-10-11-12.test.js`)
+  - Archivos: `server/app.js`, `server/lib/rateLimit.js`, `server/lib/serverSecurity.js` (nuevo), `server/index.js`, `src/config.js`, `config.example.json`, `README.md`.
+  - Diseño: `server.trust_proxy` en config.json (o `SPO_TRUST_PROXY`, nº de saltos de proxy de confianza; default 0 = apagado). `createApp` hace `app.set("trust proxy", n)` solo si n > 0. NUNCA `trust proxy: true` abierto: sin proxy de confianza, un cliente falsifica X-Forwarded-For y se salta el rate-limit. Detrás de Funnel se pone 1: `req.ip` pasa a ser la IP real del cliente y el límite de 10 jobs/hora se aplica por cliente. En Termux (directo, sin proxy) se deja en 0 y el rate-limit sigue igual.
+  - Criterio: detrás de Funnel, `req.ip` es la IP real del cliente y el límite de 10 jobs/hora se aplica por cliente, no por proxy.
+- [x] **11) Límite de intentos del código de acceso** — HECHO (rama `mejoras/seguridad-10-11-12`, junto con el 10 y el 12, tests nuevos 14/14 en `test/seguridad-10-11-12.test.js`)
+  - Archivos: `server/lib/rateLimit.js`, `server/app.js`, `server/lib/serverSecurity.js` (nuevo), `server/index.js`, `src/config.js`, `config.example.json`, `README.md`.
+  - Diseño: nuevo `createAuthAttemptLimiter({ maxFailures, blockMs })` en `rateLimit.js` (por IP, en memoria). Defaults: 5 fallos consecutivos → bloqueo 15 min (429 con `Retry-After`); configurables en `server.access_code_max_attempts` / `server.access_code_block_ms` (o `SPO_ACCESS_CODE_MAX_ATTEMPTS` / `SPO_ACCESS_CODE_BLOCK_MS`). Semántica: los N fallos aún responden 401; el bloqueo aplica desde el intento N+1 (así el test viejo de 5 intentos malos sigue dando 5×401). Un acierto limpia el contador. Solo actúa con código configurado. Desbloqueo: esperar a que expire o reiniciar el servidor (en memoria).
+  - Criterio: tras N intentos 401 seguidos desde una IP, bloqueo temporal; no se puede probar el código sin freno.
+- [x] **12) Negarse a arrancar expuesto sin código configurado** — HECHO (rama `mejoras/seguridad-10-11-12`, junto con el 10 y el 11, tests nuevos 14/14 en `test/seguridad-10-11-12.test.js`)
+  - Archivos: `server/lib/serverSecurity.js` (nuevo), `server/index.js`, `server/app.js`, `src/config.js`, `config.example.json`, `README.md`.
+  - Decisión (verificada en código): el servidor NO puede saber si está detrás de Funnel (el proxy conecta desde localhost, así que "escucha en localhost" no prueba nada) y el Cast necesita la LAN (la TV descarga audio/portada/letra del servidor del celular), así que atar el bind a localhost rompería una función diseñada. Además hoy escucha en 0.0.0.0 en Termux y en el Debian (sin host en `server.listen`). La distinción fiable es la declaración explícita del operador: `server.require_access_code` (o `SPO_REQUIRE_ACCESS_CODE=1`) en el despliegue expuesto (Debian): sin código configurado, el servidor se niega a arrancar (`⛔ No arranca...`, exit 1). Sin esa marca, arranca igual pero con aviso fuerte en la terminal. Nuevo `SPO_HOST` / `server.host` (default 0.0.0.0, sin cambio de comportamiento) y la línea de arranque ya dice el host real. En Termux (uso local, sin código) no cambia nada: no se marca. El valor del código nunca se registra ni se muestra en logs ni en tests.
+  - Criterio: si no hay código de acceso configurado, el servidor no arranca expuesto (o avisa fuerte y no sirve la API sin auth).
 - [ ] **13) Tope de disco/tamaño por job + chequeo de espacio**
   - Archivos: `server/lib/runner.js`, `server/lib/jobStore.js`.
   - Criterio: antes de encolar se comprueba espacio libre y hay tope de MB
