@@ -201,6 +201,33 @@ function trackKey(title, artists) {
   return `${(artists ?? []).join(",").toLowerCase()}::${String(title ?? "").toLowerCase()}`;
 }
 
+// [#MEJORAS-18] Desglose de las pistas sin letra por motivo. Sin el
+// campo, todo a 0 (resumen viejo o evento sin desglose).
+const normalizeLyricsMissingByReason = (value) => {
+  const v = value ?? {};
+  const num = (n) => (Number.isFinite(Number(n)) ? Number(n) : 0);
+  return {
+    rateLimited: num(v.rateLimited),
+    notFound: num(v.notFound),
+    unknown: num(v.unknown),
+  };
+};
+
+// [#MEJORAS-18] El motor lo escribe en last-run.json como
+// summary.lyricsMissingByReason; si falta (reporte viejo), se deriva
+// del desglose del reporte de calidad (summary.quality.run.lyrics).
+const resolveLyricsMissingByReason = (report) => {
+  const top = report?.summary?.lyricsMissingByReason;
+  if (top) return normalizeLyricsMissingByReason(top);
+  const q = report?.summary?.quality?.run?.lyrics;
+  if (!q) return { rateLimited: 0, notFound: 0, unknown: 0 };
+  return normalizeLyricsMissingByReason({
+    rateLimited: q.ausentePorRateLimit,
+    notFound: q.ausenteSinLetra,
+    unknown: q.ausenteMotivoDesconocido,
+  });
+};
+
 function normalizeSummary(summary) {
   const s = summary ?? {};
   const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
@@ -209,6 +236,9 @@ function normalizeSummary(summary) {
     ok: num(s.ok),
     failed: num(s.failed),
     withLyrics: num(s.withLyrics),
+    lyricsMissingByReason: normalizeLyricsMissingByReason(
+      s.lyricsMissingByReason,
+    ),
     official: num(s.official),
     reuploads: num(s.reuploads),
   };
@@ -291,6 +321,9 @@ export function buildJobReport(jobDir, progressTracks = []) {
     ok: tracks.filter((t) => t.status === "ok").length,
     failed: tracks.filter((t) => t.status === "failed").length,
     withLyrics: tracks.filter((t) => t.lyrics).length,
+    // [#MEJORAS-18] El desglose no sale de las pistas (que solo saben
+    // si tienen letra): sale del last-run.json del motor.
+    lyricsMissingByReason: resolveLyricsMissingByReason(report),
     official: tracks.filter((t) => t.source === "official").length,
     reuploads: tracks.filter((t) => t.source === "reupload").length,
   });

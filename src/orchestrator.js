@@ -833,7 +833,7 @@ async function urlFallbackPhase(
 // ─────────────────────────────────────────────
 async function searchFallbackPhase(
   missingTracks,
-  { fallback, destination, lyricsFetcher, lyricsMissingCache, recoveredFiles, lyricsMap, coverMap, plainLyricsMap, onProgress, signal, trackTimeoutMs = SEARCH_FALLBACK_TIMEOUT_MS },
+  { fallback, destination, lyricsFetcher, lyricsMissingCache, recoveredFiles, lyricsMap, coverMap, plainLyricsMap, lyricsMissingReasons = null, onProgress, signal, trackTimeoutMs = SEARCH_FALLBACK_TIMEOUT_MS },
 ) {
   const emit = createProgressEmitter(onProgress);
   let recoveredBySearch = 0;
@@ -958,6 +958,15 @@ async function searchFallbackPhase(
           r.value.file,
           attachResult,
         );
+        // [#MEJORAS-18] El motivo de esta pista: lyricsPhase la
+        // salta por el caché de sin-letra, así que si no se guarda
+        // aquí, el resumen la contaría como motivo desconocido.
+        if (!attachResult?.provider && r.value.file && lyricsMissingReasons) {
+          lyricsMissingReasons.set(
+            path.relative(destination, r.value.file),
+            attachResult?.noLyricsReason ?? "unknown",
+          );
+        }
         if (attachResult?.provider && r.value.file) {
           if (attachResult.plain) {
             plainLyricsMap.set(path.relative(destination, r.value.file), attachResult.provider);
@@ -1185,7 +1194,7 @@ const recordLyricsMissing = (cache, destination, fileAbs, attachResult) => {
 // ─────────────────────────────────────────────
 async function lyricsPhase(
   allTracks,
-  { destination, lyricsFetcher, lyricsMissingCache, lyricsMap, plainLyricsMap, fallback, concurrency = 3, onProgress, signal, forceLyricsFiles = [] },
+  { destination, lyricsFetcher, lyricsMissingCache, lyricsMap, plainLyricsMap, fallback, concurrency = 3, onProgress, signal, forceLyricsFiles = [], lyricsMissingReasons = null },
 ) {
   const emit = createProgressEmitter(onProgress);
   const allFiles = listAudioFiles(destination);
@@ -1295,6 +1304,7 @@ async function lyricsPhase(
         plain: attachResult?.plain ?? false,
         conclusive: attachResult?.conclusive ?? false,
         lyricsPath: attachResult?.path ?? null,
+        noLyricsReason: attachResult?.noLyricsReason ?? null,
       };
     },
   });
@@ -1322,6 +1332,21 @@ async function lyricsPhase(
       );
     }
   }
+
+  // [#MEJORAS-18] Motivo de la falta de letra por archivo intentado
+  // en esta corrida (archivo → "rate-limited" | "not-found" |
+  // "unknown"). Solo archivos sin letra; con .lrc o plana no entran.
+  // Se usa el mapa compartido de la corrida: los intentos de
+  // searchFallbackPhase ya dejaron ahí sus motivos y este intento es
+  // la última palabra para cada archivo. Sin intento en esta corrida
+  // (p. ej. saltado por caché de sin-letra) no hay entrada: el
+  // agregado lo cuenta como desconocido.
+  const missingReasons = lyricsMissingReasons ?? new Map();
+  for (const r of results) {
+    if (r.status !== "fulfilled" || r.value.provider) continue;
+    missingReasons.set(r.value.file, r.value.noLyricsReason ?? "unknown");
+  }
+  return { missingReasons };
 }
 
 // ─────────────────────────────────────────────
@@ -1457,6 +1482,25 @@ function writeReport(payload, logDir) {
 //
 // Devuelve además el set de basenames "vigentes" (con .mp3 + .lrc), que
 // el store usa para podarse.
+// [#MEJORAS-18] Cuenta las pistas de la corrida sin letra, por
+// motivo. Solo cuentan las ausentes de verdad (sin .lrc en disco):
+// una pista con .lrc no entra aunque no tenga motivo registrado.
+// Misma fuente (el mapa de lyricsPhase) y mismo ámbito (runFiles)
+// que el desglose del reporte de calidad, para que los números
+// cuadren entre el resumen, last-run.json y quality-report.json.
+const countLyricsMissingByReason = (missingReasons, runFiles, musicDir) => {
+  const counts = { rateLimited: 0, notFound: 0, unknown: 0 };
+  for (const file of runFiles ?? []) {
+    const lrcPath = path.join(musicDir, file.replace(/\.[^.]+$/, ".lrc"));
+    if (fs.existsSync(lrcPath)) continue;
+    const reason = missingReasons?.get?.(file) ?? null;
+    if (reason === "rate-limited") counts.rateLimited++;
+    else if (reason === "not-found") counts.notFound++;
+    else counts.unknown++;
+  }
+  return counts;
+};
+
 function buildLyricsSnapshot(destination, lyricsMap, lyricsStore) {
   const snapshot = {};
   const validKeys = new Set();
@@ -1883,6 +1927,11 @@ async function buildPipeline(
   const lyricsMap = new Map();
   const coverMap = new Map();
   const plainLyricsMap = new Map();
+  // [#MEJORAS-18] Motivo de la falta de letra por archivo (archivo →
+  // "rate-limited" | "not-found" | "unknown"). Lo escriben las
+  // fases que intentan la letra (searchFallbackPhase, lyricsPhase);
+  // lo lee el resumen. Mismo patrón que lyricsMap/plainLyricsMap.
+  const lyricsMissingReasons = new Map();
 
 
   return {
@@ -1918,6 +1967,7 @@ async function buildPipeline(
     lyricsMap,
     coverMap,
     plainLyricsMap,
+    lyricsMissingReasons,
   };
 }
 
@@ -1944,6 +1994,7 @@ async function executePhases(ctx) {
     lyricsMap,
     coverMap,
     plainLyricsMap,
+    lyricsMissingReasons,
   } = ctx;
 
   // [#PASO3-CALIDAD] Foto inicial: lo nuevo en disco al final es lo
@@ -2021,6 +2072,7 @@ async function executePhases(ctx) {
       lyricsMap,
       coverMap,
       plainLyricsMap,
+      lyricsMissingReasons,
       onProgress: emit,
       signal,
       // [#MEJORAS-17] Techo por pista del servidor (10 min por
@@ -2050,6 +2102,7 @@ async function executePhases(ctx) {
     lyricsMap,
     plainLyricsMap,
     fallback,
+    lyricsMissingReasons,
     // [#FASE0-TERMUX] Concurrencia modesta de letras: 3 en paralelo
     // disparaba HTTP 429 de lrclib en el celular.
     concurrency: Math.min(concurrency || 2, 2),
@@ -2117,6 +2170,22 @@ async function executePhases(ctx) {
         .filter((f) => finalAudioFiles.includes(f)),
     ]),
   ];
+  // [#MEJORAS-18] Desglose de las sin letra de esta corrida, por
+  // motivo. Se calcula aquí (runFiles ya existe) y se usa en el
+  // resumen SSE, en last-run.json y en las líneas de log.
+  const lyricsMissingByReason = countLyricsMissingByReason(
+    lyricsMissingReasons,
+    runFiles,
+    destination,
+  );
+  const lyricsMissingTotal =
+    lyricsMissingByReason.rateLimited +
+    lyricsMissingByReason.notFound +
+    lyricsMissingByReason.unknown;
+  const lyricsMissingLine =
+    `Sin letra: ${lyricsMissingByReason.rateLimited} por rate-limit · ` +
+    `${lyricsMissingByReason.notFound} sin letra en proveedores · ` +
+    `${lyricsMissingByReason.unknown} motivo desconocido`;
   let qualityReport = null;
   try {
     qualityReport = await buildQualityReport({
@@ -2125,6 +2194,7 @@ async function executePhases(ctx) {
       libraryFiles: finalAudioFiles,
       ...(ctx.probeFile ? { probeFile: ctx.probeFile } : {}),
       enriched: enrichedStats,
+      lyricsMissingReasons,
       failed: finalMissingTracks.map((t) => ({
         name: trackDisplayName(t),
         reason: notFoundReasons.get(trackDisplayName(t)) ?? null,
@@ -2181,6 +2251,10 @@ return {
   criticalFailedUrls,
   redundantFailedUrls,
   qualityReport,
+  // [#MEJORAS-18] Desglose de las sin letra, por motivo.
+  lyricsMissingByReason,
+  lyricsMissingTotal,
+  lyricsMissingLine,
 };
 }
 
@@ -2223,6 +2297,9 @@ function finalize(ctx, outcome) {
     criticalFailedUrls,
     redundantFailedUrls,
     qualityReport,
+    lyricsMissingByReason,
+    lyricsMissingTotal,
+    lyricsMissingLine,
   } = outcome;
 
   emit({ type: "phase", name: PHASES.REPORT.name });
@@ -2264,6 +2341,7 @@ function finalize(ctx, outcome) {
       ok: totalOk,
       failed: totalFail,
       withLyrics: lyricsThisRun,
+      lyricsMissingByReason,
       official,
       reuploads,
     },
@@ -2272,6 +2350,8 @@ function finalize(ctx, outcome) {
   emit({ type: "line", text: `Pistas con archivo:          ${totalOk}`, level: "info" });
   emit({ type: "line", text: `Pistas sin archivo:          ${totalFail}`, level: "info" });
   emit({ type: "line", text: `Letras de esta corrida (.lrc): ${lyricsThisRun}/${totalOk}`, level: "info" });
+  if (lyricsMissingTotal > 0)
+    emit({ type: "line", text: lyricsMissingLine, level: "info" });
   emit({ type: "line", text: lyricsLibraryLine, level: "info" });
 
   // [PHASES.REPORT] Resumen
@@ -2312,6 +2392,7 @@ function finalize(ctx, outcome) {
   // [#NEW-LYRICS-PROVIDERS] Visibilidad explícita del estado de letras
   // (post-run, no "descargadas este run").
   logger.info(`Letras de esta corrida (.lrc): ${lyricsThisRun}/${totalOk}`);
+  if (lyricsMissingTotal > 0) logger.info(lyricsMissingLine);
   logger.info(lyricsLibraryLine);
 
   if (redundantFailedUrls.length > 0) {
@@ -2395,6 +2476,9 @@ function finalize(ctx, outcome) {
       // [#FASE3-M9] Letras planas (sin sincronizar): no cuentan como
       // .lrc y van en su propio mapa (plainLyricsByFile).
       plainLyrics: plainLyricsMap.size,
+      // [#MEJORAS-18] Sin letra de esta corrida, por motivo (misma
+      // fuente que el desglose del reporte de calidad).
+      lyricsMissingByReason,
       // [#FASE3-A18] Si mutagen falta, el reporte lo dice: el run
       // siguió, pero sin re-etiquetado.
       mutagenAvailable,

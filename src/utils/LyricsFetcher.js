@@ -80,6 +80,11 @@ export class CircuitBreaker {
   #softFailures = 0;
   #openUntil = 0;
   #halfOpenProbe = false;
+  // [#MEJORAS-18] Motivo del último fallo duro: permite distinguir un
+  // circuito abierto por rate-limit (429) de uno abierto por fallos de
+  // red. Sin esto, una pista saltada por "circuito abierto" no se
+  // puede clasificar.
+  #lastHardFailureReason = null;
 
   constructor(name, { hardThreshold, softThreshold, cooldownMs, logger }) {
     this.#name = name;
@@ -115,11 +120,20 @@ export class CircuitBreaker {
   }
 
   recordHardFailure(reason) {
+    this.#lastHardFailureReason = reason;
     if (this.#halfOpenProbe) return this.#trip(`probe falló: ${reason}`);
     this.#hardFailures++;
     if (this.#hardFailures >= this.#hardThreshold) {
       this.#trip(`${this.#hardFailures} fallos duros consecutivos`);
     }
+  }
+
+  // [#MEJORAS-18] ¿El circuito se abrió por rate-limit? Se mira el
+  // motivo del último fallo duro (p. ej. "HTTP 429"). Si el último
+  // fallo fue de red/timeout, no se puede atribuir al rate-limit y
+  // se devuelve false (la pista queda como motivo desconocido).
+  lastHardFailureWasRateLimit() {
+    return /429/.test(this.#lastHardFailureReason ?? "");
   }
 
   recordEmptyResult() {
@@ -635,6 +649,10 @@ export default class LyricsFetcher {
     ]);
 
     const errors = [];
+    // [#MEJORAS-18] ¿Algún proveedor devolvió 429 (tras reintentos)
+    // o su circuito está abierto por 429? Decide la clasificación
+    // "sin letra por rate-limit" del resultado.
+    let sawRateLimit = false;
     let winner = null;
     let plainFallback = null;
     // [#FASE0-LRC] Variantes secuenciales (ver
@@ -666,6 +684,7 @@ export default class LyricsFetcher {
         const cb = this.#getBreaker(provider);
         if (cb.isOpen()) {
           this.#logger.debug(`  🔌 [${provider}] circuito abierto, saltando`);
+          if (cb.lastHardFailureWasRateLimit()) sawRateLimit = true;
           if (variantIdx === 0) errors.push(`${provider}: circuito abierto`);
           downProviders.add(provider);
           failedProviders.add(provider);
@@ -737,6 +756,7 @@ export default class LyricsFetcher {
           break;
         } catch (err) {
           cb.recordHardFailure(err.message);
+          if (/429/.test(String(err?.message ?? ""))) sawRateLimit = true;
           downProviders.add(provider);
           failedProviders.add(provider);
           errors.push(`${provider}: ${String(err.message).split("\n")[0]}`);
@@ -750,11 +770,22 @@ export default class LyricsFetcher {
         (p) => consultedOk.has(p) && !failedProviders.has(p),
       );
 
+    // [#MEJORAS-18] Motivo de la falta de letra. rate-limited: un 429
+    // tras reintentos, o circuito abierto por 429 (reintentable más
+    // tarde). not-found: concluyente, los proveedores respondieron y
+    // no hay letra en ninguno. unknown: resto (red, timeout, solo
+    // letra de otra versión...). Nunca se inventa el motivo.
+    const noLyricsReason = sawRateLimit
+      ? "rate-limited"
+      : conclusive
+        ? "not-found"
+        : "unknown";
+
     if (winner) {
       const lrcPath = path.join(outputDir, `${audioBasename}.lrc`);
       fs.writeFileSync(lrcPath, winner.text, "utf8");
       this.#logger.info(`  📝 Letra (${winner.provider}): ${lrcPath}`);
-      return { provider: winner.provider, path: lrcPath, plain: false, conclusive: true };
+      return { provider: winner.provider, path: lrcPath, plain: false, conclusive: true, noLyricsReason: null };
     }
 
     if (plainFallback) {
@@ -763,13 +794,13 @@ export default class LyricsFetcher {
       this.#logger.info(
         `  📝 Letra plana (${plainFallback.provider}, sin sincronizar): ${txtPath}`,
       );
-      return { provider: plainFallback.provider, path: txtPath, plain: true, conclusive };
+      return { provider: plainFallback.provider, path: txtPath, plain: true, conclusive, noLyricsReason: null };
     }
 
     this.#logger.warn(
       `  ⚠️ Sin letra para "${artist} - ${title}": ${errors.join(" | ")}`,
     );
-    return { provider: null, path: null, plain: false, conclusive };
+    return { provider: null, path: null, plain: false, conclusive, noLyricsReason };
   }
 
   // ─────────────────────────────────────────────────────────────
