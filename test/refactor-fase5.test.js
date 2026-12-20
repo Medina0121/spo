@@ -172,8 +172,11 @@ describe("run() con deps inyectados (Fase 5: A8)", () => {
   it("playlist ya descargada -> exit 0 sin crash (regresión Bug 1 de Fase 4, TDZ)", async () => {
     const { musicDir, config } = makeJobDir();
     const tracks = [makeTrack("Blurred Lines", "Robin Thicke"), makeTrack("Go Pato", "Pato Banton")];
+    // [#MEJORAS-20-A2] Ya descargada = en SU carpeta destino (In);
+    // una copia en otra carpeta se reutilizaría, no contaría presente.
+    fs.mkdirSync(path.join(musicDir, "In"), { recursive: true });
     for (const t of tracks) {
-      fs.writeFileSync(path.join(musicDir, `${t.artists[0]} - ${t.name}.opus`), "");
+      fs.writeFileSync(path.join(musicDir, "In", `${t.artists[0]} - ${t.name}.opus`), "");
     }
     const { deps, calls } = fakeDeps({ musicDir, tracks });
     const { exitCode } = await run([PLAYLIST_URL], { config, deps });

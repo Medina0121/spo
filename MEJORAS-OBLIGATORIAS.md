@@ -145,7 +145,7 @@ El servidor corre en dos sitios: en el Debian (remoto, la app baja los archivos 
 
 Toon las propuso como ideas para incorporar a la lista. Ninguna está implementada; cada una trae su "lo complicado" tal como él lo planteó.
 
-- [~] **20) Verificación por huella de audio, no por título** — A1 hecho en rama `mejoras/huella-identidad-20` (20 dic 2026), report-only: huella en auditoría, duplicados entre carpetas, conflicto ISRC↔huella y cobertura ISRC; falta probar en Termux y la parte de referencia/reutilización al descargar.
+- [~] **20) Verificación por huella de audio, no por título** — A1 mergeado PR #33 (`5c8b197`, 20 dic 2026) y probado en Termux (398/398 huellas, alta=0 tras corrección): huella en auditoría report-only, duplicados entre carpetas, conflicto ISRC↔huella y cobertura ISRC. A2 reutilización local en rama `mejoras/reutilizacion-local-a2`: índice song_id + legacy seguro sin marcadores de versión, solo biblioteca local. Falta usar la huella para verificar candidatos al descargar.
   - Hoy el scoring decide por título, artista, duración y autoridad del canal: todo texto. Con Chromaprint (AcoustID, gratis y open source, herramienta `fpcalc`) se genera una huella acústica de lo descargado.
   - Archivos: `src/utils/audioFingerprint.js` (nuevo), `src/spotify/SpotifyDownloader.js` y/o scoring, `src/audit/libraryAudit.js`.
   - Criterio: dos archivos con nombres distintos pero misma grabación se detectan como duplicados; un archivo con el nombre correcto que en realidad es otra versión se detecta aunque dure casi lo mismo; en `--audit` los duplicados se encuentran por huella, no por nombre; la huella de una pista bien descargada queda guardada como referencia para futuras auditorías.
@@ -169,7 +169,7 @@ Toon las propuso como ideas para incorporar a la lista. Ninguna está implementa
   - Criterio: una playlist actualizada descarga solo lo nuevo; una pista fallida por SABR se reintenta sola días después sin acción manual; el estado deseado es "estas playlists deben existir así en mi disco" y spo reconcilia la diferencia (modelo Terraform aplicado a la música).
   - Lo complicado: no quemar rate-limit reintentando; extender la lógica que ya existe (circuit breakers y TTLs). Además el servidor hoy no tiene planificador: hace falta un cron/timer (systemd o interno) que dispare la reconciliación.
 
-- [ ] **24) Grafo de versiones**
+- [~] **24) Grafo de versiones** — recortado a índice de identidad (A2, rama `mejoras/reutilizacion-local-a2`): song_id -> archivo/duración/ISRC/huella si existe, reutilización entre carpetas; el ISRC medido cubre 18.8% y trae conflictos, así que no es llave ni hay grafo. Falta avisar versión distinta en auditoría con este índice.
   - Hoy cada pista es independiente, pero una canción tiene versiones: original, remix, live, acústica, sped up, feat. distinto. Guardando relaciones (mismo ISRC = misma grabación; mismo título+artista pero distinta duración/huella = otra versión), spo puede avisar "esta pista de la playlist es el remix, pero en tu biblioteca ya tienes la original", no descargar dos veces lo mismo cuando aparece en 5 playlists con nombres ligeramente distintos, y en la auditoría distinguir "archivo equivocado" de "versión válida pero distinta a la pedida".
   - Archivos: `src/deezer/enrichMetadata.js`, `src/audit/libraryAudit.js`, `src/utils/versionGraph.js` (nuevo).
   - Criterio: la misma grabación en 5 playlists se descarga una sola vez; en la auditoría un remix no se marca igual que un archivo equivocado.

@@ -46,6 +46,9 @@
       "providers": []
     }
   },
+  "library": {
+    "reuse_local": true
+  },
   "deezer": {
     "enabled": false,
     "quality": 3

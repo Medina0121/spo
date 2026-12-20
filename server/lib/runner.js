@@ -409,6 +409,11 @@ export async function realEngine({ url, jobDir, onProgress, signal, _run, shared
       }),
     },
     deezer: { enabled: false },
+    // [#MEJORAS-20-A2] Gate servidor: un job nunca reutiliza audio
+    // de otra carpeta/job/usuario ni registra rutas temporales en
+    // el índice de identidad. La reutilización es solo biblioteca
+    // local del CLI, aunque el config del repo la traiga encendida.
+    library: { reuse_local: false },
     // [#MEJORAS-17] Techo por pista y timeout de enriquecimiento
     // Deezer, solo servidor (resueltos en server/index.js desde el
     // config.json del repo o env; el CLI no los inyecta y su default
