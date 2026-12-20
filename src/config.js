@@ -111,6 +111,12 @@ const DEFAULTS = {
     // tocar código.
     pathfinder_hash: "",
   },
+  // [#MEJORAS-20-A2] Reutilización local entre carpetas de la
+  // biblioteca: si la misma grabación ya vive en otra playlist, se
+  // copia en vez de re-descargar. Default ON solo en biblioteca
+  // local; el runner del servidor lo fuerza a false en cada job
+  // (nunca reutilizar entre jobs/usuarios ni registrar rutas de job).
+  library: { reuse_local: true },
   deezer: {
     enabled: false,
     arl: "",
@@ -247,7 +253,7 @@ export class Config {
   }
 
   #validate() {
-    for (const key of ["spotify", "paths", "logging", "deezer", "server"]) {
+    for (const key of ["spotify", "paths", "logging", "deezer", "server", "library"]) {
       if (!this.#config[key]) {
         throw new AppError(`Falta la sección "${key}"`, "INVALID_CONFIG");
       }
@@ -351,6 +357,13 @@ export class Config {
     checkKeys(this.#rawUser.paths, Object.keys(DEFAULTS.paths), "paths.");
     checkKeys(this.#rawUser.logging, Object.keys(DEFAULTS.logging), "logging.");
     checkKeys(this.#rawUser.server, Object.keys(DEFAULTS.server), "server.");
+    checkKeys(this.#rawUser.library, Object.keys(DEFAULTS.library), "library.");
+    if (
+      this.#rawUser.library?.reuse_local !== undefined &&
+      typeof this.#rawUser.library.reuse_local !== "boolean"
+    ) {
+      errors.push("library.reuse_local debe ser true o false");
+    }
     if (
       this.#rawUser.server?.local_library_dir !== undefined &&
       typeof this.#rawUser.server.local_library_dir !== "string"

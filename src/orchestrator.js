@@ -57,6 +57,13 @@ import {
   formatQualityReport,
   writeQualityReport,
 } from "./report/qualityReport.js";
+import { probeAudioFile } from "./audit/libraryAudit.js";
+import {
+  createIdentityIndex,
+  findReusable,
+  copyReusable,
+  destinationHasTrack,
+} from "./library/localReuse.js";
 
 // [#FASE5-C5] Sin config global mutable: antes `let config =
 // getConfig()` a nivel de módulo y run() lo reasignaba con el override,
@@ -161,6 +168,84 @@ const metaFromTrack = (track) => {
     genre: genres[0] || null,
     composer: track.composer || track.composers?.join(", ") || null,
   };
+};
+
+// [#MEJORAS-20-A2] Carpeta destino de una pista, relativa a la
+// biblioteca ("." = raíz, track suelto). Una copia en OTRA carpeta
+// no cuenta como presente: es la candidata a reutilizar.
+const targetRelDirOf = (track, destination) =>
+  path.relative(destination, collectionFolder(destination, track.list_name)) || ".";
+
+const trackFileInDestination = (track, relativeFiles, destination) => {
+  const relDir = targetRelDirOf(track, destination);
+  return (
+    relativeFiles.find(
+      (f) => (path.dirname(f) || ".") === relDir && trackMatchesFile(track, f),
+    ) ?? null
+  );
+};
+
+// [#MEJORAS-20-A2] Reutilización local antes de descargar: por
+// song_id exacto del índice o legacy seguro (ver localReuse.js).
+// Solo corre con reuseEnabled (biblioteca local; el runner del
+// servidor lo apaga). Copia fallida = se descarga normal.
+const reuseTracksPhase = async (
+  tracks,
+  { destination, index, probeFile, fingerprintCache, fingerprintFileFn, copyFileFn, reusedTracks, emit },
+) => {
+  if (!tracks.length) return;
+  const existing = listAudioFiles(destination);
+  for (const track of tracks) {
+    const targetDir = collectionFolder(destination, track.list_name);
+    if (destinationHasTrack(track, existing, targetRelDirOf(track, destination)))
+      continue;
+    const found = await findReusable(track, {
+      libraryDir: destination,
+      targetDir,
+      index,
+      probeFile,
+      fingerprintCache,
+      fingerprintFileFn,
+    }).catch(() => ({ source: null, reason: "error" }));
+    if (!found.source) continue;
+    const copied = await copyReusable(track, found, {
+      libraryDir: destination,
+      targetDir,
+      index,
+      ...(copyFileFn ? { copyFileFn } : {}),
+    }).catch(() => null);
+    if (!copied) {
+      logger.warn(
+        `  ⚠️ No se pudo reutilizar "${trackDisplayName(track)}" desde ${found.source}; se descarga normal.`,
+      );
+      continue;
+    }
+    existing.push(copied.relative);
+    reusedTracks.push({
+      name: trackDisplayName(track),
+      file: copied.relative,
+      source: copied.source,
+      via: copied.via,
+    });
+    logger.info(
+      `  ♻️ Reutilizada desde biblioteca local: ${trackDisplayName(track)} ← ${copied.source} (${copied.via})`,
+    );
+    emit({
+      type: "line",
+      text: `Reutilizada desde biblioteca local: ${trackDisplayName(track)}`,
+      level: "info",
+    });
+    emit(trackEvent({
+      title: track.name,
+      artists: artistsOf(track),
+      status: "ok",
+      source: "local-reuse",
+      lyrics: fs.existsSync(copied.file.replace(/\.[^.]+$/, ".lrc")),
+      file: path.basename(copied.file),
+      coverUrl: track.cover_url ?? null,
+      progress: 100,
+    }));
+  }
 };
 
 // [#FASE3-M10] "kept" en retag.py significa "se conservó la portada
@@ -276,7 +361,7 @@ export function trackDisplayName(track) {
 // ─────────────────────────────────────────────
 async function downloadPhase(
   inputs,
-  { downloader, metadata, refreshMetadata, destination, concurrency, onProgress, signal, config },
+  { downloader, metadata, refreshMetadata, destination, concurrency, onProgress, signal, config, reuseTracks = null },
 ) {
   const emit = createProgressEmitter(onProgress);
   // [#NEW-SPOTDL-SKIP] Leemos el flag una sola vez por run. Si está en
@@ -397,6 +482,10 @@ async function downloadPhase(
         }));
       }
 
+      // [#MEJORAS-20-A2] Antes de cualquier descarga: reutilizar la
+      // misma grabación si ya vive en otra carpeta local.
+      if (reuseTracks) await reuseTracks(metadataTracks, emit);
+
       // [#NEW-SPOTDL-SKIP] Camino rápido: no invocamos spotdl download.
       // Devolvemos la forma esperada por summarizeResults (source +
       // metadataTracks + stats) para no romper fases posteriores.
@@ -506,9 +595,7 @@ function summarizeResults(results) {
   const allTracks = [];
   for (const job of perJob) {
     for (const t of job.metadataTracks ?? []) {
-      const key = `${(t.artist || (t.artists || []).join(",")).toLowerCase()}::${(
-        t.name || ""
-      ).toLowerCase()}`;
+      const key = `${t.song_id || `${(t.artist || (t.artists || []).join(",")).toLowerCase()}::${(t.name || "").toLowerCase()}`}::${t.list_name || ""}`;
       if (seenKeys.has(key)) continue;
       seenKeys.add(key);
       allTracks.push(t);
@@ -1806,6 +1893,34 @@ async function buildPipeline(
       ttlMs: 365 * 24 * 3600 * 1000,
       maxEntries: 2000,
     });
+  // [#MEJORAS-20-A2] Índice de identidad local (song_id -> archivo)
+  // en logs, junto al resto del estado de la biblioteca; NUNCA en
+  // paths.cache compartido del servidor. Gate: library.reuse_local
+  // (default true en CLI; el runner lo fuerza false en cada job).
+  // Con el gate apagado no se crea índice ni se registra nada.
+  const reuseEnabled = config.get("library.reuse_local", true) !== false;
+  const identityCache = reuseEnabled
+    ? (deps.identityCache ??
+      new PersistentCache({
+        filePath: path.join(logDir, "identity-index.json"),
+        logger,
+        ttlMs: 10 * 365 * 24 * 3600 * 1000,
+        maxEntries: 10000,
+      }))
+    : null;
+  const identityIndex = identityCache
+    ? createIdentityIndex({ cache: identityCache })
+    : null;
+  const fingerprintCache = reuseEnabled
+    ? (deps.fingerprintCache ??
+      new PersistentCache({
+        filePath: path.join(cacheDir, "fingerprint-cache.json"),
+        logger,
+        ttlMs: 365 * 24 * 3600 * 1000,
+        maxEntries: 5000,
+      }))
+    : null;
+  const reusedTracks = [];
   if (metadataCache.size > 0 || searchCache.size > 0) {
     logger.info(
       `💾 Cachés cargados: metadata=${metadataCache.size}, search=${searchCache.size}`,
@@ -1887,6 +2002,8 @@ async function buildPipeline(
       ["knownFailedUrls", knownFailedUrls],
       ["lyricsStore", lyricsStore],
       ["lyricsMissingCache", lyricsMissingCache],
+      ...(identityCache ? [["identityIndex", identityCache]] : []),
+      ...(fingerprintCache ? [["fingerprintCache", fingerprintCache]] : []),
     ]) {
       try {
         store.save();
@@ -1962,7 +2079,13 @@ async function buildPipeline(
     metadataCache,
     searchCache,
     enrichCache,
-    probeFile: deps.probeFile ?? null,
+    probeFile: deps.probeFile ?? probeAudioFile,
+    reuseEnabled,
+    identityIndex,
+    fingerprintCache,
+    fingerprintFileFn: deps.fingerprintFileFn ?? undefined,
+    copyFileFn: deps.copyFileFn ?? null,
+    reusedTracks,
     persistStateStores,
     lyricsMap,
     coverMap,
@@ -1995,6 +2118,12 @@ async function executePhases(ctx) {
     coverMap,
     plainLyricsMap,
     lyricsMissingReasons,
+    reuseEnabled,
+    identityIndex,
+    fingerprintCache,
+    fingerprintFileFn,
+    copyFileFn,
+    reusedTracks,
   } = ctx;
 
   // [#PASO3-CALIDAD] Foto inicial: lo nuevo en disco al final es lo
@@ -2012,6 +2141,19 @@ async function executePhases(ctx) {
     onProgress: emit,
     signal,
     config,
+    reuseTracks: reuseEnabled
+      ? (tracks, emitFn) =>
+          reuseTracksPhase(tracks, {
+            destination,
+            index: identityIndex,
+            probeFile: ctx.probeFile,
+            fingerprintCache,
+            fingerprintFileFn,
+            copyFileFn,
+            reusedTracks,
+            emit: emitFn,
+          })
+      : null,
   });
 
   // [PHASES.PRELIM_SUMMARY] Resumen preliminar
@@ -2040,8 +2182,11 @@ async function executePhases(ctx) {
 
   // [PHASES.SEARCH_FALLBACK] Fallback por búsqueda
   const audioFilesAfterUrl = listAudioFiles(destination);
+  // [#MEJORAS-20-A2] Faltante = sin archivo EN su carpeta destino.
+  // Una copia en otra playlist ya se reutilizó arriba si era seguro;
+  // si no lo era (versión/ambiguo), se descarga para esta carpeta.
   const missingTracks = allTracks.filter(
-    (t) => !audioFilesAfterUrl.some((f) => trackMatchesFile(t, f)),
+    (t) => !trackFileInDestination(t, audioFilesAfterUrl, destination),
   );
   // [#ENRIQUECIMIENTO-DEEZER] Solo pistas a descargar en esta
   // corrida y solo campos faltantes; nunca bloquea la descarga.
@@ -2135,7 +2280,7 @@ async function executePhases(ctx) {
   emit({ type: "phase", name: PHASES.RECALC.name });
   const finalAudioFiles = listAudioFiles(destination);
   const finalMissingTracks = allTracks.filter(
-    (t) => !finalAudioFiles.some((f) => trackMatchesFile(t, f)),
+    (t) => !trackFileInDestination(t, finalAudioFiles, destination),
   );
 
   const stillMissing = finalMissingTracks.length > 0;
@@ -2170,6 +2315,18 @@ async function executePhases(ctx) {
         .filter((f) => finalAudioFiles.includes(f)),
     ]),
   ];
+  // [#MEJORAS-20-A2] Registrar en el índice lo descargado o
+  // reutilizado EN esta corrida (runFiles). Lo preexistente no se
+  // registra: podría ser una versión equivocada con nombre correcto
+  // (El Clavo remix) y el índice la cementaría como song_id bueno.
+  if (reuseEnabled && identityIndex) {
+    for (const t of allTracks) {
+      const file = trackFileInDestination(t, finalAudioFiles, destination);
+      if (file && runFiles.includes(file)) {
+        identityIndex.register(t, { file });
+      }
+    }
+  }
   // [#MEJORAS-18] Desglose de las sin letra de esta corrida, por
   // motivo. Se calcula aquí (runFiles ya existe) y se usa en el
   // resumen SSE, en last-run.json y en las líneas de log.
@@ -2255,6 +2412,7 @@ return {
   lyricsMissingByReason,
   lyricsMissingTotal,
   lyricsMissingLine,
+  reusedTracks,
 };
 }
 
@@ -2271,6 +2429,7 @@ function finalize(ctx, outcome) {
     mutagenAvailable,
     coverMap,
     plainLyricsMap,
+    destination,
   } = ctx;
   const {
     downloaded,
@@ -2300,11 +2459,12 @@ function finalize(ctx, outcome) {
     lyricsMissingByReason,
     lyricsMissingTotal,
     lyricsMissingLine,
+    reusedTracks = [],
   } = outcome;
 
   emit({ type: "phase", name: PHASES.REPORT.name });
   for (const t of allTracks) {
-    const file = finalAudioFiles.find((f) => trackMatchesFile(t, f)) ?? null;
+    const file = trackFileInDestination(t, finalAudioFiles, destination);
     const ok = file !== null;
     emit(trackEvent({
       title: t.name,
@@ -2329,7 +2489,7 @@ function finalize(ctx, outcome) {
   // .lrc) vs biblioteca completa: antes un solo numero mezclaba
   // ambas y el log decia "278/57".
   const lyricsThisRun = allTracks.filter((t) => {
-    const file = finalAudioFiles.find((f) => trackMatchesFile(t, f));
+    const file = trackFileInDestination(t, finalAudioFiles, destination);
     return file && lyricsSnapshot.snapshot[file];
   }).length;
   const lyricsLibraryLine =
@@ -2367,6 +2527,8 @@ function finalize(ctx, outcome) {
       `⏭ Descargadas (spotdl):      deshabilitado (use_spotdl_download=false)`,
     );
   }
+  if (reusedTracks.length > 0)
+    logger.info(`♻️ Reutilizadas (biblioteca local): ${reusedTracks.length}`);
   logger.info(`↻ Recuperadas por URL:       ${recovered}`);
   logger.info(`🔍 Recuperadas por búsqueda: ${recoveredBySearch}`);
   if (config.get("deezer.enabled", false)) {
@@ -2454,6 +2616,8 @@ function finalize(ctx, outcome) {
     summary: {
       downloaded,
       skipped,
+      reused: reusedTracks.length,
+      reusedTracks,
       recovered,
       recoveredBySearch,
       deezerUpgraded: deezerStats.upgraded,
