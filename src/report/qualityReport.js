@@ -28,7 +28,13 @@ const lyricsStateOf = (musicDir, relFile) => {
 
 // Resume un conjunto de pistas ya sondeadas: distribución por
 // bitrate, promedio/mediana, códecs, peor pista y letras.
-export const summarizeQuality = (tracks) => {
+// [#MEJORAS-18] Con lyricsMissingReasons (Map archivo → motivo de la
+// corrida), las ausentes se desglosan en ausentePorRateLimit (429 tras
+// reintentos o circuito abierto por 429), ausenteSinLetra (los
+// proveedores respondieron y no hay letra) y ausenteMotivoDesconocido
+// (resto, o sin intento en esta corrida). Los tres suman `ausente`.
+// Sin el mapa no se desglosa: la biblioteca mantiene la forma anterior.
+export const summarizeQuality = (tracks, lyricsMissingReasons = null) => {
   const measured = tracks.filter((t) => t.bitrateKbps != null);
   const distribution = Object.fromEntries(
     BITRATE_BUCKETS.map((b) => [
@@ -52,6 +58,23 @@ export const summarizeQuality = (tracks) => {
     : null;
   const lyrics = { sincronizada: 0, plana: 0, ausente: 0 };
   for (const t of tracks) lyrics[t.lyrics] = (lyrics[t.lyrics] || 0) + 1;
+  if (lyricsMissingReasons) {
+    const reasonOf = (file) =>
+      lyricsMissingReasons.get?.(file) ?? lyricsMissingReasons[file] ?? null;
+    let ausentePorRateLimit = 0;
+    let ausenteSinLetra = 0;
+    let ausenteMotivoDesconocido = 0;
+    for (const t of tracks) {
+      if (t.lyrics !== "ausente") continue;
+      const reason = reasonOf(t.file);
+      if (reason === "rate-limited") ausentePorRateLimit++;
+      else if (reason === "not-found") ausenteSinLetra++;
+      else ausenteMotivoDesconocido++;
+    }
+    lyrics.ausentePorRateLimit = ausentePorRateLimit;
+    lyrics.ausenteSinLetra = ausenteSinLetra;
+    lyrics.ausenteMotivoDesconocido = ausenteMotivoDesconocido;
+  }
   return {
     tracks: tracks.length,
     measured: measured.length,
@@ -79,6 +102,9 @@ export const buildQualityReport = async ({
   concurrency = 4,
   enriched = null,
   failed = [],
+  // [#MEJORAS-18] Map archivo → motivo de la falta de letra, solo
+  // para el desglose de la corrida (la biblioteca no se desglosa).
+  lyricsMissingReasons = null,
 } = {}) => {
   const library = [...new Set(libraryFiles)];
   const runSet = new Set(runFiles);
@@ -114,7 +140,7 @@ export const buildQualityReport = async ({
     generatedAt: new Date().toISOString(),
     ffprobeAvailable: all.some((t) => !t.ffprobeSkipped),
     run: {
-      ...summarizeQuality(runTracks),
+      ...summarizeQuality(runTracks, lyricsMissingReasons),
       enriched: enriched
         ? {
             pending: enriched.pending ?? 0,
@@ -180,6 +206,18 @@ export const formatQualityReport = (report) => {
     `  Letras de la corrida: sincronizadas ${run.lyrics.sincronizada} · ` +
       `planas ${run.lyrics.plana} · ausentes ${run.lyrics.ausente}`,
   );
+  // [#MEJORAS-18] Desglose de las ausentes, solo cuando hay datos de
+  // la corrida (ausentePorRateLimit presente) y hay alguna ausente.
+  if (
+    run.lyrics.ausente > 0 &&
+    run.lyrics.ausentePorRateLimit !== undefined
+  ) {
+    lines.push(
+      `  Sin letra: ${run.lyrics.ausentePorRateLimit} por rate-limit · ` +
+        `${run.lyrics.ausenteSinLetra} sin letra en proveedores · ` +
+        `${run.lyrics.ausenteMotivoDesconocido} motivo desconocido`,
+    );
+  }
   if (run.enriched)
     lines.push(
       `  Enriquecidas (ISRC/género): ${run.enriched.enriched}/${run.enriched.pending}`,

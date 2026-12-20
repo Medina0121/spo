@@ -9,8 +9,11 @@ import path from "node:path";
  *  2) Si no hay match (o `tracks` está vacío porque falló la metadata),
  *     parsea "Artista - Título" del propio nombre del archivo.
  *
- * @returns {Promise<{ provider: string|null, path: string|null, plain: boolean }>} —
- * plain=true cuando la letra es plana (.lyrics.txt), no un .lrc sincronizado.
+ * @returns {Promise<{ provider: string|null, path: string|null, plain: boolean,
+ *   conclusive: boolean, noLyricsReason: string|null }>} — plain=true cuando
+ * la letra es plana (.lyrics.txt), no un .lrc sincronizado; noLyricsReason
+ * ("rate-limited" | "not-found" | "unknown", null si hay letra) explica
+ * por qué no hay letra cuando provider es null [#MEJORAS-18].
  */
 export async function attachLyrics({
   filePath,

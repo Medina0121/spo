@@ -216,6 +216,8 @@ describe("ciclo crear → SSE → reporte → ZIP", () => {
       ok: 1,
       failed: 0,
       withLyrics: 1,
+      // [#MEJORAS-18] Sin desglose en el reporte del motor falso: a 0.
+      lyricsMissingByReason: { rateLimited: 0, notFound: 0, unknown: 0 },
       official: 1,
       reuploads: 0,
     });
@@ -392,7 +394,7 @@ describe("buildJobReport", () => {
       assert.equal(tracks[0].lyrics, true);
       assert.equal(tracks[1].status, "failed");
       assert.equal(tracks[1].reason, "sin archivo");
-      assert.deepEqual(summary, { total: 2, ok: 1, failed: 1, withLyrics: 1, official: 1, reuploads: 0 });
+      assert.deepEqual(summary, { total: 2, ok: 1, failed: 1, withLyrics: 1, lyricsMissingByReason: { rateLimited: 0, notFound: 0, unknown: 0 }, official: 1, reuploads: 0 });
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -436,7 +438,7 @@ describe("buildJobReport", () => {
       assert.equal(tracks[0].status, "ok");
       assert.equal(tracks[0].file, path.join("Comunes", "A - Uno.opus"));
       assert.equal(tracks[0].lyrics, true);
-      assert.deepEqual(summary, { total: 1, ok: 1, failed: 0, withLyrics: 1, official: 1, reuploads: 0 });
+      assert.deepEqual(summary, { total: 1, ok: 1, failed: 0, withLyrics: 1, lyricsMissingByReason: { rateLimited: 0, notFound: 0, unknown: 0 }, official: 1, reuploads: 0 });
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
