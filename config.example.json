@@ -55,6 +55,21 @@
   "source_reputation": {
     "enabled": true
   },
+  "whisper": {
+    "enabled": true,
+    "binary": "",
+    "model": "",
+    "threads": 4,
+    "language": "es",
+    "max_tracks_per_run": 3,
+    "min_coverage": 0.45,
+    "timeout_factor": 2
+  },
+  "silence": {
+    "enabled": true,
+    "threshold_db": -50,
+    "min_seconds": 2
+  },
   "deezer": {
     "enabled": false,
     "quality": 3

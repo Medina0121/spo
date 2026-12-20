@@ -17,12 +17,17 @@ import { resolvePythonExecutable } from "../utils/python.js";
 import SpotifyMetadata from "../spotify/SpotifyMetadata.js";
 import SpotifyUrl from "../spotify/SpotifyUrl.js";
 import {
+  applySilenceTrim,
+  detectEdgeSilence,
+} from "../utils/trimSilence.js";
+import {
   applyFixBackups,
   auditExpectedTracks,
   auditWholeLibrary,
   formatAuditReport,
   formatFixPlan,
   planFix,
+  probeAudioFile,
   restoreBackupsWithoutReplacement,
   writeAuditReport,
 } from "./libraryAudit.js";
@@ -33,6 +38,9 @@ export const FIX_FLAGS = [
   "--fix-durations-all",
   "--fix-lyrics",
   "--fix-quality",
+  // [#MEJORAS-25] Recorte de silencio: explícito y aparte, no
+  // implica --fix (no re-descarga nada, recorta en sitio con .bak).
+  "--fix-silence",
 ];
 
 export const parseCliArgs = (args) => {
@@ -41,6 +49,7 @@ export const parseCliArgs = (args) => {
   const fixDurationsAll = flags.has("--fix-durations-all");
   const fixLyrics = flags.has("--fix-lyrics");
   const fixQuality = flags.has("--fix-quality");
+  const fixSilence = flags.has("--fix-silence");
   return {
     audit: flags.has("--audit"),
     watch: flags.has("--watch"),
@@ -51,6 +60,7 @@ export const parseCliArgs = (args) => {
     fixDurationsAll,
     fixLyrics,
     fixQuality,
+    fixSilence,
     refreshMetadata: flags.has("--refresh"),
     inputs: args.filter((a) => !a.startsWith("--")),
     unknownFlags: [...flags].filter(
@@ -124,10 +134,31 @@ export const runAudit = async (
     fixDurations = false,
     fixDurationsAll = false,
     fixLyrics = false,
+    fixSilence = false,
     deps = {},
   } = {},
 ) => {
   fix = fix || fixQuality || fixDurations || fixDurationsAll || fixLyrics;
+  if (fixSilence && fix) {
+    throw new Error(
+      "--fix-silence va aparte: no se combina con --fix/--fix-* (recorta en sitio, no re-descarga).",
+    );
+  }
+  const silenceConfig = config.get("silence", {}) ?? {};
+  if (fixSilence && silenceConfig.enabled === false) {
+    throw new Error("--fix-silence pero silence.enabled=false en config.json.");
+  }
+  const detectSilenceFn = fixSilence
+    ? (deps.detectSilenceFn ??
+      (({ audioPath, duration }) =>
+        detectEdgeSilence({
+          audioPath,
+          duration,
+          thresholdDb: silenceConfig.threshold_db ?? -50,
+          minSeconds: silenceConfig.min_seconds ?? 2,
+          signal,
+        })))
+    : null;
   const musicDir = config.get("paths.music");
   const logDir = config.get("paths.log");
   const concurrency = Math.min(config.get("concurrency", 2) || 2, 4);
@@ -149,6 +180,7 @@ export const runAudit = async (
         "--fix necesita las URLs de playlist/track: sin referencia de Spotify no se re-descarga nada.",
       );
     }
+    // --fix-silence sin URLs: toda la biblioteca, es explícito.
     logger.info(`🔎 Auditoría de toda la biblioteca en ${musicDir} (sin referencia Spotify).`);
     report = await auditWholeLibrary({
       musicDir,
@@ -156,6 +188,7 @@ export const runAudit = async (
       probeFile: deps.probeFile,
       fingerprintCache,
       fingerprintFileFn: deps.fingerprintFileFn,
+      detectSilenceFn,
     });
   } else {
     const { tracks, errors, metadata } = await fetchExpectedTracks({
@@ -175,6 +208,7 @@ export const runAudit = async (
       probeFile: deps.probeFile,
       fingerprintCache,
       fingerprintFileFn: deps.fingerprintFileFn,
+      detectSilenceFn,
     });
     report.metadataErrors = errors;
     report._metadata = metadata;
@@ -186,6 +220,45 @@ export const runAudit = async (
   logger.info(`  Reporte JSON: ${reportFile}`);
   const hasWork =
     report.summary.bySeverity.alta > 0 || report.summary.bySeverity.media > 0;
+  if (fixSilence) {
+    // [#MEJORAS-25] Plan previo y aplicación en sitio con .bak y
+    // restauración automática por archivo (applySilenceTrim).
+    const targets = report.tracks.filter((t) => t.file && t.silence);
+    logger.info(
+      `✂️  Plan de recorte de silencio: ${targets.length} archivo(s). ` +
+        `Cada uno deja .bak del original; el .lrc se desplaza lo recortado al inicio.`,
+    );
+    for (const t of targets) {
+      logger.info(
+        `  - ${t.file}: inicio ${t.silence.trimStart}s · final ${t.silence.trimEnd}s`,
+      );
+    }
+    const applyFn = deps.applySilenceTrimFn ?? applySilenceTrim;
+    const silenceResults = [];
+    for (const t of targets) {
+      if (signal?.aborted) break;
+      const result = await applyFn({
+        audioPath: path.join(musicDir, t.file),
+        plan: t.silence,
+        thresholdDb: silenceConfig.threshold_db ?? -50,
+        minSeconds: silenceConfig.min_seconds ?? 2,
+        probeFile: deps.probeFile ?? probeAudioFile,
+        signal,
+      });
+      silenceResults.push({ file: t.file, ...result });
+      if (result.trimmed) {
+        logger.info(`  ✔ Recortado: ${t.file} (respaldo ${result.backup})`);
+      } else {
+        logger.warn(`  ⚠️ Sin recorte: ${t.file}: ${result.reason}`);
+      }
+    }
+    const trimmed = silenceResults.filter((r) => r.trimmed).length;
+    return {
+      exitCode: trimmed === targets.length ? 0 : 2,
+      report,
+      silenceResults,
+    };
+  }
   if (!fix) return { exitCode: hasWork ? 2 : 0, report };
 
   const plan = planFix(report, {

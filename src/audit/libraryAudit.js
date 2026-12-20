@@ -131,7 +131,7 @@ const titleCoverageOf = (expectedTitle, actualTitle) => {
 // Clasifica una pista esperada contra el archivo encontrado (o su
 // ausencia), el probe ffprobe y el texto del .lrc. Función pura:
 // los tests la alimentan con fixtures sin tocar disco ni red.
-export const auditTrack = ({ track, file = null, probe = null, lrcText = null, plainLyrics = false, duplicates = [], internal = false }) => {
+export const auditTrack = ({ track, file = null, probe = null, lrcText = null, plainLyrics = false, duplicates = [], internal = false, silence = null }) => {
   const meta = metaFromSpotifyTrack(track);
   const findings = [];
   if (!file) {
@@ -246,6 +246,22 @@ export const auditTrack = ({ track, file = null, probe = null, lrcText = null, p
   }
   const quality = qualityFinding(probe);
   if (quality) findings.push(quality);
+  // [#MEJORAS-25] Silencio casi total en bordes: solo se detecta
+  // cuando la auditoría lo pide (--fix-silence), porque decodificar
+  // cada archivo con silencedetect cuesta. Severidad baja: no es
+  // otra versión ni audio malo, es aire de más.
+  if (silence) {
+    const parts = [];
+    if (silence.trimStart > 0) parts.push(`${silence.trimStart}s al inicio`);
+    if (silence.trimEnd > 0) parts.push(`${silence.trimEnd}s al final`);
+    findings.push(
+      finding(
+        "baja",
+        "silencio-borde",
+        `silencio casi total en bordes (${parts.join(", ")}): recortable con --fix-silence`,
+      ),
+    );
+  }
   if (probe?.skipped) {
     findings.push(
       finding("info", "sin-ffprobe", "ffprobe no disponible: sin duración/bitrate/tags medidos"),
@@ -276,7 +292,7 @@ export const auditTrack = ({ track, file = null, probe = null, lrcText = null, p
       findings.push(finding("media", "lrc-otra-version", `.lrc sospechoso de otra versión: ${suspect}`));
     }
   }
-  return { track, meta, file, probe, findings };
+  return { track, meta, file, probe, findings, silence };
 };
 
 export const worstSeverity = (findings) =>
@@ -679,6 +695,7 @@ export const auditExpectedTracks = async ({
   concurrency = 2,
   fingerprintCache = null,
   fingerprintFileFn = fingerprintFile,
+  detectSilenceFn = null,
 }) => {
   const relativeFiles = fs.existsSync(musicDir) ? listAudioFiles(musicDir) : [];
   // Dos pasadas: primero el archivo principal de cada pista. Un
@@ -696,7 +713,10 @@ export const auditExpectedTracks = async ({
     const full = path.join(musicDir, file);
     const probe = await probeFile(full);
     const { lrcText, plainLyrics } = readSiblingLyrics(full);
-    return auditTrack({ track, file, probe, lrcText, plainLyrics, duplicates });
+    const silence = detectSilenceFn
+      ? await detectSilenceFn({ audioPath: full, duration: probe?.duration ?? null })
+      : null;
+    return auditTrack({ track, file, probe, lrcText, plainLyrics, duplicates, silence });
   });
   // Identidad sobre TODA la biblioteca, no solo la playlist: los
   // duplicados viven entre carpetas y la cobertura ISRC es de la
@@ -733,6 +753,7 @@ export const auditWholeLibrary = async ({
   concurrency = 2,
   fingerprintCache = null,
   fingerprintFileFn = fingerprintFile,
+  detectSilenceFn = null,
 }) => {
   const relativeFiles = fs.existsSync(musicDir) ? listAudioFiles(musicDir) : [];
   const entries = await mapBounded(relativeFiles, concurrency, async (file) => {
@@ -749,7 +770,10 @@ export const auditWholeLibrary = async ({
       list_name: path.dirname(file) === "." ? null : path.dirname(file),
     };
     const { lrcText, plainLyrics } = readSiblingLyrics(full);
-    return auditTrack({ track, file, probe, lrcText, plainLyrics, internal: true });
+    const silence = detectSilenceFn
+      ? await detectSilenceFn({ audioPath: full, duration: probe?.duration ?? null })
+      : null;
+    return auditTrack({ track, file, probe, lrcText, plainLyrics, internal: true, silence });
   });
   const probeByFile = new Map(entries.map((e) => [e.file, e.probe]));
   const { records, unavailableReason } = await fingerprintLibrary({
@@ -808,6 +832,7 @@ export const buildReport = ({ mode, musicDir, entries, relativeFiles, identity =
           }
         : null,
       severity: worstSeverity(entry.findings),
+      silence: entry.silence ?? null,
       findings: entry.findings,
     })),
   };
