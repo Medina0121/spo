@@ -1,0 +1,294 @@
+// test/prediccion-fuente-26.test.js
+// Ítem 26: reputación local de canales como desempate acotado y
+// predicción SABR pre-descarga. Regla dura: nunca supera corrección
+// de versión ni rescata vetados/umbral (caso El Amor).
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import YtDlpFallback, {
+  annotateReputation,
+  downloadWithCandidateFallback,
+  selectBestCandidate,
+} from "../src/spotify/YtDlpFallback.js";
+import {
+  channelKeyOf,
+  createSourceReputation,
+  reputationAdjustmentFromRecord,
+} from "../src/utils/sourceReputation.js";
+import PersistentCache from "../src/utils/PersistentCache.js";
+import { Config } from "../src/config.js";
+
+const silentLogger = { debug() {}, info() {}, warn() {}, error() {} };
+const meta = { artist: "Tito El Bambino", title: "El Amor", duration: 248 };
+
+const fakeCache = () => {
+  const map = new Map();
+  return {
+    get: (k) => map.get(k) ?? null,
+    set: (k, v) => map.set(k, v),
+    save() {},
+    map,
+  };
+};
+
+const cand = (id, uploader, extra = {}) => ({
+  id,
+  title: "Tito El Bambino - El Amor",
+  uploader,
+  duration: 248,
+  ...extra,
+});
+
+const seed = (reputation, candidate, outcome, times, opts) => {
+  for (let i = 0; i < times; i++)
+    reputation.recordOutcome(candidate, outcome, opts);
+};
+
+describe("26 reputación: ajuste acotado", () => {
+  it("sin historial o con <3 intentos el ajuste es 0", () => {
+    const reputation = createSourceReputation({ cache: fakeCache() });
+    const c = cand("a", "Canal Nuevo");
+    assert.equal(reputation.adjustmentFor(c), 0);
+    seed(reputation, c, "success", 2);
+    assert.equal(reputation.adjustmentFor(c), 0);
+    seed(reputation, c, "success", 1);
+    assert.ok(reputation.adjustmentFor(c) > 0);
+    assert.ok(reputation.adjustmentFor(c) <= 25);
+  });
+
+  it("canal perfecto pesa más que desconocido con mismo título y score", () => {
+    const reputation = createSourceReputation({ cache: fakeCache() });
+    const bueno = cand("bueno", "Canal Bueno");
+    const desconocido = cand("x", "Canal X");
+    seed(reputation, bueno, "success", 20);
+    const scored = annotateReputation(
+      [
+        { candidate: desconocido, score: 150 },
+        { candidate: bueno, score: 150 },
+      ],
+      meta,
+      reputation,
+    );
+    assert.equal(scored[0].candidate.id, "bueno");
+    assert.ok(scored[0].reputationAdjustment > 15);
+    assert.equal(scored[1].reputationAdjustment, 0);
+    assert.equal(selectBestCandidate(scored, meta).candidate.id, "bueno");
+  });
+
+  it("SABR repetido penaliza más que fallo genérico y decae con el tiempo", () => {
+    const now = Date.now();
+    const sabr = reputationAdjustmentFromRecord(
+      { successes: 0, failures: 0, sabr: 5, poorQuality: 0, lastAt: new Date(now).toISOString() },
+      now,
+    );
+    const fallo = reputationAdjustmentFromRecord(
+      { successes: 0, failures: 5, sabr: 0, poorQuality: 0, lastAt: new Date(now).toISOString() },
+      now,
+    );
+    assert.ok(sabr < fallo);
+    assert.ok(sabr >= -25);
+    const viejo = reputationAdjustmentFromRecord(
+      {
+        successes: 0,
+        failures: 0,
+        sabr: 5,
+        poorQuality: 0,
+        lastAt: new Date(now - 3 * 365 * 86_400_000).toISOString(),
+      },
+      now,
+    );
+    assert.equal(viejo, 0);
+  });
+
+  it("channel_id manda como llave; sin canal no hay llave", () => {
+    assert.equal(
+      channelKeyOf({ uploader: "Nombre", channel_id: "UC123" }),
+      "id:UC123",
+    );
+    assert.equal(channelKeyOf({ uploader: "Canal Ñandú" }), "name:canal nandu");
+    assert.equal(channelKeyOf({ uploader: "" }), null);
+  });
+});
+
+describe("26 reputación: nunca supera la versión correcta", () => {
+  it("dúo no pedido de canal perfecto no gana a la versión solo", () => {
+    const reputation = createSourceReputation({ cache: fakeCache() });
+    const duo = cand("duo", "Canal Perfecto", {
+      title: "Tito El Bambino - El Amor (feat. Jenni Rivera)",
+    });
+    const solo = cand("solo", "Canal X");
+    seed(reputation, duo, "success", 30);
+    const scored = annotateReputation(
+      [
+        { candidate: duo, score: 200 },
+        { candidate: solo, score: 120 },
+      ],
+      meta,
+      reputation,
+    );
+    assert.equal(scored[0].candidate.id, "solo");
+    assert.equal(selectBestCandidate(scored, meta).candidate.id, "solo");
+  });
+
+  it("remix de canal perfecto no gana a la original de score menor", () => {
+    const reputation = createSourceReputation({ cache: fakeCache() });
+    const remix = cand("remix", "Canal Perfecto", {
+      title: "Tito El Bambino - El Amor (Remix)",
+    });
+    const original = cand("orig", "Canal X");
+    seed(reputation, remix, "success", 30);
+    const scored = annotateReputation(
+      [
+        { candidate: remix, score: 220 },
+        { candidate: original, score: 110 },
+      ],
+      meta,
+      reputation,
+    );
+    assert.equal(scored[0].candidate.id, "orig");
+  });
+
+  it("no rescata vetado (mix) ni supera el umbral por sí sola", () => {
+    const reputation = createSourceReputation({ cache: fakeCache() });
+    const mix = cand("mix", "Canal Perfecto", {
+      title: "Tito El Bambino - El Amor Mix Compilación",
+      duration: 3600,
+    });
+    const debil = cand("debil", "Canal Perfecto");
+    const bueno = cand("bueno", "Canal X");
+    seed(reputation, mix, "success", 30);
+    const scored = annotateReputation(
+      [
+        { candidate: mix, score: 300 },
+        { candidate: debil, score: 60 },
+        { candidate: bueno, score: 120 },
+      ],
+      meta,
+      reputation,
+    );
+    // debil: 60 + ajuste > 80 de ranking, pero el umbral se juzga
+    // con el score base (60 < 80 no oficial): no entra.
+    assert.equal(selectBestCandidate(scored, meta).candidate.id, "bueno");
+  });
+});
+
+describe("26 predicción SABR pre-descarga", () => {
+  it("SABR de probe se salta sin intento y se registra el salto", async () => {
+    const sabr = { ...cand("sabr", "Canal SABR"), sabrOnly: true };
+    const ok = cand("ok", "Canal X");
+    const tried = [];
+    const skipped = [];
+    const outcome = await downloadWithCandidateFallback(
+      [
+        { candidate: sabr, score: 300 },
+        { candidate: ok, score: 150 },
+      ],
+      meta,
+      async ({ candidate }) => {
+        tried.push(candidate.id);
+        return { file: "ok.opus" };
+      },
+      { onSkipped: (entry, reason) => skipped.push([entry.candidate.id, reason]) },
+    );
+    assert.deepEqual(tried, ["ok"]);
+    assert.deepEqual(skipped, [["sabr", "sabr-probe"]]);
+    assert.deepEqual(outcome.skippedIds, ["sabr"]);
+    assert.equal(outcome.result.file, "ok.opus");
+  });
+
+  it("solo SABR: cero intentos y sabrFailure para ampliar pool", async () => {
+    const sabr = { ...cand("sabr", "Canal SABR"), sabrOnly: true };
+    let attempts = 0;
+    const outcome = await downloadWithCandidateFallback(
+      [{ candidate: sabr, score: 300 }],
+      meta,
+      async () => {
+        attempts++;
+        return { file: "x.opus" };
+      },
+    );
+    assert.equal(attempts, 0);
+    assert.equal(outcome.result, null);
+    assert.equal(outcome.sabrFailure.sabrOnly, true);
+  });
+});
+
+describe("26 registro y persistencia", () => {
+  it("registra éxito, fallo, SABR y calidad pobre; persiste en disco", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "spo-rep-"));
+    const filePath = path.join(dir, "source-reputation.json");
+    const cache = new PersistentCache({
+      filePath,
+      logger: silentLogger,
+      ttlMs: 2 * 365 * 24 * 3600 * 1000,
+      maxEntries: 5000,
+    });
+    const reputation = createSourceReputation({ cache });
+    const c = cand("a", "Canal A", { channel_id: "UCA" });
+    reputation.recordOutcome(c, "success", { poorQuality: true });
+    reputation.recordOutcome(c, "failure");
+    reputation.recordOutcome(c, "sabr");
+    cache.save();
+    assert.ok(fs.existsSync(filePath));
+
+    const cache2 = new PersistentCache({
+      filePath,
+      logger: silentLogger,
+      ttlMs: 2 * 365 * 24 * 3600 * 1000,
+      maxEntries: 5000,
+    });
+    const reputation2 = createSourceReputation({ cache: cache2 });
+    const info = reputation2.describe(c);
+    assert.equal(info.successes, 1);
+    assert.equal(info.failures, 1);
+    assert.equal(info.sabr, 1);
+    assert.equal(info.poorQuality, 1);
+    assert.equal(info.attempts, 3);
+  });
+
+  it("apagada: annotate no cambia el orden y el fallback no registra", () => {
+    const scored = [
+      { candidate: cand("a", "Canal A"), score: 100 },
+      { candidate: cand("b", "Canal B"), score: 150 },
+    ];
+    const annotated = annotateReputation(scored, meta, null);
+    assert.deepEqual(
+      annotated.map((e) => e.candidate.id),
+      ["b", "a"],
+    );
+    assert.equal(annotated[0].reputationAdjustment, undefined);
+
+    const fb = new YtDlpFallback({
+      config: { get: (k, fallback) => fallback },
+      logger: silentLogger,
+      reputation: null,
+    });
+    fb.recordSourceOutcome(cand("a", "Canal A"), "success");
+    assert.equal(fb.reputationReport(), null);
+  });
+
+  it("config: source_reputation.enabled default true y valida boolean", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "spo-rep-cfg-"));
+    const configPath = path.join(dir, "config.json");
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        paths: { music: path.join(dir, "m"), log: path.join(dir, "l") },
+      }),
+    );
+    assert.equal(
+      new Config({ configPath }).get("source_reputation.enabled"),
+      true,
+    );
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        paths: { music: path.join(dir, "m"), log: path.join(dir, "l") },
+        source_reputation: { enabled: "sí" },
+      }),
+    );
+    assert.throws(() => new Config({ configPath }), /source_reputation/);
+  });
+});

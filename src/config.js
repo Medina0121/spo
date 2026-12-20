@@ -121,6 +121,11 @@ const DEFAULTS = {
   // con --watch sin pasar URLs (cron/systemd/Termux). Vacío =
   // solo URLs por CLI.
   watch: { playlists: [] },
+  // [#MEJORAS-26] Reputación local de canales YouTube: desempate
+  // acotado aprendido de intentos reales, en
+  // logs/source-reputation.json. false = comportamiento anterior
+  // exacto y no se escribe el archivo.
+  source_reputation: { enabled: true },
   deezer: {
     enabled: false,
     arl: "",
@@ -257,7 +262,7 @@ export class Config {
   }
 
   #validate() {
-    for (const key of ["spotify", "paths", "logging", "deezer", "server", "library", "watch"]) {
+    for (const key of ["spotify", "paths", "logging", "deezer", "server", "library", "watch", "source_reputation"]) {
       if (!this.#config[key]) {
         throw new AppError(`Falta la sección "${key}"`, "INVALID_CONFIG");
       }
@@ -363,6 +368,17 @@ export class Config {
     checkKeys(this.#rawUser.server, Object.keys(DEFAULTS.server), "server.");
     checkKeys(this.#rawUser.library, Object.keys(DEFAULTS.library), "library.");
     checkKeys(this.#rawUser.watch, Object.keys(DEFAULTS.watch), "watch.");
+    checkKeys(
+      this.#rawUser.source_reputation,
+      Object.keys(DEFAULTS.source_reputation),
+      "source_reputation.",
+    );
+    if (
+      this.#rawUser.source_reputation?.enabled !== undefined &&
+      typeof this.#rawUser.source_reputation.enabled !== "boolean"
+    ) {
+      errors.push("source_reputation.enabled debe ser true o false");
+    }
     if (
       this.#rawUser.watch?.playlists !== undefined &&
       (!Array.isArray(this.#rawUser.watch.playlists) ||

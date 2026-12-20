@@ -690,9 +690,11 @@ export function uploaderAuthority(candidate, meta) {
 // authority } o null si ninguno pasa las reglas. Función pura para
 // poder testear la selección sin instanciar la clase ni tocar la red.
 export function selectBestCandidate(scored, meta) {
-  const acceptableAll = (scored || []).filter(({ candidate, score }) =>
-    isAcceptableCandidate(candidate, meta, score),
-  );
+  const acceptableAll = (scored || [])
+    .filter(({ candidate, score }) =>
+      isAcceptableCandidate(candidate, meta, score),
+    )
+    .sort((a, b) => compareRankedCandidates(a, b, meta));
   // [#FEAT-NO-PEDIDO] Sin invitado extra primero (orden de score
   // dentro de cada nivel); con invitado extra solo como ultimo
   // recurso si los demas fallan o no existen.
@@ -739,6 +741,63 @@ export const compareScoredCandidates = (a, b, meta) => {
   return diffOf(a.candidate) - diffOf(b.candidate);
 };
 
+// [#MEJORAS-26] Nivel de versión para la reputación: 0 = versión
+// limpia (sin invitado extra, sin palabras de otra canción, sin
+// término de versión alterna no pedido); 1 = aceptable pero con
+// alguna de esas marcas. La reputación solo ordena DENTRO del nivel:
+// jamás hace ganar un dúo/remix contra la versión correcta, por
+// perfecto que sea su historial (regla El Amor).
+const REPUTATION_VERSION_MARKERS_RE =
+  /\b(remix|live|en vivo|sped up|slowed|instrumental|karaoke|cover)\b/i;
+export const versionTierOf = (candidate, meta) =>
+  unexpectedFeatArtists(candidate, meta).length === 0 &&
+  extraTitleWords(candidate, meta).length === 0 &&
+  !(
+    (VERSION_TERMS_RE.test(candidate?.title || "") ||
+      REPUTATION_VERSION_MARKERS_RE.test(candidate?.title || "")) &&
+    !VERSION_TERMS_RE.test(meta?.title || "") &&
+    !REPUTATION_VERSION_MARKERS_RE.test(meta?.title || "")
+  )
+    ? 0
+    : 1;
+
+// [#MEJORAS-26] Ranking final: nivel de versión, luego score base +
+// ajuste de reputación acotado (rankingScore), luego el desempate de
+// siempre. El score base sigue decidiendo aceptabilidad y umbral:
+// la reputación no rescata vetados ni supera el umbral por sí sola.
+export const compareRankedCandidates = (a, b, meta) => {
+  // Sin reputación anotada (apagada): orden de siempre, exacto.
+  if (
+    typeof a.reputationAdjustment !== "number" &&
+    typeof b.reputationAdjustment !== "number"
+  )
+    return compareScoredCandidates(a, b, meta);
+  const tierDiff =
+    versionTierOf(a.candidate, meta) - versionTierOf(b.candidate, meta);
+  if (tierDiff !== 0) return tierDiff;
+  const rankOf = (e) =>
+    typeof e.rankingScore === "number" ? e.rankingScore : e.score;
+  if (rankOf(b) !== rankOf(a)) return rankOf(b) - rankOf(a);
+  return compareScoredCandidates(a, b, meta);
+};
+
+// [#MEJORAS-26] Anota cada candidato con su ajuste de reputación y
+// ordena por ranking. Sin reputación (apagada) devuelve el orden de
+// siempre por score: comportamiento actual exacto.
+export const annotateReputation = (scored, meta, reputation) => {
+  const entries = (scored || []).map((entry) => {
+    if (!reputation) return entry;
+    const info = reputation.describe(entry.candidate);
+    return {
+      ...entry,
+      reputation: info,
+      reputationAdjustment: info.adjustment,
+      rankingScore: entry.score + info.adjustment,
+    };
+  });
+  return entries.sort((a, b) => compareRankedCandidates(a, b, meta));
+};
+
 // [#FASE0-FALLBACK] Descarga con fallback entre candidatos
 // aceptables, en orden de score y con limite: si el elegido falla
 // (SABR-only, formato, audio invalido), se prueba el siguiente en
@@ -751,30 +810,50 @@ export const downloadWithCandidateFallback = async (
   scored,
   meta,
   downloadOne,
-  { limit = MAX_CANDIDATE_DOWNLOAD_ATTEMPTS, onFailure = null } = {},
+  {
+    limit = MAX_CANDIDATE_DOWNLOAD_ATTEMPTS,
+    onFailure = null,
+    onSuccess = null,
+    onSkipped = null,
+  } = {},
 ) => {
-  const acceptableAll = (scored || []).filter(({ candidate, score }) =>
-    isAcceptableCandidate(candidate, meta, score),
+  const acceptableAll = (scored || [])
+    .filter(({ candidate, score }) =>
+      isAcceptableCandidate(candidate, meta, score),
+    )
+    .sort((a, b) => compareRankedCandidates(a, b, meta));
+  // [#MEJORAS-26] Predicción pre-descarga: un candidato que el probe
+  // ya marcó SABR-only (sin formatos de audio) se descarta SIN
+  // intento de descarga y se registra; gastar el intento solo quema
+  // tiempo y cuota. Queda sabrFailure sintético para que la capa de
+  // pool ampliado busque alternos, igual que si hubiera fallado.
+  const skippedSabr = acceptableAll.filter(
+    ({ candidate }) => candidate.sabrOnly,
   );
-  // [#SABR-ALTERNO] Candidato marcado SABR en probe no bloquea: los
-  // descargables van primero; el SABR queda al final por si el cliente
-  // alterno de #run lo rescata. Dentro de cada grupo manda el orden
-  // ya puntuado (score/feat).
-  const acceptable = [
-    ...acceptableAll.filter(({ candidate }) => !candidate.sabrOnly),
-    ...acceptableAll.filter(({ candidate }) => candidate.sabrOnly),
-  ];
+  const acceptable = acceptableAll.filter(
+    ({ candidate }) => !candidate.sabrOnly,
+  );
   let attempts = 0;
   let sabrFailure = null;
   let lastError = null;
   const triedIds = [];
+  const skippedIds = skippedSabr.map(({ candidate }) => candidate.id);
+  for (const entry of skippedSabr) onSkipped?.(entry, "sabr-probe");
+  if (skippedSabr.length > 0) {
+    sabrFailure = new AppError(
+      "Candidato SABR-only detectado en probe, descartado antes de descargar",
+      "YTDLP_SABR_ONLY",
+    );
+    sabrFailure.sabrOnly = true;
+  }
   for (const entry of acceptable) {
     if (attempts >= limit) break;
     attempts++;
     triedIds.push(entry.candidate.id);
     try {
       const result = await downloadOne(entry, attempts);
-      return { result, entry, attempts, sabrFailure, triedIds };
+      onSuccess?.(entry, result, attempts);
+      return { result, entry, attempts, sabrFailure, triedIds, skippedIds };
     } catch (err) {
       // [#MEJORAS-17] El techo por pista tampoco prueba el siguiente
       // candidato: como un abort o un rate-limit, es una orden de
@@ -790,7 +869,15 @@ export const downloadWithCandidateFallback = async (
       onFailure?.(entry, err, attempts);
     }
   }
-  return { result: null, entry: null, attempts, sabrFailure, lastError, triedIds };
+  return {
+    result: null,
+    entry: null,
+    attempts,
+    sabrFailure,
+    lastError,
+    triedIds,
+    skippedIds,
+  };
 };
 
 // [#FIX2-RATELIMIT] ¿Este error es un rate-limit de YouTube? Si lo es,
@@ -1139,7 +1226,7 @@ export const buildSearchArgs = (
     // deprecado desde 2026.10.26 (ver yt-dlp#14198) y en el futuro será
     // error. Además ensuciaba stderr y tapaba el error real.
     "--print",
-    "%(id)s|||%(title)s|||%(duration)s|||%(uploader)s|||%(abr)s|||%(acodec)s|||%(album)s|||%(artist)s",
+    "%(id)s|||%(title)s|||%(duration)s|||%(uploader)s|||%(abr)s|||%(acodec)s|||%(album)s|||%(artist)s|||%(channel_id)s",
     isMusic ? buildYtMusicSearchUrl(query) : `ytsearch${count}:${query}`,
   ];
   if (cookiesPath) args.push("--cookies", cookiesPath);
@@ -1260,6 +1347,8 @@ export const mergeProbeIntoCandidate = (candidate, probe) => {
     duration: candidate.duration || probe.duration || null,
     // [#SABR-ALTERNO] Marca SABR detectada en probe, antes de bajar.
     sabrOnly: probe.sabrOnly === true,
+    // [#MEJORAS-26] Identidad estable del canal para reputación.
+    channel_id: candidate.channel_id || probe.channel_id || null,
     probed: true,
   };
 };
@@ -1317,15 +1406,26 @@ export const probeTopCandidates = async (
   // +16. La metadata del probe viaja en el candidato, pero no
   // re-puntua; quien no se sondeo conserva su score plano exacto.
   const reranked = (scored || [])
-    .map(({ candidate, score }) => {
+    .map((entry) => {
+      const { candidate, score } = entry;
       const probe = probes.get(candidate.id);
-      if (!probe) return { candidate, score };
+      if (!probe) return entry;
       const merged = mergeProbeIntoCandidate(candidate, probe);
       const qualityDelta =
         candidateQualityScore(merged) - candidateQualityScore(candidate);
-      return { candidate: merged, score: score + qualityDelta };
+      const newScore = score + qualityDelta;
+      return {
+        ...entry,
+        candidate: merged,
+        score: newScore,
+        // [#MEJORAS-26] El ajuste de reputación viaja con el
+        // candidato; el ranking se recalcula sobre el score nuevo.
+        ...(typeof entry.reputationAdjustment === "number"
+          ? { rankingScore: newScore + entry.reputationAdjustment }
+          : {}),
+      };
     })
-    .sort((a, b) => compareScoredCandidates(a, b, meta));
+    .sort((a, b) => compareRankedCandidates(a, b, meta));
   return {
     scored: reranked,
     probed: targets.map(({ candidate }) => ({
@@ -1709,12 +1809,99 @@ export default class YtDlpFallback {
   // [#YTMUSIC] Si la busqueda Music falla (extractor, red, region),
   // se desactiva para esta instancia y se sigue con ytsearch.
   #ytMusicSupported = true;
+  // [#MEJORAS-26] Reputación local de canales (null = apagada:
+  // comportamiento actual exacto, sin ajuste ni registro).
+  #reputation;
+  #reputationStats = {
+    recordedSuccess: 0,
+    recordedFailure: 0,
+    recordedSabr: 0,
+    recordedPoorQuality: 0,
+    skippedSabrProbe: 0,
+    adjustmentsApplied: 0,
+  };
 
-  constructor({ config, logger, diskCache = null, pythonExecutable = null }) {
+  constructor({
+    config,
+    logger,
+    diskCache = null,
+    pythonExecutable = null,
+    reputation = null,
+  }) {
     this.#config = config;
     this.#logger = logger;
     this.#diskCache = diskCache;
     this.#pythonExecutable = pythonExecutable;
+    this.#reputation = reputation;
+  }
+
+  // [#MEJORAS-26] Registro público para fases que descargan por URL
+  // sondeada (urlFallbackPhase): mismo criterio, sin duplicar lógica.
+  // outcome: "success" | "failure" | "sabr".
+  recordSourceOutcome(candidate, outcome, { poorQuality = false } = {}) {
+    if (!this.#reputation || !candidate) return;
+    const record = this.#reputation.recordOutcome(candidate, outcome, {
+      poorQuality,
+    });
+    if (!record) return;
+    if (outcome === "success") this.#reputationStats.recordedSuccess++;
+    else if (outcome === "sabr") this.#reputationStats.recordedSabr++;
+    else this.#reputationStats.recordedFailure++;
+    if (poorQuality) this.#reputationStats.recordedPoorQuality++;
+  }
+
+  // [#MEJORAS-26] Resumen aditivo para last-run.json.
+  reputationReport() {
+    if (!this.#reputation) return null;
+    return { enabled: true, ...this.#reputationStats };
+  }
+
+  // [#MEJORAS-26] Clasifica y registra el resultado real de un
+  // intento: éxito verificado (calidad pobre si ffprobe midió
+  // <128 kbps), SABR, o fallo (bot-check incluido). Rate-limit,
+  // abort y techo no llegan aquí: no son culpa del canal.
+  #recordAttemptSuccess(entry, result) {
+    const kbps = result?.verification?.bitrateKbps;
+    this.recordSourceOutcome(entry.candidate, "success", {
+      poorQuality: typeof kbps === "number" && kbps < 128,
+    });
+  }
+
+  #recordAttemptFailure(entry, err) {
+    const text = `${err?.message || ""} ${err?.tail || ""}`;
+    this.recordSourceOutcome(
+      entry.candidate,
+      err?.sabrOnly ? "sabr" : "failure",
+      { poorQuality: /bitrate \d+ kbps </i.test(text) },
+    );
+  }
+
+  #recordSkippedSabr(entry) {
+    this.#reputationStats.skippedSabrProbe++;
+    this.recordSourceOutcome(entry.candidate, "sabr");
+    this.#logger.warn(
+      `     ⏭ SABR predicho en probe, sin intento de descarga: "${entry.candidate.title}" (${entry.candidate.uploader || "?"})`,
+    );
+  }
+
+  // [#MEJORAS-26] Anota reputación y cuenta ajustes reales (!= 0)
+  // entre aceptables, para el reporte de la corrida.
+  #annotate(scored, meta) {
+    return annotateReputation(scored, meta, this.#reputation);
+  }
+
+  // [#MEJORAS-26] Línea explicable cuando el elegido trae ajuste.
+  #logReputation(entry) {
+    const info = entry?.reputation;
+    if (!info || !entry.reputationAdjustment) return;
+    this.#reputationStats.adjustmentsApplied++;
+    const sign = entry.reputationAdjustment > 0 ? "+" : "";
+    this.#logger.info(
+      `     📊 Reputación canal "${info.name || entry.candidate.uploader || "?"}": ` +
+        `${info.successes} éxito(s), ${info.failures} fallo(s), ${info.sabr} SABR` +
+        `${info.poorQuality ? `, ${info.poorQuality} calidad pobre` : ""} ` +
+        `→ ajuste ${sign}${entry.reputationAdjustment} (score base ${entry.score.toFixed(0)}, ranking ${entry.rankingScore.toFixed(0)})`,
+    );
   }
 
   // [#FASE1-A11] Ejecutable de Python resuelto una sola vez por
@@ -2221,6 +2408,15 @@ export default class YtDlpFallback {
       tail: tail.join("\n"),
       cover: retagResult?.cover ?? null,
       retagOk: retagResult?.ok ?? null,
+      // [#MEJORAS-26] Verificación ffprobe medida: alimenta la marca
+      // de calidad pobre de la reputación sin re-sondear el archivo.
+      verification: {
+        ok: verification.ok,
+        skipped: verification.skipped ?? false,
+        codec: verification.codec ?? null,
+        bitrateKbps: verification.bitrateKbps ?? null,
+        duration: verification.duration ?? null,
+      },
       ...result,
     };
   }
@@ -2456,7 +2652,7 @@ export default class YtDlpFallback {
       if (!trimmed || !trimmed.includes("|||")) continue;
       const parts = trimmed.split("|||");
       if (parts.length < 4) continue;
-      const [id, title, duration, uploader, abr, acodec, album, artist] =
+      const [id, title, duration, uploader, abr, acodec, album, artist, channelId] =
         parts;
       candidates.push({
         id: id?.trim() || "",
@@ -2473,6 +2669,11 @@ export default class YtDlpFallback {
         // si vienen). NA -> null, sin puntuar.
         album: album && album.trim() !== "NA" ? album.trim() : null,
         artist: artist && artist.trim() !== "NA" ? artist.trim() : null,
+        // [#MEJORAS-26] channel_id en la misma búsqueda (sin sondeo
+        // extra): llave estable de reputación. Cachés viejos sin el
+        // campo caen al nombre normalizado.
+        channel_id:
+          channelId && channelId.trim() !== "NA" ? channelId.trim() : null,
       });
     }
 
@@ -2625,12 +2826,13 @@ export default class YtDlpFallback {
         if (c.id && !pooled.has(c.id)) pooled.set(c.id, c);
       }
 
-      const scored = [...pooled.values()]
-        .map((c) => ({
+      const scored = this.#annotate(
+        [...pooled.values()].map((c) => ({
           candidate: c,
           score: this.#scoreCandidate(c, effectiveMeta),
-        }))
-        .sort((a, b) => compareScoredCandidates(a, b, effectiveMeta));
+        })),
+        effectiveMeta,
+      );
 
       this.#logger.info(`     📋 ${pooled.size} candidatos acumulados:`);
       for (const { candidate, score } of scored.slice(0, 3)) {
@@ -2705,12 +2907,13 @@ export default class YtDlpFallback {
     // [#FASE0-FALLBACK] Descargar el mejor del pool; si su descarga
     // falla (SABR, formato, audio invalido), probar siguientes
     // aceptables hasta el limite, en vez de perder la pista.
-    let finalScored = [...pooled.values()]
-      .map((c) => ({
+    let finalScored = this.#annotate(
+      [...pooled.values()].map((c) => ({
         candidate: c,
         score: this.#scoreCandidate(c, effectiveMeta),
-      }))
-      .sort((a, b) => compareScoredCandidates(a, b, effectiveMeta));
+      })),
+      effectiveMeta,
+    );
     // [#PROBE-CALIDAD] La busqueda plana no expone abr: sondear los
     // mejores candidatos de version correcta y re-puntuar con la
     // calidad real antes de descargar. Fallo de probe = orden
@@ -2755,12 +2958,14 @@ export default class YtDlpFallback {
     const outcome = await downloadWithCandidateFallback(
       finalScored,
       effectiveMeta,
-      async ({ candidate, score }) => {
+      async (entry) => {
+        const { candidate, score } = entry;
         throwIfCeilingExceeded();
         const quality = formatCandidateQuality(candidate);
         this.#logger.info(
           `     ✔ Elegido: "${candidate.title}" (score ${score.toFixed(0)}${quality ? `, ${quality}` : ", calidad no expuesta por yt-dlp"})`,
         );
+        this.#logReputation(entry);
         const unexpected = unexpectedFeatArtists(candidate, effectiveMeta);
         if (unexpected.length > 0) {
           this.#logger.warn(
@@ -2776,7 +2981,11 @@ export default class YtDlpFallback {
         );
       },
       {
-        onFailure: ({ candidate }, err, attempt) => {
+        onSuccess: (entry, result) => this.#recordAttemptSuccess(entry, result),
+        onSkipped: (entry) => this.#recordSkippedSabr(entry),
+        onFailure: (entry, err, attempt) => {
+          const { candidate } = entry;
+          this.#recordAttemptFailure(entry, err);
           this.#logger.warn(
             `     ⚠️ Descarga del elegido falló (intento ${attempt}/${MAX_CANDIDATE_DOWNLOAD_ATTEMPTS}, ${candidate.id}): ${err.message.split("\n")[0]}. Probando siguiente aceptable del pool.`,
           );
@@ -2811,7 +3020,10 @@ export default class YtDlpFallback {
       this.#logger.warn(
         `     🛟 SABR sin alterno en el pool: ampliando busqueda con ${expansionQueries.length} query(s) extra acotadas.`,
       );
-      const tried = new Set(outcome.triedIds || []);
+      const tried = new Set([
+        ...(outcome.triedIds || []),
+        ...(outcome.skippedIds || []),
+      ]);
       const expanded = new Map();
       for (const { query, source } of expansionQueries) {
         throwIfCeilingExceeded();
@@ -2827,12 +3039,13 @@ export default class YtDlpFallback {
             expanded.set(c.id, c);
         }
       }
-      const expandedScored = [...expanded.values()]
-        .map((c) => ({
+      const expandedScored = this.#annotate(
+        [...expanded.values()].map((c) => ({
           candidate: c,
           score: this.#scoreCandidate(c, effectiveMeta),
-        }))
-        .sort((a, b) => compareScoredCandidates(a, b, effectiveMeta));
+        })),
+        effectiveMeta,
+      );
       const acceptableExpanded = expandedScored.filter(
         ({ candidate, score }) =>
           isAcceptableCandidate(candidate, effectiveMeta, score) &&
@@ -2845,11 +3058,13 @@ export default class YtDlpFallback {
         const expandedOutcome = await downloadWithCandidateFallback(
           expandedScored,
           effectiveMeta,
-          async ({ candidate, score }) => {
+          async (entry) => {
+            const { candidate, score } = entry;
             throwIfCeilingExceeded();
             this.#logger.info(
               `     ✔ Elegido (ampliacion SABR): "${candidate.title}" (score ${score.toFixed(0)})`,
             );
+            this.#logReputation(entry);
             return this.#run(
               `https://www.youtube.com/watch?v=${candidate.id}`,
               destination,
@@ -2860,7 +3075,12 @@ export default class YtDlpFallback {
           },
           {
             limit: MAX_SABR_EXPANSION_DOWNLOADS,
-            onFailure: ({ candidate }, err, attempt) => {
+            onSuccess: (entry, result) =>
+              this.#recordAttemptSuccess(entry, result),
+            onSkipped: (entry) => this.#recordSkippedSabr(entry),
+            onFailure: (entry, err, attempt) => {
+              const { candidate } = entry;
+              this.#recordAttemptFailure(entry, err);
               this.#logger.warn(
                 `     ⚠️ Alterno SABR fallo (intento ${attempt}/${MAX_SABR_EXPANSION_DOWNLOADS}, ${candidate.id}): ${err.message.split("\n")[0]}`,
               );
@@ -2899,12 +3119,13 @@ export default class YtDlpFallback {
     if (pooled.size === 0) {
       throw new AppError(`Sin candidatos para "${clean}"`, "YTDLP_NO_MATCH");
     }
-    const topLeft = [...pooled.values()]
-      .map((c) => ({
+    const topLeft = this.#annotate(
+      [...pooled.values()].map((c) => ({
         candidate: c,
         score: this.#scoreCandidate(c, effectiveMeta),
-      }))
-      .sort((a, b) => compareScoredCandidates(a, b, effectiveMeta))[0];
+      })),
+      effectiveMeta,
+    )[0];
     const rejection = topLeft
       ? candidateRejectionReason(topLeft.candidate, effectiveMeta, topLeft.score)
       : null;
@@ -2941,7 +3162,7 @@ export default class YtDlpFallback {
       // [#SABR-ALTERNO] Probe que choca SABR: marcar, no explotar.
       const text = err?.tail || err?.stderr || err?.message || "";
       if (isSabrOnlyError(text))
-        return { id: null, title: "", duration: null, uploader: "", abr: null, acodec: null, ext: null, album: null, artist: null, description: null, sabrOnly: true };
+        return { id: null, title: "", duration: null, uploader: "", channel_id: null, abr: null, acodec: null, ext: null, album: null, artist: null, description: null, sabrOnly: true };
       throw err;
     }
     if (!result.stdout) return null;
@@ -2966,6 +3187,7 @@ export default class YtDlpFallback {
       duration:
         typeof info.duration === "number" ? info.duration : null,
       uploader: info.uploader ?? "",
+      channel_id: info.channel_id ?? info.uploader_id ?? null,
       abr:
         bestFormat?.abr ??
         (typeof info.abr === "number" ? info.abr : null),
