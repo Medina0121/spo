@@ -148,6 +148,7 @@ describe("probeUrl", () => {
       title: "Go Pato",
       duration: 275,
       uploader: "Natanael Cano",
+      channel_id: null,
       abr: 128,
       acodec: "opus",
       ext: null,

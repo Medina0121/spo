@@ -42,6 +42,7 @@ import { attachLyrics } from "./utils/lyrics.js";
 import MetaSyncHealth from "./utils/MetaSyncHealth.js";
 // [#MEJORA-CACHE] Caché persistente entre runs.
 import PersistentCache from "./utils/PersistentCache.js";
+import { createSourceReputation } from "./utils/sourceReputation.js";
 // [#NEW-LYRICS-PROVIDERS] Persistencia del proveedor de letras por archivo.
 import LyricsProviderStore from "./utils/LyricsProviderStore.js";
 // [#FASE0-SIN-LETRA] Cache negativo de letras concluyentes sin .lrc.
@@ -819,6 +820,11 @@ async function urlFallbackPhase(
             `  ℹ️ No se pudo sondear ${url} (${err.message}); se descarga como antes`,
           );
         }
+        // [#MEJORAS-26/#SABR-ALTERNO] SABR predicho en probe NO se
+        // descarta: SABR depende de cliente/red y el rescate con
+        // tv_embedded/default está probado (PR #16). Se intenta
+        // solo con clientes alternos; reputación registra el
+        // resultado real (éxito si rescata, SABR si también fallan).
         if (probed) {
           const matchesAny = allTracks.some((t) => {
             const meta = {
@@ -840,10 +846,21 @@ async function urlFallbackPhase(
           }
         }
         try {
-          const result = await fallback.download(url, destination, signal);
+          const result = await fallback.download(url, destination, signal, {
+            sabrPredicted: probed?.sabrOnly === true,
+          });
+          if (probed) {
+            const kbps = result?.verification?.bitrateKbps;
+            fallback.recordSourceOutcome?.(probed, "success", {
+              poorQuality: typeof kbps === "number" && kbps < 128,
+            });
+          }
           return { url, ok: true, file: result.file };
         } catch (err) {
           const reason = classifyYtDlpFailure(err.tail || err.message || "");
+          // [#MEJORAS-26] recordSourceFailure clasifica: bot-check,
+          // rate-limit y abort no castigan al canal.
+          if (probed) fallback.recordSourceFailure?.(probed, err);
           return { url, ok: false, error: err.message, reason };
         }
     },
@@ -1961,6 +1978,25 @@ async function buildPipeline(
   const deezerDownloader =
     deps.deezerDownloader ??
     new DeezerDownloader({ config, logger });
+  // [#MEJORAS-26] Reputación de canales: en logs en el CLI; en el
+  // servidor paths.log es la carpeta del job (se perdería), así que
+  // va a paths.cache compartido como metadata/search. Solo conteos
+  // por canal, sin rutas ni datos de usuario. Apagada = ni archivo
+  // ni ajuste.
+  const reputationEnabled =
+    config.get("source_reputation.enabled", true) !== false;
+  const reputationCache = reputationEnabled
+    ? (deps.reputationCache ??
+      new PersistentCache({
+        filePath: path.join(cacheDir, "source-reputation.json"),
+        logger,
+        ttlMs: 2 * 365 * 24 * 3600 * 1000,
+        maxEntries: 5000,
+      }))
+    : null;
+  const sourceReputation = reputationCache
+    ? createSourceReputation({ cache: reputationCache })
+    : null;
   const fallback =
     deps.fallback ??
     new YtDlpFallback({
@@ -1968,6 +2004,7 @@ async function buildPipeline(
     logger,
     diskCache: searchCache,
     pythonExecutable,
+    reputation: sourceReputation,
   });
   const lyricsFetcher = deps.lyricsFetcher ?? new LyricsFetcher(logger, config);
 
@@ -2024,6 +2061,7 @@ async function buildPipeline(
       ["lyricsMissingCache", lyricsMissingCache],
       ...(identityCache ? [["identityIndex", identityCache]] : []),
       ...(fingerprintCache ? [["fingerprintCache", fingerprintCache]] : []),
+      ...(reputationCache ? [["sourceReputation", reputationCache]] : []),
     ]) {
       try {
         store.save();
@@ -2642,6 +2680,9 @@ function finalize(ctx, outcome) {
       skipped,
       reused: reusedTracks.length,
       reusedTracks,
+      // [#MEJORAS-26] Reputación de canales de esta corrida
+      // (null si está apagada). Aditivo: nadie depende de su forma.
+      sourceReputation: ctx.fallback?.reputationReport?.() ?? null,
       recovered,
       recoveredBySearch,
       deezerUpgraded: deezerStats.upgraded,

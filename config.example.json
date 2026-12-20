@@ -52,6 +52,9 @@
   "watch": {
     "playlists": []
   },
+  "source_reputation": {
+    "enabled": true
+  },
   "deezer": {
     "enabled": false,
     "quality": 3
