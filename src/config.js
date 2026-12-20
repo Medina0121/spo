@@ -73,6 +73,9 @@ const DEFAULTS = {
     known_failed_urls_max: 500,
     // [#FIX] Timeouts configurables (evita cuelgues eternos)
     spotdl_timeout_ms: 10 * 60_000,
+    // Probe de arranque `python -m spotdl --version`: en HDD viejo
+    // importar spotdl tarda ~9 s en caliente y >10 s en frío.
+    spotdl_probe_timeout_ms: 30_000,
     ytdlp_timeout_ms: 5 * 60_000,
     cookies_extract_timeout_ms: 60_000,
     proxy: { enabled: false, url: "", providers: [] },
@@ -503,6 +506,7 @@ export class Config {
     rawNum("spotify.lyrics_timeout_ms", { min: 1 });
     rawNum("spotify.lyrics_missing_cache_ttl_ms", { min: 0 });
     rawNum("spotify.spotdl_timeout_ms", { min: 1 });
+    rawNum("spotify.spotdl_probe_timeout_ms", { min: 1 });
     rawNum("spotify.ytdlp_timeout_ms", { min: 1 });
     rawNum("spotify.cookies_extract_timeout_ms", { min: 1 });
     rawNum("spotify.spotdl_token_retry_delay_ms", { min: 1 });
@@ -669,6 +673,9 @@ export class Config {
     const spotdlT = Number(this.#config.spotify.spotdl_timeout_ms);
     this.#config.spotify.spotdl_timeout_ms =
       Number.isFinite(spotdlT) && spotdlT > 0 ? spotdlT : 10 * 60_000;
+    const probeT = Number(this.#config.spotify.spotdl_probe_timeout_ms);
+    this.#config.spotify.spotdl_probe_timeout_ms =
+      Number.isFinite(probeT) && probeT > 0 ? probeT : 30_000;
 
     const ytdlpT = Number(this.#config.spotify.ytdlp_timeout_ms);
     this.#config.spotify.ytdlp_timeout_ms =

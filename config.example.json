@@ -23,6 +23,7 @@
     },
     "lyrics_missing_cache_ttl_ms": 2592000000,
     "spotdl_timeout_ms": 600000,
+    "spotdl_probe_timeout_ms": 30000,
     "ytdlp_timeout_ms": 300000,
     "cookies_extract_timeout_ms": 60000,
     "yt_dlp_args": "",
