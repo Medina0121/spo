@@ -222,21 +222,39 @@ const enrichOne = async (track, { fetchJson, cache, logger, signal }) => {
 // Enriquece en el lugar solo las pistas con campos faltantes, con
 // concurrencia acotada. Nunca lanza: un fallo por pista se reporta
 // y la corrida sigue con los tags de hoy.
+// [#MEJORAS-17] `timeoutMs` (null = sin tope, como hoy en el CLI):
+// presupuesto total de la fase, no por petición (cada petición ya
+// tiene sus 8 s). Al vencer, no se empiezan más pistas: las que
+// quedaron se cuentan en `skipped` y el job sigue (el enriquecimiento
+// solo añade ISRC/género/compositor; que falte no es fallo del job).
+// Una pista empezada justo antes del tope puede tardar hasta ~24 s
+// más (3 peticiones × 8 s); el tope acota el inicio de trabajo nuevo,
+// no mata lo que ya corre.
 export const enrichTracksWithDeezer = async (
   tracks,
-  { fetchJson = defaultFetchJson, cache = null, logger = null, signal = null, concurrency = 2 } = {},
+  { fetchJson = defaultFetchJson, cache = null, logger = null, signal = null, concurrency = 2, timeoutMs = null } = {},
 ) => {
   const pending = (tracks ?? []).filter(needsEnrichment);
-  const stats = { pending: pending.length, enriched: 0, failed: 0 };
+  const stats = { pending: pending.length, enriched: 0, failed: 0, timedOut: false, skipped: 0 };
   if (!pending.length) return stats;
+  const startedAt = Date.now();
+  const deadline =
+    typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? startedAt + timeoutMs
+      : null;
   logger?.info(
-    `🏷️ Enriqueciendo metadata (Deezer) de ${pending.length} pista(s)…`,
+    `🏷️ Enriqueciendo metadata (Deezer) de ${pending.length} pista(s)…` +
+      (deadline !== null ? ` (presupuesto ${Math.round(timeoutMs / 1000)} s)` : ""),
   );
   let next = 0;
   let done = 0;
   const worker = async () => {
     while (next < pending.length) {
       if (signal?.aborted) return;
+      if (deadline !== null && Date.now() >= deadline) {
+        stats.timedOut = true;
+        return;
+      }
       const track = pending[next++];
       try {
         if (await enrichOne(track, { fetchJson, cache, logger, signal }))
@@ -255,9 +273,13 @@ export const enrichTracksWithDeezer = async (
   await Promise.all(
     Array.from({ length: Math.min(concurrency, pending.length) }, worker),
   );
+  if (stats.timedOut) stats.skipped = pending.length - done;
   logger?.info(
     `🏷️ Metadata enriquecida: ${stats.enriched}/${stats.pending} pista(s)` +
-      (stats.failed ? `, ${stats.failed} fallo(s) de red` : ""),
+      (stats.failed ? `, ${stats.failed} fallo(s) de red` : "") +
+      (stats.timedOut
+        ? `, acotado por timeout (${Math.round((Date.now() - startedAt) / 1000)} s): ${stats.skipped} pista(s) sin enriquecer`
+        : ""),
   );
   return stats;
 };

@@ -91,6 +91,23 @@ export const PHASES = Object.freeze({
 // repetía `new DownloadQueue(n, { signal })` + map + allSettled (6
 // veces). El task recibe (item, signal, index); timeoutMs es opcional
 // (sin él, la cola usa su default).
+// [#MEJORAS-17] El timeout de la cola es el techo por pista del
+// servidor: "Task timeout 600000ms" no le dice nada a nadie. Se
+// traduce al mismo motivo que lanza el fallback
+// (TRACK_SEARCH_TIMEOUT). Sin match, devuelve el motivo tal cual.
+export function trackTimeoutReason(reason, name) {
+  const m = /^Task timeout (\d+)ms$/.exec(String(reason ?? ""));
+  if (!m) return reason;
+  const ms = Number(m[1]);
+  const label =
+    ms >= 60_000
+      ? `${Math.round(ms / 60_000)} min`
+      : ms >= 1000
+        ? `${Math.round(ms / 1000)} s`
+        : `${ms} ms`;
+  return `Techo de búsqueda por pista agotado (${label}): "${name}" no se descargó a tiempo`;
+}
+
 export async function runInQueue(items, { concurrency, signal, timeoutMs, task }) {
   const queue = new DownloadQueue(concurrency, { signal });
   const tasks = items.map((item, index) =>
@@ -194,6 +211,14 @@ const embedLyricsInTags = (filePath, track, lyricsResult, fallback) => {
 // tarda >30 min, metadata.fetch hace su propio timeout y la tarea termina
 // con metadataTracks=[] sin romper el resto del pipeline.
 const DOWNLOAD_TASK_TIMEOUT_MS = 45 * 60_000;
+
+// [#MEJORAS-17] Techo por pista del fallback por búsqueda en el CLI
+// (50 min = el peor caso de hoy: 3 queries × (60 s de búsqueda +
+// 3 intentos yt-dlp × 5 min)). En el servidor el techo es menor
+// (10 min por defecto, server.max_track_search_ms) y llega aquí
+// como trackTimeoutMs; la cola mata el proceso al vencerlo, así
+// que el peor caso por pista es el techo, no techo + intento.
+const SEARCH_FALLBACK_TIMEOUT_MS = 50 * 60_000;
 
 // [#MEJORA-3] Antes usaba execSync (sin timeout) → si python estaba
 // corrupto o "python -m spotdl --version" se colgaba, bloqueaba el event
@@ -808,7 +833,7 @@ async function urlFallbackPhase(
 // ─────────────────────────────────────────────
 async function searchFallbackPhase(
   missingTracks,
-  { fallback, destination, lyricsFetcher, lyricsMissingCache, recoveredFiles, lyricsMap, coverMap, plainLyricsMap, onProgress, signal },
+  { fallback, destination, lyricsFetcher, lyricsMissingCache, recoveredFiles, lyricsMap, coverMap, plainLyricsMap, onProgress, signal, trackTimeoutMs = SEARCH_FALLBACK_TIMEOUT_MS },
 ) {
   const emit = createProgressEmitter(onProgress);
   let recoveredBySearch = 0;
@@ -824,20 +849,30 @@ async function searchFallbackPhase(
     return { recoveredBySearch, stillNotFoundTracks, notFoundReasons };
   }
 
+  // [#MEJORAS-17] El techo por pista queda visible en el log del job.
+  const trackTimeoutLabel =
+    trackTimeoutMs >= 60_000
+      ? `${Math.round(trackTimeoutMs / 60_000)} min`
+      : trackTimeoutMs >= 1000
+        ? `${Math.round(trackTimeoutMs / 1000)} s`
+        : `${trackTimeoutMs} ms`;
   logger.info(
-    `🔍 Buscando ${missingTracks.length} pista(s) faltante(s) en YouTube...`,
+    `🔍 Buscando ${missingTracks.length} pista(s) faltante(s) en YouTube... (techo por pista: ${trackTimeoutLabel})`,
   );
-  emit({ type: "line", text: `🔍 Buscando ${missingTracks.length} pista(s) faltante(s) en YouTube...`, level: "info" });
+  emit({ type: "line", text: `🔍 Buscando ${missingTracks.length} pista(s) faltante(s) en YouTube... (techo por pista: ${trackTimeoutLabel})`, level: "info" });
 
   const searchResults = await runInQueue(missingTracks, {
     concurrency: 2,
     signal,
-    // [#FIX-QUEUE-TIMEOUT] Timeout explícito de 50 min: una
-    // búsqueda puede tardar hasta ~48 min (3 queries × (búsqueda 60s +
-    // 3 intentos yt-dlp × 5 min)). Antes usaba el default de 20 min y
-    // el orquestador registraba "?" como pista no encontrada mientras
-    // el proceso fantasma seguía descargando.
-    timeoutMs: 50 * 60_000,
+    // [#FIX-QUEUE-TIMEOUT] Timeout explícito de 50 min en el CLI:
+    // una búsqueda puede tardar hasta ~48 min (3 queries ×
+    // (búsqueda 60s + 3 intentos yt-dlp × 5 min)). Antes usaba el
+    // default de 20 min y el orquestador registraba "?" como pista
+    // no encontrada mientras el proceso fantasma seguía descargando.
+    // [#MEJORAS-17] En el servidor el techo es trackTimeoutMs
+    // (10 min por defecto): la cola aborta la señal y el hijo
+    // yt-dlp muere de verdad, no solo se libera el slot.
+    timeoutMs: trackTimeoutMs,
     task: async (track, signal) => {
       const artists = track.artists?.length
         ? track.artists.join(", ")
@@ -960,14 +995,16 @@ async function searchFallbackPhase(
         r.status === "rejected"
           ? String(r.reason?.message ?? r.reason ?? "").split("\n")[0]
           : String(r.value?.error ?? "").split("\n")[0];
-      notFoundReasons.set(name, reason || "sin match aceptable");
+      const displayReason =
+        r.status === "rejected" ? trackTimeoutReason(reason, name) : reason;
+      notFoundReasons.set(name, displayReason || "sin match aceptable");
       emit(trackEvent({
         title: ft?.name ?? name,
         artists: artistsOf(ft),
         status: "failed",
         lyrics: false,
         file: null,
-        reason: reason || "sin match aceptable",
+        reason: displayReason || "sin match aceptable",
         coverUrl: ft?.cover_url ?? null,
         progress: null,
       }));
@@ -1964,6 +2001,10 @@ async function executePhases(ctx) {
       logger,
       signal,
       concurrency: 2,
+      // [#MEJORAS-17] Timeout propio de la fase (solo servidor:
+      // 180 s por defecto, server.deezer_enrich_timeout_ms); null
+      // en el CLI = sin tope, como hoy.
+      timeoutMs: config.get("server.deezer_enrich_timeout_ms", null),
     }).catch((err) => {
       logger.debug(`  ℹ️ Enriquecimiento Deezer omitido: ${err.message}`);
       return null;
@@ -1982,6 +2023,12 @@ async function executePhases(ctx) {
       plainLyricsMap,
       onProgress: emit,
       signal,
+      // [#MEJORAS-17] Techo por pista del servidor (10 min por
+      // defecto, server.max_track_search_ms); null en el CLI =
+      // el default de 50 min de searchFallbackPhase, sin cambio.
+      trackTimeoutMs:
+        config.get("server.max_track_search_ms", null) ??
+        SEARCH_FALLBACK_TIMEOUT_MS,
     });
 
   // [PHASES.DEEZER_UPGRADE] Upgrade de calidad con Deezer

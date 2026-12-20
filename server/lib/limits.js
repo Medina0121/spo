@@ -56,10 +56,32 @@
 // el filesystem del dataDir (donde caen los jobs y la caché), con
 // fs.statfsSync (bavail: disponible para el usuario, no bfree); si
 // no se puede medir, fail open con aviso, como el preflight.
+//
+// Ítem 17 — techo de búsqueda por pista en servidor y timeout del
+// enriquecimiento Deezer:
+// El techo por pista (10 min) acota lo que hoy puede quemar una pista
+// terca: ~48 min (3 queries × (60 s de búsqueda + 3 intentos yt-dlp ×
+// 5 min), ver el comentario del timeout de la cola en
+// searchFallbackPhase). Cálculo con datos reales (18 dic 2026,
+// playlist Cumbia: 52 pistas en 38.5 min, ~44 s/pista todo incluido):
+// una pista legítima se descarga en ~1-2 min, así que 10 min es ~13×
+// el promedio y ~5× menos que el peor caso. Una pista que quemó 10 min
+// sin éxito es casi seguro SABR-only o irreparable (como "Las Amo a
+// las Dos"): se rinde con motivo claro y el job pasa a la siguiente.
+// El enriquecimiento Deezer (180 s) acota la fase completa: hoy cada
+// petición tiene 8 s pero la fase no tiene tope total (peor caso:
+// 300 pistas × 3 peticiones × 8 s / 2 workers = 3600 s). Medido en
+// vivo: 21.5 s para 52 pistas (~0.41 s/pista) → 300 pistas ≈ 124 s;
+// 180 s da margen y sigue 20× por debajo del peor caso. Con la caché
+// compartida (ítem 7) los reintentos son casi instantáneos.
+// Ambos solo los aplica el servidor (el runner los inyecta en el
+// config de cada job): en el CLI el default es null = sin techo.
 
 export const DEFAULT_MAX_PLAYLIST_TRACKS = 300;
 export const DEFAULT_JOB_TIMEOUT_MS = 360 * 60_000; // 6 h
 export const MAX_JOB_TIMEOUT_MS = 7 * 24 * 3600 * 1000; // 7 días (tope del resolver)
+export const DEFAULT_MAX_TRACK_SEARCH_MS = 10 * 60_000; // 10 min por pista (servidor)
+export const DEFAULT_DEEZER_ENRICH_TIMEOUT_MS = 180_000; // 3 min por fase (servidor)
 
 export const MB_BYTES = 1024 * 1024;
 export const BYTES_PER_TRACK_ESTIMATE_MB = 5;
@@ -83,6 +105,29 @@ export function resolveJobTimeoutMs({ repoConfig = {} } = {}) {
   const n = Number(repoConfig?.server?.job_timeout_ms);
   if (!Number.isFinite(n) || n < 1) return DEFAULT_JOB_TIMEOUT_MS;
   return Math.min(Math.floor(n), MAX_JOB_TIMEOUT_MS);
+}
+
+// [#MEJORAS-17] Techo de búsqueda por pista y timeout del
+// enriquecimiento Deezer (solo servidor). Precedencia env > config,
+// como en serverSecurity.js. Un valor basura o <= 0 cae al default.
+// El cálculo de los defaults está en el encabezado de este módulo.
+export function resolveMaxTrackSearchMs({ repoConfig = {}, env = process.env } = {}) {
+  const n = Number(
+    env?.SPO_MAX_TRACK_SEARCH_MS ?? repoConfig?.server?.max_track_search_ms,
+  );
+  return Number.isFinite(n) && n >= 1
+    ? Math.floor(n)
+    : DEFAULT_MAX_TRACK_SEARCH_MS;
+}
+
+export function resolveDeezerEnrichTimeoutMs({ repoConfig = {}, env = process.env } = {}) {
+  const n = Number(
+    env?.SPO_DEEZER_ENRICH_TIMEOUT_MS ??
+      repoConfig?.server?.deezer_enrich_timeout_ms,
+  );
+  return Number.isFinite(n) && n >= 1
+    ? Math.floor(n)
+    : DEFAULT_DEEZER_ENRICH_TIMEOUT_MS;
 }
 
 // [#MEJORAS-13] Tope de MB por job y reserva mínima de espacio libre.

@@ -64,7 +64,9 @@
     "access_code_block_ms": 900000,
     "max_job_mb": 2048,
     "min_free_disk_mb": 256,
-    "cover_timeout_ms": 10000
+    "cover_timeout_ms": 10000,
+    "max_track_search_ms": null,
+    "deezer_enrich_timeout_ms": null
   },
   "paths": {
     "music": "~/Music/Spotify",
