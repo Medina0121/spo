@@ -39,6 +39,10 @@ import {
   ensureDir,
 } from "./utils/files.js";
 import { attachLyrics } from "./utils/lyrics.js";
+import {
+  generateWhisperLrc,
+  resolveWhisperPaths,
+} from "./lyrics/whisperAlign.js";
 import MetaSyncHealth from "./utils/MetaSyncHealth.js";
 // [#MEJORA-CACHE] Caché persistente entre runs.
 import PersistentCache from "./utils/PersistentCache.js";
@@ -1471,6 +1475,100 @@ async function lyricsPhase(
   return { missingReasons };
 }
 
+
+// ─────────────────────────────────────────────
+// [#MEJORAS-21] .lrc generado con Whisper (opcional, CPU)
+// ─────────────────────────────────────────────
+// Solo pistas de esta corrida sin .lrc pero con letra plana
+// hermana. Concurrencia 1 (CPU) y tope por corrida: a 0.62×
+// tiempo real medido en Termux, una playlist entera serían horas.
+// Sin binario/modelo degrada con un log y la corrida sigue igual.
+// Nunca pisa un .lrc de proveedor (generateWhisperLrc escribe con
+// flag exclusivo y se salta si ya existe).
+const whisperPhase = async (
+  allTracks,
+  { destination, config, lyricsMap, plainLyricsMap, lyricsMissingCache, fallback, onProgress, signal, generateFn = null },
+) => {
+  const emit = createProgressEmitter(onProgress);
+  const whisperConfig = config.get("whisper", {}) ?? {};
+  const stats = {
+    enabled: whisperConfig.enabled !== false,
+    available: false,
+    candidates: 0,
+    attempted: 0,
+    generated: 0,
+    rejected: 0,
+    skippedByLimit: 0,
+    generatedFiles: [],
+  };
+  if (!stats.enabled) return stats;
+  const audioFiles = listAudioFiles(destination);
+  const byFile = new Map();
+  for (const track of allTracks) {
+    const file = trackFileInDestination(track, audioFiles, destination);
+    if (file) byFile.set(file, track);
+  }
+  for (const file of plainLyricsMap.keys()) {
+    if (!byFile.has(file)) byFile.set(file, null);
+  }
+  const candidates = [...byFile.entries()].filter(([file]) => {
+    const full = path.join(destination, file);
+    const base = full.replace(/\.[^.]+$/, "");
+    return !fs.existsSync(`${base}.lrc`) && fs.existsSync(`${base}.lyrics.txt`);
+  });
+  stats.candidates = candidates.length;
+  if (candidates.length === 0) return stats;
+  if (!generateFn && !resolveWhisperPaths(whisperConfig)) {
+    logger.info(
+      `⏭ Whisper: ${candidates.length} pista(s) con letra plana sin .lrc, ` +
+        `pero no hay whisper-cli/modelo (~/whisper.cpp o whisper.binary/model en config.json).`,
+    );
+    return stats;
+  }
+  stats.available = true;
+  const maxTracks = whisperConfig.max_tracks_per_run ?? 3;
+  const todo = candidates.slice(0, Math.max(0, maxTracks));
+  stats.skippedByLimit = candidates.length - todo.length;
+  if (stats.skippedByLimit > 0) {
+    logger.info(
+      `⏭ Whisper: límite de ${maxTracks} pista(s) por corrida ` +
+        `(whisper.max_tracks_per_run); ${stats.skippedByLimit} quedan para otra corrida.`,
+    );
+  }
+  for (const [file, track] of todo) {
+    if (signal?.aborted) break;
+    stats.attempted++;
+    const full = path.join(destination, file);
+    const msg = `🎙️ Whisper: generando .lrc para ${file} (puede tardar ~0.6× la duración)…`;
+    logger.info(msg);
+    emit({ type: "line", text: msg, level: "info" });
+    const result = generateFn
+      ? await generateFn({ audioPath: full, whisperConfig, duration: track?.duration ?? null, signal })
+      : await generateWhisperLrc({
+          audioPath: full,
+          whisperConfig,
+          duration: track?.duration ?? null,
+          signal,
+        });
+    if (result.generated) {
+      stats.generated++;
+      stats.generatedFiles.push(file);
+      lyricsMap.set(file, "whisper");
+      plainLyricsMap.delete(file);
+      lyricsMissingCache?.remove(file);
+      embedLyricsInTags(full, track, { path: result.path, plain: false }, fallback);
+      logger.info(
+        `  ✔ .lrc generado con Whisper: ${file} ` +
+          `(cobertura ${Math.round((result.coverage ?? 0) * 100)}%)`,
+      );
+    } else {
+      stats.rejected++;
+      logger.warn(`  ⚠️ Whisper no generó .lrc para ${file}: ${result.reason}`);
+    }
+  }
+  return stats;
+};
+
 // ─────────────────────────────────────────────
 // [PHASES.METADATA_SYNC] Sync metadatos
 // ─────────────────────────────────────────────
@@ -2144,6 +2242,7 @@ async function buildPipeline(
     fingerprintCache,
     fingerprintFileFn: deps.fingerprintFileFn ?? undefined,
     copyFileFn: deps.copyFileFn ?? null,
+    whisperGenerateFn: deps.whisperGenerateFn ?? null,
     reusedTracks,
     persistStateStores,
     lyricsMap,
@@ -2315,6 +2414,20 @@ async function executePhases(ctx) {
     onProgress: emit,
     signal,
     forceLyricsFiles,
+  });
+
+  // [#MEJORAS-21] .lrc con Whisper para las que quedaron con solo
+  // letra plana. Después de proveedores: su .lrc siempre manda.
+  const whisperStats = await whisperPhase(allTracks, {
+    destination,
+    config,
+    lyricsMap,
+    plainLyricsMap,
+    lyricsMissingCache,
+    fallback,
+    onProgress: emit,
+    signal,
+    generateFn: ctx.whisperGenerateFn,
   });
 
   // [PHASES.METADATA_SYNC] Sync metadatos (async)
@@ -2522,6 +2635,7 @@ function finalize(ctx, outcome) {
     lyricsMissingTotal,
     lyricsMissingLine,
     reusedTracks = [],
+    whisperStats = null,
   } = outcome;
 
   emit({ type: "phase", name: PHASES.REPORT.name });
@@ -2683,6 +2797,8 @@ function finalize(ctx, outcome) {
       // [#MEJORAS-26] Reputación de canales de esta corrida
       // (null si está apagada). Aditivo: nadie depende de su forma.
       sourceReputation: ctx.fallback?.reputationReport?.() ?? null,
+      // [#MEJORAS-21] .lrc generados con Whisper en esta corrida.
+      whisper: whisperStats,
       recovered,
       recoveredBySearch,
       deezerUpgraded: deezerStats.upgraded,

@@ -126,6 +126,26 @@ const DEFAULTS = {
   // logs/source-reputation.json. false = comportamiento anterior
   // exacto y no se escribe el archivo.
   source_reputation: { enabled: true },
+  // [#MEJORAS-21] .lrc generado alineando letra plana con
+  // whisper.cpp local. enabled=true pero degrada sin binario o
+  // modelo: autodetecta ~/whisper.cpp (validado en Termux, base
+  // multilingüe a 0.62× tiempo real); en el Debian se apunta con
+  // binary/model. max_tracks_per_run acota el coste CPU por
+  // corrida; min_coverage es la puerta anti-otra-versión.
+  whisper: {
+    enabled: true,
+    binary: "",
+    model: "",
+    threads: 4,
+    language: "es",
+    max_tracks_per_run: 3,
+    min_coverage: 0.45,
+    timeout_factor: 2,
+  },
+  // [#MEJORAS-25] Recorte de silencio casi total en bordes. Solo
+  // se aplica con --audit --fix-silence explícito; enabled=false
+  // lo apaga incluso con la bandera.
+  silence: { enabled: true, threshold_db: -50, min_seconds: 2 },
   deezer: {
     enabled: false,
     arl: "",
@@ -262,7 +282,7 @@ export class Config {
   }
 
   #validate() {
-    for (const key of ["spotify", "paths", "logging", "deezer", "server", "library", "watch", "source_reputation"]) {
+    for (const key of ["spotify", "paths", "logging", "deezer", "server", "library", "watch", "source_reputation", "whisper", "silence"]) {
       if (!this.#config[key]) {
         throw new AppError(`Falta la sección "${key}"`, "INVALID_CONFIG");
       }
@@ -373,6 +393,24 @@ export class Config {
       Object.keys(DEFAULTS.source_reputation),
       "source_reputation.",
     );
+    checkKeys(this.#rawUser.whisper, Object.keys(DEFAULTS.whisper), "whisper.");
+    checkKeys(this.#rawUser.silence, Object.keys(DEFAULTS.silence), "silence.");
+    for (const [section, key] of [["whisper", "enabled"], ["silence", "enabled"]]) {
+      if (
+        this.#rawUser[section]?.[key] !== undefined &&
+        typeof this.#rawUser[section][key] !== "boolean"
+      ) {
+        errors.push(`${section}.${key} debe ser true o false`);
+      }
+    }
+    for (const key of ["binary", "model", "language"]) {
+      if (
+        this.#rawUser.whisper?.[key] !== undefined &&
+        typeof this.#rawUser.whisper[key] !== "string"
+      ) {
+        errors.push(`whisper.${key} debe ser string`);
+      }
+    }
     if (
       this.#rawUser.source_reputation?.enabled !== undefined &&
       typeof this.#rawUser.source_reputation.enabled !== "boolean"
@@ -446,6 +484,12 @@ export class Config {
       }
     };
     rawNum("concurrency", { integer: true, min: 1, max: 8 });
+    rawNum("whisper.threads", { integer: true, min: 1, max: 16 });
+    rawNum("whisper.max_tracks_per_run", { integer: true, min: 0 });
+    rawNum("whisper.min_coverage", { min: 0, max: 1 });
+    rawNum("whisper.timeout_factor", { min: 0.5 });
+    rawNum("silence.threshold_db", { min: -90, max: -20 });
+    rawNum("silence.min_seconds", { min: 0.5 });
     rawNum("spotify.threads", { integer: true, min: 1, max: 16 });
     rawNum("spotify.lyrics_timeout_ms", { min: 1 });
     rawNum("spotify.lyrics_missing_cache_ttl_ms", { min: 0 });

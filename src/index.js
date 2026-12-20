@@ -54,6 +54,7 @@ async function main() {
     fixDurations,
     fixDurationsAll,
     fixLyrics,
+    fixSilence,
     refreshMetadata,
     inputs,
     unknownFlags,
@@ -63,13 +64,13 @@ async function main() {
     console.error(`Flag no reconocido: ${unknownFlags.join(", ")}`);
     process.exit(1);
   }
-  if (watch && (audit || fix || fixQuality)) {
+  if (watch && (audit || fix || fixQuality || fixSilence)) {
     console.error("--watch no se combina con --audit/--fix: el vigía reconcilia y descarga solo lo nuevo.");
     process.exit(1);
   }
-  if ((fix || fixQuality) && !audit) {
+  if ((fix || fixQuality || fixSilence) && !audit) {
     console.error(
-      "--fix/--fix-durations/--fix-durations-all/--fix-lyrics/--fix-quality solo tienen sentido con --audit.",
+      "--fix/--fix-durations/--fix-durations-all/--fix-lyrics/--fix-quality/--fix-silence solo tienen sentido con --audit.",
     );
     process.exit(1);
   }
@@ -83,7 +84,7 @@ async function main() {
       "Ej:  node src/index.js --refresh https://open.spotify.com/playlist/XXXX",
     );
     console.error(
-      "Auditoría: node src/index.js --audit [playlist-url ...] [--fix] [--fix-durations] [--fix-durations-all] [--fix-lyrics] [--fix-quality]",
+      "Auditoría: node src/index.js --audit [playlist-url ...] [--fix] [--fix-durations] [--fix-durations-all] [--fix-lyrics] [--fix-quality] [--fix-silence]",
     );
     console.error(
       "Vigía: node src/index.js --watch [playlist-url ...]  (sin URLs usa watch.playlists de config.json)",
@@ -110,6 +111,7 @@ async function main() {
           fixDurations,
           fixDurationsAll,
           fixLyrics,
+          fixSilence,
         })
       : await run(inputs, {
           config: getConfig(),
