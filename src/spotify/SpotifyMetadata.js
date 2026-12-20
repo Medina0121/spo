@@ -95,6 +95,39 @@ const extractEmbedTrackIds = (html) => {
 // del criterio (el parseo posterior son milisegundos).
 export const PREFLIGHT_TIMEOUT_MS = 9000;
 
+// [#MEJORAS-15] Hash de la query persistida fetchPlaylistContents
+// (api-partner). Ruta no oficial: Spotify lo rota de vez en cuando.
+// El hash vive SOLO aquí (constante exportada para tests): ni
+// duplicado en otro sitio ni inventado. Si rota, Pathfinder
+// responde PersistedQueryNotFound (ver isPersistedQueryNotFound)
+// y se detecta con código METADATA_PATHFINDER_HASH_INVALID.
+// Se puede sobreescribir con spotify.pathfinder_hash
+// (config.json) o SPO_PATHFINDER_HASH (env) sin tocar código:
+// ese hash se prueba primero (ver #pathfinderHashes).
+export const PATHFINDER_HASH = "21ea11a6ac75a5f3e01fd365d29c18e0a4a8b7dc09f89bbb5d73910190c6acaf";
+export const PATHFINDER_HASH_PATTERN = /^[0-9a-f]{64}$/i;
+
+// ¿La respuesta de Pathfinder dice que el hash persistido ya no
+// vale? Apollo responde PersistedQueryNotFound (message o
+// extensions.code) con HTTP 200 — o 400 en algunas
+// configuraciones — y data nula. Solo este marcador distingue
+// "hash roto" de un 429, un timeout o un fallo de red: esos
+// nunca traen este error.
+const isPersistedQueryNotFound = (data) => {
+  const errors = data?.errors;
+  if (!Array.isArray(errors)) return false;
+  return errors.some((e) => {
+    const message = typeof e?.message === "string" ? e.message : "";
+    const code = typeof e?.extensions?.code === "string" ? e.extensions.code : "";
+    return /persisted.?query/i.test(message) || /persisted.?query/i.test(code);
+  });
+};
+
+// Detalle del error estructurado cuando el hash ya no vale. Sin
+// tokens ni URLs: solo qué pasó y dónde se actualiza el hash.
+const PATHFINDER_HASH_INVALID_DETAIL =
+  "El hash persistido de Pathfinder ya no vale (Spotify lo rotó). Configura el hash nuevo en spotify.pathfinder_hash (o SPO_PATHFINDER_HASH) o actualiza el hash por defecto.";
+
 export default class SpotifyMetadata {
   #cache = new Map();
   // [#MEJORA-7] Cap del caché en RAM. 100 entradas es ~1 MB y cubre
@@ -106,6 +139,9 @@ export default class SpotifyMetadata {
   #diskCache;
   // [#PUBLICA-NOMBRE] Fetch inyectable (tests): por defecto node-fetch.
   #fetchFn;
+  // [#MEJORAS-15] Hash alternativo de Pathfinder (config o tests).
+  #pathfinderHashOverride = null;
+
   // Callback de progreso de metadata (opcional, constructor o fetch).
   #onProgress;
   // Última causa estructurada { code, detail } del camino sin spotdl.
@@ -124,11 +160,24 @@ export default class SpotifyMetadata {
     attempts = 2,
     progressMs = 30_000,
     volatileTtlMs = 30 * 60_000,
+    pathfinderHash = null,
   }) {
     this.processFactory = processFactory;
     this.logger = logger;
     this.#diskCache = diskCache;
     this.#fetchFn = fetchFn ?? fetch;
+    // [#MEJORAS-15] Hash alternativo de Pathfinder (config): se
+    // prueba antes que el hash por defecto. Vacío = sin alternativo.
+    // Un valor con forma inválida se ignora con aviso (nunca tumba
+    // el run: el hash por defecto sigue valiendo).
+    const override = typeof pathfinderHash === "string" ? pathfinderHash.trim() : "";
+    if (override && !PATHFINDER_HASH_PATTERN.test(override)) {
+      this.logger.warn(`  ⚠️ spotify.pathfinder_hash inválido (debe ser SHA-256 hex de 64 caracteres); se ignora y se usa el hash por defecto.`);
+      this.#pathfinderHashOverride = null;
+    } else {
+      this.#pathfinderHashOverride = override ? override.toLowerCase() : null;
+    }
+
     this.#onProgress = typeof onProgress === "function" ? onProgress : null;
     this.chunkSize = Math.max(1, chunkSize);
     this.timeoutMs = timeoutMs;
@@ -257,7 +306,35 @@ export default class SpotifyMetadata {
     }
   }
 
+  // [#MEJORAS-15] Hashes de Pathfinder a probar, en orden: el
+  // configurado primero (si existe y es distinto del default),
+  // luego el default. Sin duplicados: un override igual al default
+  // es un solo intento.
+  #pathfinderHashes() {
+    const list = [];
+    if (this.#pathfinderHashOverride && this.#pathfinderHashOverride !== PATHFINDER_HASH) {
+      list.push(this.#pathfinderHashOverride);
+    }
+    list.push(PATHFINDER_HASH);
+    return list;
+  }
+
+  // [#MEJORAS-15] Lee el cuerpo de una respuesta como JSON o null
+  // (no-JSON, cuerpo vacío o método ausente). Nunca lanza salvo
+  // abort del caller: un cuerpo ilegible no es un fallo de hash,
+  // es un fallo HTTP genérico.
+  async #readJsonBody(res, signal) {
+    try {
+      const text = await res.text();
+      return JSON.parse(text);
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      return null;
+    }
+  }
+
   // Query persistida fetchPlaylistContents (api-partner). Ruta no
+
   // oficial: el hash rota de vez en cuando. Verificado en vivo
   // 2026-12-13: offset=100 devolvió 55 items, totalCount=155.
   // [#MEJORAS-9] Una página de Pathfinder (fetchPlaylistContents)
@@ -277,38 +354,75 @@ export default class SpotifyMetadata {
         return { ...cached, cached: true };
       }
     }
-    const hash = "21ea11a6ac75a5f3e01fd365d29c18e0a4a8b7dc09f89bbb5d73910190c6acaf";
-    const timeout = AbortSignal.timeout(20000);
-    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    const res = await this.#fetchFn("https://api-partner.spotify.com/pathfinder/v1/query", {
-      method: "POST",
-      signal: combined,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-        "app-platform": "WebPlayer",
-      },
-      body: JSON.stringify({
-        operationName: "fetchPlaylistContents",
-        variables: {
-          uri: `spotify:playlist:${playlistId}`,
-          offset,
-          limit: 100,
-          enableWatchFeedEntrypoint: true,
-          includeEpisodeContentRatingsV2: true,
+    // [#MEJORAS-15] Se prueban los hashes en orden (configurado
+    // primero, luego el default): si Spotify rotó el hash, el
+    // primero responde PersistedQueryNotFound y se prueba el
+    // siguiente sin tocar el disco-caché (la página solo se
+    // cachea cuando viene con contenido).
+    const hashes = this.#pathfinderHashes();
+    for (let i = 0; i < hashes.length; i++) {
+      const hash = hashes[i];
+      const isLast = i === hashes.length - 1;
+      const hashLabel = hashes.length > 1 && i === 0 ? "configurado" : "por defecto";
+      const timeout = AbortSignal.timeout(20000);
+      const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      const res = await this.#fetchFn("https://api-partner.spotify.com/pathfinder/v1/query", {
+        method: "POST",
+        signal: combined,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          "app-platform": "WebPlayer",
         },
-        extensions: { persistedQuery: { version: 1, sha256Hash: hash } },
-      }),
-    });
-    if (!res.ok) throw new Error(`Pathfinder HTTP ${res.status}`);
-    const data = await res.json();
-    const content = data?.data?.playlistV2?.content;
-    if (!content || !Array.isArray(content.items)) throw new Error("Pathfinder sin contenido");
-    const total = typeof content.totalCount === "number" ? content.totalCount : offset + content.items.length;
-    const page = { total, items: content.items, nextOffset: offset + content.items.length };
-    this.#diskCache?.set(pageKey, page, { ttlMs: this.volatileTtlMs });
-    this.#diskCache?.save?.();
-    return { ...page, cached: false };
+        body: JSON.stringify({
+          operationName: "fetchPlaylistContents",
+          variables: {
+            uri: `spotify:playlist:${playlistId}`,
+            offset,
+            limit: 100,
+            enableWatchFeedEntrypoint: true,
+            includeEpisodeContentRatingsV2: true,
+          },
+          extensions: { persistedQuery: { version: 1, sha256Hash: hash } },
+        }),
+      });
+      if (!res.ok) {
+        // Un 429/403 nunca es hash roto: se conserva su código
+        // exacto sin mirar el cuerpo (un 429 no trae este error).
+        if (res.status === 429 || res.status === 403) throw new Error(`Pathfinder HTTP ${res.status}`);
+        // Un 400 (u otro) puede traer PersistedQueryNotFound en el
+        // cuerpo: se lee para distinguirlo de un fallo genérico.
+        const data = await this.#readJsonBody(res, signal);
+        if (isPersistedQueryNotFound(data)) {
+          if (!isLast) {
+            this.logger.warn(`  ⚠️ El hash de Pathfinder ${hashLabel} ya no vale (PersistedQueryNotFound); se prueba el siguiente.`);
+            continue;
+          }
+          throw new AppError(PATHFINDER_HASH_INVALID_DETAIL, "METADATA_PATHFINDER_HASH_INVALID");
+        }
+        throw new Error(`Pathfinder HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      // Apollo responde PersistedQueryNotFound con HTTP 200 y data
+      // nula: sin este chequeo, el fallo caía en el genérico
+      // "Pathfinder sin contenido" y nadie sabía que el hash rotó.
+      if (isPersistedQueryNotFound(data)) {
+        if (!isLast) {
+          this.logger.warn(`  ⚠️ El hash de Pathfinder ${hashLabel} ya no vale (PersistedQueryNotFound); se prueba el siguiente.`);
+          continue;
+        }
+        throw new AppError(PATHFINDER_HASH_INVALID_DETAIL, "METADATA_PATHFINDER_HASH_INVALID");
+      }
+      const content = data?.data?.playlistV2?.content;
+      if (!content || !Array.isArray(content.items)) throw new Error("Pathfinder sin contenido");
+      const total = typeof content.totalCount === "number" ? content.totalCount : offset + content.items.length;
+      const page = { total, items: content.items, nextOffset: offset + content.items.length };
+      this.#diskCache?.set(pageKey, page, { ttlMs: this.volatileTtlMs });
+      this.#diskCache?.save?.();
+      return { ...page, cached: false };
+    }
+    // Inalcanzable: el bucle siempre devuelve o lanza en cada intento.
+    throw new Error("Pathfinder sin contenido");
   }
 
   async #pathfinderTrackIds(playlistId, token, ids, seen, signal, emitMeta, forceRefresh = false) {
@@ -552,15 +666,21 @@ export default class SpotifyMetadata {
       // o de un bail registrado en lastMetadataError (p. ej. el embed
       // sin token, en #embedTrackIds durante el propio fallback).
       // El error del fallback es el operativo (p. ej. el timeout de
-      // spotdl, que trae la pista de rate-limit). Solo un 429/403 de
-      // Pathfinder se conserva como código: es la señal de que el
-      // respaldo también se va a rate-limitar, y no un fallo de paso.
+      // spotdl, que trae la pista de rate-limit). Solo una causa raíz
+      // específica de Pathfinder se conserva como código: un 429/403
+      // (el respaldo también se va a rate-limitar) o un hash inválido
+      // [#MEJORAS-15] (la causa accionable: actualizar el hash; el
+      // timeout del fallback es solo la consecuencia).
       // Cualquier otra causa específica se conserva en el detalle
       // ("antes: ...") para que el reporte final no pierda el porqué.
       const primaryCause = primaryError ?? this.lastMetadataError ?? null;
-      const isRateLimit = primaryCause && (primaryCause.code === "METADATA_PATHFINDER_429" || primaryCause.code === "METADATA_PATHFINDER_403");
+      const isRootCause = primaryCause && (
+        primaryCause.code === "METADATA_PATHFINDER_429" ||
+        primaryCause.code === "METADATA_PATHFINDER_403" ||
+        primaryCause.code === "METADATA_PATHFINDER_HASH_INVALID"
+      );
       const cause = primaryCause && primaryCause.detail && primaryCause.detail !== fallbackError.detail
-        ? { code: isRateLimit ? primaryCause.code : fallbackError.code, detail: `${fallbackError.detail} (antes: ${primaryCause.detail})` }
+        ? { code: isRootCause ? primaryCause.code : fallbackError.code, detail: `${fallbackError.detail} (antes: ${primaryCause.detail})` }
         : fallbackError;
       this.lastMetadataError = cause;
       const structured = new AppError(

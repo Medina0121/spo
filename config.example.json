@@ -34,6 +34,7 @@
     "sync_metadata": false,
     "use_spotdl_download": false,
     "enrich_metadata_deezer": true,
+    "pathfinder_hash": "",
     "format": "opus",
     "bitrate": "disable",
     "metadata_cache_ttl_ms": 86400000,

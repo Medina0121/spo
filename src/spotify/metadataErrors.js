@@ -16,6 +16,7 @@ export const METADATA_ERROR_CODES = new Set([
   "METADATA_EMBED_FAILED",
   "METADATA_PATHFINDER_429",
   "METADATA_PATHFINDER_403",
+  "METADATA_PATHFINDER_HASH_INVALID",
   "METADATA_PATHFINDER_FAILED",
   "METADATA_PATHFINDER_TIMEOUT",
   "METADATA_SPOTDL_TIMEOUT",
@@ -45,6 +46,10 @@ const codeFromMessage = (message) => {
   const msg = firstLine(message);
   if (/Pathfinder HTTP 429/.test(msg)) return "METADATA_PATHFINDER_429";
   if (/Pathfinder HTTP 403/.test(msg)) return "METADATA_PATHFINDER_403";
+  // [#MEJORAS-15] Hash persistido rotado (PersistedQueryNotFound):
+  // después del 429/403 a propósito, para que un 429 nunca se
+  // confunda con hash inválido.
+  if (/PersistedQuery|hash persistido/i.test(msg)) return "METADATA_PATHFINDER_HASH_INVALID";
   if (/Pathfinder HTTP \d+/.test(msg)) return "METADATA_PATHFINDER_FAILED";
   if (/Pathfinder/.test(msg) && /(timeout|timed out|aborted|AbortError)/i.test(msg))
     return "METADATA_PATHFINDER_TIMEOUT";

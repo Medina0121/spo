@@ -103,6 +103,13 @@ const DEFAULTS = {
     // pistas a descargar con campos faltantes, match estricto y
     // caché en disco; si falla, los tags quedan como hoy.
     enrich_metadata_deezer: true,
+    // [#MEJORAS-15] Hash alternativo de la query persistida
+    // fetchPlaylistContents (Pathfinder). "" = sin alternativo:
+    // se usa el hash por defecto del código. Si Spotify rota el
+    // hash, el error METADATA_PATHFINDER_HASH_INVALID lo avisa y
+    // este valor (o SPO_PATHFINDER_HASH) permite seguir sin
+    // tocar código.
+    pathfinder_hash: "",
   },
   deezer: {
     enabled: false,
@@ -226,6 +233,8 @@ export class Config {
       if (!providers || providers.length === 0)
         this.#config.spotify.proxy.providers = ["qqmusic"];
     }
+    if (env.SPO_PATHFINDER_HASH)
+      this.#config.spotify.pathfinder_hash = env.SPO_PATHFINDER_HASH;
     if (env.LOG_LEVEL) this.#config.logging.level = env.LOG_LEVEL;
     if (env.CLAVE_ARL) this.#config.deezer.arl = env.CLAVE_ARL;
   }
@@ -267,6 +276,19 @@ export class Config {
       if (!isDisable && !isKbps) {
         errors.push(
           `spotify.bitrate inválido: ${bitrate} (usa "disable" o "NNNk", ej. "192k")`,
+        );
+      }
+    }
+
+    // [#MEJORAS-15] spotify.pathfinder_hash: vacío = sin alternativo.
+    // Si se escribe, debe ser un SHA-256 hex de 64 caracteres; un
+    // valor con otra forma nunca valdría y solo haría perder un
+    // intento por página antes de caer al hash por defecto.
+    const pfHash = this.#config.spotify.pathfinder_hash;
+    if (pfHash !== undefined && pfHash !== null && pfHash !== "") {
+      if (typeof pfHash !== "string" || !/^[0-9a-f]{64}$/i.test(pfHash.trim())) {
+        errors.push(
+          `spotify.pathfinder_hash inválido: debe ser un hash SHA-256 hex de 64 caracteres`,
         );
       }
     }
