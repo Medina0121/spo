@@ -31,6 +31,10 @@ import {
   validateLrc,
 } from "../utils/LyricsFetcher.js";
 import {
+  fingerprintFile,
+  fingerprintSimilarity,
+} from "../utils/audioFingerprint.js";
+import {
   AUDIO_EXT_RE,
   ensureDir,
   listAudioFiles,
@@ -127,7 +131,7 @@ const titleCoverageOf = (expectedTitle, actualTitle) => {
 // Clasifica una pista esperada contra el archivo encontrado (o su
 // ausencia), el probe ffprobe y el texto del .lrc. Función pura:
 // los tests la alimentan con fixtures sin tocar disco ni red.
-export const auditTrack = ({ track, file = null, probe = null, lrcText = null, plainLyrics = false, duplicates = [] }) => {
+export const auditTrack = ({ track, file = null, probe = null, lrcText = null, plainLyrics = false, duplicates = [], internal = false }) => {
   const meta = metaFromSpotifyTrack(track);
   const findings = [];
   if (!file) {
@@ -156,6 +160,21 @@ export const auditTrack = ({ track, file = null, probe = null, lrcText = null, p
       { title: stripParentheticalSegments(title), artist },
       meta,
     );
+    if (internal) {
+      // Sin referencia Spotify, lo esperado sale del propio archivo:
+      // un descalce tags/nombre es solo eso, un descalce. No se puede
+      // declarar otra canción, invitado no pedido ni mix en alta.
+      if (extra.length > 0 || titleCoverageOf(meta.title, title) < 0.7) {
+        findings.push(
+          finding(
+            "media",
+            "descalce-tags-nombre",
+            `descalce ${source}/nombre sin referencia Spotify: "${title}" vs "${meta.title}"`,
+          ),
+        );
+      }
+      continue;
+    }
     if (extra.length > 0) {
       findings.push(
         finding(
@@ -249,7 +268,7 @@ export const auditTrack = ({ track, file = null, probe = null, lrcText = null, p
     };
     const suspect = inspectExistingLrcVersion(lrcText, wanted);
     const check = validateLrc(lrcText, meta.duration ?? probe?.duration ?? null);
-    if (suspect && /invitado/.test(suspect)) {
+    if (suspect && /invitado/.test(suspect) && !internal) {
       findings.push(finding("alta", "lrc-otra-version", `.lrc sospechoso de otra versión: ${suspect}`));
     } else if (!check.ok) {
       findings.push(finding("media", "lrc-invalida", `.lrc inválido: ${check.reason}`));
@@ -284,7 +303,8 @@ export const probeAudioFile = (filePath, { spawnFn = spawn, timeoutMs = 15_000 }
         "-v", "error",
         "-show_entries", "stream=codec_type,codec_name,bit_rate",
         "-show_entries", "format=duration,size,bit_rate",
-        "-show_entries", "format_tags=title,artist,album,album_artist",
+        "-show_entries", "stream_tags=title,artist,album,album_artist,isrc",
+        "-show_entries", "format_tags=title,artist,album,album_artist,isrc",
         "-of", "json",
         filePath,
       ]);
@@ -324,9 +344,15 @@ export const probeAudioFile = (filePath, { spawnFn = spawn, timeoutMs = 15_000 }
         const bitrateBps = [info.format?.bit_rate, stream?.bit_rate]
           .map((b) => parseFloat(b))
           .find((b) => Number.isFinite(b) && b > 0);
-        const tagsRaw = info.format?.tags || {};
+        // En opus/ogg los tags viven en el stream; en mp3/m4a en el
+        // formato. Se fusionan con prioridad al stream, que es donde
+        // mutagen escribe al re-etiquetar la biblioteca opus.
         const tags = {};
-        for (const [k, v] of Object.entries(tagsRaw)) tags[k.toLowerCase()] = v;
+        for (const raw of [info.format?.tags, stream?.tags]) {
+          for (const [k, v] of Object.entries(raw || {})) {
+            if (v != null && String(v).trim() !== "") tags[k.toLowerCase()] = v;
+          }
+        }
         resolve({
           codec: stream?.codec_name ? String(stream.codec_name).toLowerCase() : null,
           bitrateKbps: bitrateBps ? Math.round(bitrateBps / 1000) : null,
@@ -336,6 +362,8 @@ export const probeAudioFile = (filePath, { spawnFn = spawn, timeoutMs = 15_000 }
             title: tags.title || null,
             artist: tags.artist || null,
             album: tags.album || null,
+            albumArtist: tags.album_artist || null,
+            isrc: tags.isrc ? String(tags.isrc).trim().toUpperCase() : null,
           },
         });
       } catch {
@@ -398,12 +426,259 @@ export const pickTrackFile = (track, relativeFiles) => {
   return { file: sorted[0], duplicates: sorted.slice(1) };
 };
 
+
+// Identidad de grabación (ítem 20 A1, report-only): clusters por
+// huella entre archivos y conflictos ISRC↔huella. La huella manda
+// para identidad de audio; un ISRC re-etiquetado puede mentir.
+// Comparar todos los pares con búsqueda de desplazamiento completa
+// sería O(n²·offset·frames): primero similitud alineada para todos,
+// desplazamiento completo solo si alineada ≥70, mismo ISRC, o un
+// índice de frames muestreados sugiere un corrimiento consistente
+// (intro desplazada). Ningún hallazgo de aquí entra a --fix.
+export const analyzeIdentity = (records) => {
+  const usable = records.filter((r) => r.fingerprint?.length);
+  const findingsByFile = new Map();
+  const addFinding = (file, f) => {
+    if (!findingsByFile.has(file)) findingsByFile.set(file, []);
+    findingsByFile.get(file).push(f);
+  };
+  // Candidatos a desplazamiento: frames exactos muestreados cada 32.
+  const sampled = new Map();
+  usable.forEach((record, idx) => {
+    for (let pos = 0; pos < record.fingerprint.length; pos += 32) {
+      const value = record.fingerprint[pos];
+      if (!sampled.has(value)) sampled.set(value, []);
+      sampled.get(value).push({ idx, pos });
+    }
+  });
+  const offsetCandidates = new Set();
+  for (const hits of sampled.values()) {
+    if (hits.length > 12) continue; // frame genérico, no discrimina
+    for (let i = 0; i < hits.length; i++) {
+      for (let j = i + 1; j < hits.length; j++) {
+        if (hits[i].idx === hits[j].idx) continue;
+        const delta = hits[i].pos - hits[j].pos;
+        if (Math.abs(delta) > 80) continue;
+        const [lo, hi] = hits[i].idx < hits[j].idx
+          ? [hits[i].idx, hits[j].idx]
+          : [hits[j].idx, hits[i].idx];
+        offsetCandidates.add(`${lo}:${hi}`);
+      }
+    }
+  }
+  const parent = usable.map((_, i) => i);
+  const findRoot = (x) => (parent[x] === x ? x : (parent[x] = findRoot(parent[x])));
+  const pairs = [];
+  for (let i = 0; i < usable.length; i++) {
+    for (let j = i + 1; j < usable.length; j++) {
+      const a = usable[i];
+      const b = usable[j];
+      const sameIsrc = Boolean(a.isrc && b.isrc && a.isrc === b.isrc);
+      let result = fingerprintSimilarity(a.fingerprint, b.fingerprint, { offsets: [0] });
+      if (
+        sameIsrc ||
+        offsetCandidates.has(`${i}:${j}`) ||
+        (result && result.similarity >= 70)
+      ) {
+        result = fingerprintSimilarity(a.fingerprint, b.fingerprint) ?? result;
+      }
+      if (!result) continue;
+      if (result.similarity >= 90) {
+        parent[findRoot(i)] = findRoot(j);
+        pairs.push({ i, j, ...result });
+      } else if (sameIsrc && result.similarity < 70) {
+        pairs.push({ i, j, ...result, isrcConflict: true });
+      }
+    }
+  }
+  const clustersByRoot = new Map();
+  usable.forEach((record, idx) => {
+    const root = findRoot(idx);
+    if (!clustersByRoot.has(root)) clustersByRoot.set(root, []);
+    clustersByRoot.get(root).push(idx);
+  });
+  const similarityByPair = new Map(
+    pairs
+      .filter((pair) => !pair.isrcConflict)
+      .map((pair) => [`${pair.i}:${pair.j}`, pair.similarity]),
+  );
+  const similarityOf = (a, b) =>
+    similarityByPair.get(a < b ? `${a}:${b}` : `${b}:${a}`) ?? null;
+  const duplicateMembers = [...clustersByRoot.values()].filter(
+    (members) => members.length > 1,
+  );
+  const duplicateClusters = duplicateMembers.map((members) =>
+    members.map((idx) => usable[idx].file),
+  );
+  const duplicateClusterSimilarities = duplicateMembers.map((members) =>
+    members.flatMap((a, pos) =>
+      members.slice(pos + 1).map((b) => ({
+        files: [usable[a].file, usable[b].file],
+        similarity: similarityOf(a, b),
+      })),
+    ),
+  );
+  for (const members of clustersByRoot.values()) {
+    if (members.length < 2) continue;
+    const isrcs = [...new Set(members.map((idx) => usable[idx].isrc).filter(Boolean))];
+    for (const idx of members) {
+      const others = members
+        .filter((other) => other !== idx)
+        .map((other) => {
+          const similarity = similarityOf(idx, other);
+          return similarity == null
+            ? usable[other].file
+            : `${usable[other].file} (${similarity}%)`;
+        });
+      addFinding(
+        usable[idx].file,
+        finding(
+          "baja",
+          "duplicado-huella",
+          `misma grabación por huella que: ${others.join(", ")}`,
+        ),
+      );
+      if (isrcs.length > 1) {
+        addFinding(
+          usable[idx].file,
+          finding(
+            "media",
+            "isrc-conflicto",
+            `misma grabación por huella pero ISRC distintos en el cluster: ${isrcs.join(", ")}`,
+          ),
+        );
+      }
+    }
+  }
+  let isrcConflicts = 0;
+  for (const pair of pairs) {
+    if (!pair.isrcConflict) continue;
+    isrcConflicts++;
+    for (const idx of [pair.i, pair.j]) {
+      const other = usable[idx === pair.i ? pair.j : pair.i];
+      addFinding(
+        usable[idx].file,
+        finding(
+          "media",
+          "isrc-conflicto",
+          `mismo ISRC ${usable[idx].isrc} que ${other.file} pero huella distinta (${pair.similarity}%)`,
+        ),
+      );
+    }
+  }
+  const withIsrc = records.filter((r) => r.isrc).length;
+  return {
+    findingsByFile,
+    summary: {
+      files: records.length,
+      fingerprinted: usable.length,
+      fingerprintSkipped: records.length - usable.length,
+      duplicateClusters: duplicateClusters.length,
+      duplicateFiles: duplicateClusters.reduce((n, c) => n + c.length, 0),
+      isrcConflicts,
+      isrc: {
+        withIsrc,
+        total: records.length,
+        percent: records.length
+          ? Math.round((1000 * withIsrc) / records.length) / 10
+          : null,
+      },
+    },
+    duplicateClusters,
+    duplicateClusterSimilarities,
+  };
+};
+
+// Huellas de toda la biblioteca con caché por ruta+mtime+tamaño.
+// Si fpcalc no existe se detecta en el primer archivo y no se
+// insiste con el resto: aviso info y la auditoría sigue como hoy.
+export const fingerprintLibrary = async ({
+  musicDir,
+  relativeFiles,
+  probeByFile = new Map(),
+  fingerprintCache = null,
+  fingerprintFileFn = fingerprintFile,
+  concurrency = 4,
+}) => {
+  const records = [];
+  let unavailableReason = null;
+  const loadOne = async (file) => {
+    const full = path.join(musicDir, file);
+    let stat = null;
+    try {
+      stat = fs.statSync(full);
+    } catch {
+      return { file, isrc: probeByFile.get(file)?.tags?.isrc ?? null, fingerprint: null };
+    }
+    const cacheKey = `fingerprint::${file}::${Math.round(stat.mtimeMs)}::${stat.size}`;
+    const cached = fingerprintCache?.get(cacheKey);
+    if (cached?.fingerprint?.length) {
+      return {
+        file,
+        isrc: probeByFile.get(file)?.tags?.isrc ?? null,
+        duration: cached.duration ?? null,
+        fingerprint: cached.fingerprint,
+        fromCache: true,
+      };
+    }
+    if (unavailableReason) {
+      return { file, isrc: probeByFile.get(file)?.tags?.isrc ?? null, fingerprint: null };
+    }
+    const result = await fingerprintFileFn(full);
+    if (result?.skipped || !result?.fingerprint?.length) {
+      if (result?.unavailable) unavailableReason = result.reason;
+      return {
+        file,
+        isrc: probeByFile.get(file)?.tags?.isrc ?? null,
+        fingerprint: null,
+        skippedReason: result?.reason ?? "sin huella",
+      };
+    }
+    fingerprintCache?.set(cacheKey, {
+      duration: result.duration ?? null,
+      fingerprint: result.fingerprint,
+    });
+    return {
+      file,
+      isrc: probeByFile.get(file)?.tags?.isrc ?? null,
+      duration: result.duration ?? null,
+      fingerprint: result.fingerprint,
+    };
+  };
+  if (relativeFiles.length > 0) {
+    records.push(await loadOne(relativeFiles[0]));
+    const rest = await mapBounded(
+      relativeFiles.slice(1),
+      Math.max(1, Math.min(concurrency, 4)),
+      loadOne,
+    );
+    records.push(...rest);
+  }
+  fingerprintCache?.save?.();
+  return { records, unavailableReason };
+};
+
+const attachIdentity = (entries, identity, unavailableReason) => {
+  for (const entry of entries) {
+    if (!entry.file) continue;
+    const extra = identity.findingsByFile.get(entry.file) || [];
+    entry.findings.push(...extra);
+    if (unavailableReason) {
+      entry.findings.push(
+        finding("info", "sin-fpcalc", `${unavailableReason}: sin verificación por huella`),
+      );
+    }
+  }
+};
+
 // Auditoría contra metadata esperada de Spotify (playlist/track).
 export const auditExpectedTracks = async ({
   tracks,
   musicDir,
   probeFile = probeAudioFile,
   concurrency = 2,
+  fingerprintCache = null,
+  fingerprintFileFn = fingerprintFile,
 }) => {
   const relativeFiles = fs.existsSync(musicDir) ? listAudioFiles(musicDir) : [];
   // Dos pasadas: primero el archivo principal de cada pista. Un
@@ -423,7 +698,29 @@ export const auditExpectedTracks = async ({
     const { lrcText, plainLyrics } = readSiblingLyrics(full);
     return auditTrack({ track, file, probe, lrcText, plainLyrics, duplicates });
   });
-  return buildReport({ mode: "spotify", musicDir, entries, relativeFiles });
+  // Identidad sobre TODA la biblioteca, no solo la playlist: los
+  // duplicados viven entre carpetas y la cobertura ISRC es de la
+  // biblioteca. Con caché, las corridas siguientes casi no cuestan.
+  const probeByFile = new Map(
+    entries.filter((e) => e.file).map((e) => [e.file, e.probe]),
+  );
+  const unprobed = relativeFiles.filter((f) => !probeByFile.has(f));
+  const extraProbes = await mapBounded(unprobed, concurrency, async (file) => ({
+    file,
+    probe: await probeFile(path.join(musicDir, file)),
+  }));
+  for (const { file, probe } of extraProbes) probeByFile.set(file, probe);
+  const { records, unavailableReason } = await fingerprintLibrary({
+    musicDir,
+    relativeFiles,
+    probeByFile,
+    fingerprintCache,
+    fingerprintFileFn,
+    concurrency,
+  });
+  const identity = analyzeIdentity(records);
+  attachIdentity(entries, identity, unavailableReason);
+  return buildReport({ mode: "spotify", musicDir, entries, relativeFiles, identity });
 };
 
 // Auditoría interna de toda la carpeta sin URLs: lo esperado sale
@@ -434,6 +731,8 @@ export const auditWholeLibrary = async ({
   musicDir,
   probeFile = probeAudioFile,
   concurrency = 2,
+  fingerprintCache = null,
+  fingerprintFileFn = fingerprintFile,
 }) => {
   const relativeFiles = fs.existsSync(musicDir) ? listAudioFiles(musicDir) : [];
   const entries = await mapBounded(relativeFiles, concurrency, async (file) => {
@@ -450,12 +749,23 @@ export const auditWholeLibrary = async ({
       list_name: path.dirname(file) === "." ? null : path.dirname(file),
     };
     const { lrcText, plainLyrics } = readSiblingLyrics(full);
-    return auditTrack({ track, file, probe, lrcText, plainLyrics });
+    return auditTrack({ track, file, probe, lrcText, plainLyrics, internal: true });
   });
-  return buildReport({ mode: "biblioteca", musicDir, entries, relativeFiles });
+  const probeByFile = new Map(entries.map((e) => [e.file, e.probe]));
+  const { records, unavailableReason } = await fingerprintLibrary({
+    musicDir,
+    relativeFiles,
+    probeByFile,
+    fingerprintCache,
+    fingerprintFileFn,
+    concurrency,
+  });
+  const identity = analyzeIdentity(records);
+  attachIdentity(entries, identity, unavailableReason);
+  return buildReport({ mode: "biblioteca", musicDir, entries, relativeFiles, identity });
 };
 
-export const buildReport = ({ mode, musicDir, entries, relativeFiles }) => {
+export const buildReport = ({ mode, musicDir, entries, relativeFiles, identity = null }) => {
   const bySeverity = { alta: 0, media: 0, baja: 0, info: 0 };
   const byCode = {};
   let ok = 0;
@@ -479,7 +789,10 @@ export const buildReport = ({ mode, musicDir, entries, relativeFiles }) => {
       audioFilesInLibrary: relativeFiles.length,
       bySeverity,
       byCode,
+      identity: identity?.summary ?? null,
     },
+    duplicateClusters: identity?.duplicateClusters ?? [],
+    duplicateClusterSimilarities: identity?.duplicateClusterSimilarities ?? [],
     tracks: entries.map((entry) => ({
       name: displayNameOf(entry.track),
       collection: entry.track.list_name || null,
@@ -491,6 +804,7 @@ export const buildReport = ({ mode, musicDir, entries, relativeFiles }) => {
             bitrateKbps: entry.probe.bitrateKbps ?? null,
             duration: entry.probe.duration ?? null,
             skipped: Boolean(entry.probe.skipped),
+            isrc: entry.probe.tags?.isrc ?? null,
           }
         : null,
       severity: worstSeverity(entry.findings),
@@ -511,6 +825,16 @@ export const formatAuditReport = (report) => {
         ? ` · ${Object.entries(s.byCode).map(([c, n]) => `${c}=${n}`).join(", ")}`
         : ""),
   );
+  if (s.identity) {
+    const id = s.identity;
+    lines.push(
+      `   Identidad: huella en ${id.fingerprinted}/${id.files} archivo(s), ` +
+        `${id.duplicateClusters} cluster(es) duplicado(s) por huella, ` +
+        `ISRC en ${id.isrc.withIsrc}/${id.isrc.total}` +
+        (id.isrc.percent != null ? ` (${id.isrc.percent}%)` : "") +
+        ". Solo reporte: la huella no entra a --fix.",
+    );
+  }
   for (const t of report.tracks) {
     const real = t.findings.filter((f) => f.severity !== "info");
     if (real.length === 0) continue;
@@ -519,7 +843,7 @@ export const formatAuditReport = (report) => {
   }
   if (s.withFindings === 0) lines.push("  ✔ Nada sospechoso según las reglas actuales.");
   lines.push(
-    "  Nota: nombre/tags re-etiquetados desde Spotify pueden esconder otra grabación con misma duración; eso no se detecta sin escuchar el audio.",
+    "  Nota: la huella compara archivos entre sí; sin referencia de Spotify no prueba por sí sola que sea la versión pedida.",
   );
   return lines.join("\n");
 };

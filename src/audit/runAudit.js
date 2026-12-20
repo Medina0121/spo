@@ -130,6 +130,17 @@ export const runAudit = async (
   const musicDir = config.get("paths.music");
   const logDir = config.get("paths.log");
   const concurrency = Math.min(config.get("concurrency", 2) || 2, 4);
+  // Caché de huellas junto a los demás cachés (paths.cache cae a
+  // paths.log en el CLI). Clave ruta+mtime+tamaño: sin TTL corto,
+  // la propia clave invalida si el archivo cambia.
+  const fingerprintCache =
+    deps.fingerprintCache ??
+    new PersistentCache({
+      filePath: path.join(config.get("paths.cache") || logDir, "fingerprint-cache.json"),
+      logger,
+      ttlMs: 365 * 24 * 3600 * 1000,
+      maxEntries: 5000,
+    });
   let report;
   if (inputs.length === 0) {
     if (fix) {
@@ -142,6 +153,8 @@ export const runAudit = async (
       musicDir,
       concurrency,
       probeFile: deps.probeFile,
+      fingerprintCache,
+      fingerprintFileFn: deps.fingerprintFileFn,
     });
   } else {
     const { tracks, errors, metadata } = await fetchExpectedTracks({
@@ -159,6 +172,8 @@ export const runAudit = async (
       musicDir,
       concurrency,
       probeFile: deps.probeFile,
+      fingerprintCache,
+      fingerprintFileFn: deps.fingerprintFileFn,
     });
     report.metadataErrors = errors;
     report._metadata = metadata;

@@ -145,7 +145,7 @@ El servidor corre en dos sitios: en el Debian (remoto, la app baja los archivos 
 
 Toon las propuso como ideas para incorporar a la lista. Ninguna está implementada; cada una trae su "lo complicado" tal como él lo planteó.
 
-- [ ] **20) Verificación por huella de audio, no por título**
+- [~] **20) Verificación por huella de audio, no por título** — A1 hecho en rama `mejoras/huella-identidad-20` (20 dic 2026), report-only: huella en auditoría, duplicados entre carpetas, conflicto ISRC↔huella y cobertura ISRC; falta probar en Termux y la parte de referencia/reutilización al descargar.
   - Hoy el scoring decide por título, artista, duración y autoridad del canal: todo texto. Con Chromaprint (AcoustID, gratis y open source, herramienta `fpcalc`) se genera una huella acústica de lo descargado.
   - Archivos: `src/utils/audioFingerprint.js` (nuevo), `src/spotify/SpotifyDownloader.js` y/o scoring, `src/audit/libraryAudit.js`.
   - Criterio: dos archivos con nombres distintos pero misma grabación se detectan como duplicados; un archivo con el nombre correcto que en realidad es otra versión se detecta aunque dure casi lo mismo; en `--audit` los duplicados se encuentran por huella, no por nombre; la huella de una pista bien descargada queda guardada como referencia para futuras auditorías.
