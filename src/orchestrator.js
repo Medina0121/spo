@@ -176,7 +176,15 @@ const metaFromTrack = (track) => {
 const targetRelDirOf = (track, destination) =>
   path.relative(destination, collectionFolder(destination, track.list_name)) || ".";
 
-const trackFileInDestination = (track, relativeFiles, destination) => {
+// [#MEJORAS-23] Clave estable de pista para el vigía y el filtro
+// onlySongIds: song_id de Spotify, o artista::título si la ruta de
+// metadata no lo trae. Una sola definición para que estado,
+// filtro y reporte hablen de la misma pista.
+export const trackKeyOf = (track) =>
+  track.song_id ||
+  `${(track.artist || (track.artists || []).join(",")).toLowerCase()}::${(track.name || track.title || "").toLowerCase()}`;
+
+export const trackFileInDestination = (track, relativeFiles, destination) => {
   const relDir = targetRelDirOf(track, destination);
   return (
     relativeFiles.find(
@@ -361,14 +369,16 @@ export function trackDisplayName(track) {
 // ─────────────────────────────────────────────
 async function downloadPhase(
   inputs,
-  { downloader, metadata, refreshMetadata, destination, concurrency, onProgress, signal, config, reuseTracks = null },
+  { downloader, metadata, refreshMetadata, destination, concurrency, onProgress, signal, config, reuseTracks = null, onlySongIds = null },
 ) {
   const emit = createProgressEmitter(onProgress);
   // [#NEW-SPOTDL-SKIP] Leemos el flag una sola vez por run. Si está en
   // false, saltamos por completo la invocación a spotdl download y
   // devolvemos stats vacíos. La fase 4 (fallback por búsqueda) verá
   // TODAS las pistas como "faltantes" y las resolverá vía yt-dlp.
-  const useSpotdl = config.get("spotify.use_spotdl_download", false);
+  // Con onlySongIds, spotdl download bajaría la playlist entera
+  // por source: se fuerza la vía por búsqueda pista a pista.
+  const useSpotdl = !onlySongIds && config.get("spotify.use_spotdl_download", false);
 
   // [#FIX-URLS] `inputs` ya son SpotifyUrl validados en run()
   // (las inválidas se listaron y se ignoraron). La fuente es la URL
@@ -453,6 +463,14 @@ async function downloadPhase(
             t.list_name = collectionName;
           }
         }
+      }
+      // [#MEJORAS-23] Vigía: solo las pistas pedidas entran al
+      // pipeline (nuevas/faltantes/reintentos). El nombre de
+      // colección ya se resolvió con la lista completa, así la
+      // carpeta destino es la de la playlist. Sin esto, cada
+      // reconciliación reprocesaría letras/quality de todo.
+      if (onlySongIds) {
+        metadataTracks = metadataTracks.filter((t) => onlySongIds.has(trackKeyOf(t)));
       }
       const runDestination = collectionFolder(destination, collectionName);
       if (runDestination !== destination) ensureDir(runDestination);
@@ -1703,7 +1721,7 @@ function checkMutagen(pythonExecutable) {
 // las fases.
 export async function run(
   inputs,
-  { config: configOverride, onProgress, signal, deps, refreshMetadata = false, forceLyricsFiles = [] } = {},
+  { config: configOverride, onProgress, signal, deps, refreshMetadata = false, forceLyricsFiles = [], onlySongIds = null } = {},
 ) {
   const ctx = await buildPipeline(inputs, {
     config: configOverride,
@@ -1712,11 +1730,13 @@ export async function run(
     deps,
     refreshMetadata,
     forceLyricsFiles,
+    onlySongIds,
   });
   let exitCode = 1;
+  let summary = null;
   try {
     const outcome = await executePhases(ctx);
-    exitCode = finalize(ctx, outcome);
+    ({ exitCode, summary } = finalize(ctx, outcome));
   } catch (err) {
     // [#FASE4-A8] Reporte parcial aunque el run lance: el runner web
     // reconcilia contra last-run.json y sin reporte no sabe qué pasó.
@@ -1742,7 +1762,7 @@ export async function run(
   } finally {
     ctx.persistStateStores();
   }
-  return { exitCode };
+  return { exitCode, summary };
 }
 
 // [#FASE5-A8] Pipeline de un run: wiring y validaciones previas a
@@ -1752,7 +1772,7 @@ export async function run(
 // (sin red ni procesos externos).
 async function buildPipeline(
   inputs,
-  { config: configOverride, onProgress, signal, deps = {}, refreshMetadata = false, forceLyricsFiles = [] },
+  { config: configOverride, onProgress, signal, deps = {}, refreshMetadata = false, forceLyricsFiles = [], onlySongIds = null },
 ) {
   // [#FASE5-C5] La config se crea aquí (o se inyecta): nunca más un
   // global mutable. getConfig() es singleton de solo lectura, así que
@@ -2065,6 +2085,7 @@ async function buildPipeline(
     useSpotdlDownload,
     refreshMetadata,
     forceLyricsFiles,
+    onlySongIds,
     mutagenAvailable,
     processFactory,
     metadata,
@@ -2124,6 +2145,7 @@ async function executePhases(ctx) {
     fingerprintFileFn,
     copyFileFn,
     reusedTracks,
+    onlySongIds,
   } = ctx;
 
   // [#PASO3-CALIDAD] Foto inicial: lo nuevo en disco al final es lo
@@ -2141,6 +2163,7 @@ async function executePhases(ctx) {
     onProgress: emit,
     signal,
     config,
+    onlySongIds,
     reuseTracks: reuseEnabled
       ? (tracks, emitFn) =>
           reuseTracksPhase(tracks, {
@@ -2348,6 +2371,7 @@ async function executePhases(ctx) {
     qualityReport = await buildQualityReport({
       musicDir: destination,
       runFiles,
+      reusedFiles: reusedTracks.map((t) => t.file),
       libraryFiles: finalAudioFiles,
       ...(ctx.probeFile ? { probeFile: ctx.probeFile } : {}),
       enriched: enrichedStats,
@@ -2655,6 +2679,8 @@ function finalize(ctx, outcome) {
             ffprobeAvailable: qualityReport.ffprobeAvailable,
             run: {
               tracks: qualityReport.run.tracks,
+              downloaded: qualityReport.run.downloaded ?? qualityReport.run.tracks,
+              reused: qualityReport.run.reused ?? 0,
               measured: qualityReport.run.measured,
               averageKbps: qualityReport.run.averageKbps,
               medianKbps: qualityReport.run.medianKbps,
@@ -2692,6 +2718,8 @@ function finalize(ctx, outcome) {
     // "kept-youtube-thumbnail" o "none".
     coverByFile: Object.fromEntries(coverMap),
     missingTracks: finalMissingTracks.map((t) => ({
+      key: trackKeyOf(t),
+      song_id: t.song_id ?? null,
       name: t.name,
       artists: t.artists,
       // [#FASE4-M7] Motivo del último intento (búsqueda); null si la
@@ -2719,5 +2747,22 @@ function finalize(ctx, outcome) {
     logger.info("✔ Todas las pistas tienen archivo.");
     emit({ type: "line", text: "✔ Todas las pistas tienen archivo.", level: "info" });
   }
-  return exitCode;
+  // [#MEJORAS-23] Resumen por pista para el vigía (backoff por
+  // song_id) sin obligarlo a releer last-run.json.
+  return {
+    exitCode,
+    summary: {
+      totalPistas,
+      totalOk,
+      totalFail,
+      reused: reusedTracks.length,
+      reusedTracks,
+      missingTracks: finalMissingTracks.map((t) => ({
+        key: trackKeyOf(t),
+        song_id: t.song_id ?? null,
+        name: t.name,
+        reason: notFoundReasons.get(trackDisplayName(t)) ?? null,
+      })),
+    },
+  };
 }

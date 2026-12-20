@@ -97,6 +97,10 @@ export const summarizeQuality = (tracks, lyricsMissingReasons = null) => {
 export const buildQualityReport = async ({
   musicDir,
   runFiles = [],
+  // [#MEJORAS-23] Archivos reutilizados de otra carpeta (A2): son
+  // nuevos en destino pero NO descargados en esta corrida; el
+  // reporte los separa para no contarlos como descarga.
+  reusedFiles = [],
   libraryFiles = [],
   probeFile = probeAudioFile,
   concurrency = 4,
@@ -141,6 +145,8 @@ export const buildQualityReport = async ({
     ffprobeAvailable: all.some((t) => !t.ffprobeSkipped),
     run: {
       ...summarizeQuality(runTracks, lyricsMissingReasons),
+      downloaded: runTracks.filter((t) => !new Set(reusedFiles).has(t.file)).length,
+      reused: runTracks.filter((t) => new Set(reusedFiles).has(t.file)).length,
       enriched: enriched
         ? {
             pending: enriched.pending ?? 0,
@@ -182,15 +188,18 @@ export const formatQualityReport = (report) => {
       "⚠️ ffprobe no disponible: sin bitrate/códec medidos en esta corrida.",
     );
   }
+  const downloadedCount = run.downloaded ?? run.tracks;
+  const reusedCount = run.reused ?? 0;
+  const reusedSuffix = reusedCount > 0 ? ` · reutilizadas: ${reusedCount}` : "";
   if (run.tracks === 0) {
     lines.push("Descargadas en esta corrida: 0 (nada nuevo que medir).");
   } else if (run.measured === 0) {
     lines.push(
-      `Descargadas en esta corrida: ${run.tracks}, ninguna medida (sin ffprobe).`,
+      `Descargadas en esta corrida: ${downloadedCount}${reusedSuffix}, ninguna medida (sin ffprobe).`,
     );
   } else {
     lines.push(
-      `Descargadas en esta corrida: ${run.tracks} (${run.measured} medidas) · ` +
+      `Descargadas en esta corrida: ${downloadedCount}${reusedSuffix} (${run.measured} medidas) · ` +
         `promedio ${run.averageKbps} kbps · mediana ${run.medianKbps} kbps`,
     );
     lines.push(`  Bitrate (kbps): ${distributionLine(run)}`);

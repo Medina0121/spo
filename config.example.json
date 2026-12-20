@@ -49,6 +49,9 @@
   "library": {
     "reuse_local": true
   },
+  "watch": {
+    "playlists": []
+  },
   "deezer": {
     "enabled": false,
     "quality": 3

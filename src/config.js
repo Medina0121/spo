@@ -117,6 +117,10 @@ const DEFAULTS = {
   // local; el runner del servidor lo fuerza a false en cada job
   // (nunca reutilizar entre jobs/usuarios ni registrar rutas de job).
   library: { reuse_local: true },
+  // [#MEJORAS-23] Vigía v1: playlists seguidas para reconciliar
+  // con --watch sin pasar URLs (cron/systemd/Termux). Vacío =
+  // solo URLs por CLI.
+  watch: { playlists: [] },
   deezer: {
     enabled: false,
     arl: "",
@@ -253,7 +257,7 @@ export class Config {
   }
 
   #validate() {
-    for (const key of ["spotify", "paths", "logging", "deezer", "server", "library"]) {
+    for (const key of ["spotify", "paths", "logging", "deezer", "server", "library", "watch"]) {
       if (!this.#config[key]) {
         throw new AppError(`Falta la sección "${key}"`, "INVALID_CONFIG");
       }
@@ -358,6 +362,14 @@ export class Config {
     checkKeys(this.#rawUser.logging, Object.keys(DEFAULTS.logging), "logging.");
     checkKeys(this.#rawUser.server, Object.keys(DEFAULTS.server), "server.");
     checkKeys(this.#rawUser.library, Object.keys(DEFAULTS.library), "library.");
+    checkKeys(this.#rawUser.watch, Object.keys(DEFAULTS.watch), "watch.");
+    if (
+      this.#rawUser.watch?.playlists !== undefined &&
+      (!Array.isArray(this.#rawUser.watch.playlists) ||
+        this.#rawUser.watch.playlists.some((u) => typeof u !== "string"))
+    ) {
+      errors.push("watch.playlists debe ser un array de URLs (strings)");
+    }
     if (
       this.#rawUser.library?.reuse_local !== undefined &&
       typeof this.#rawUser.library.reuse_local !== "boolean"

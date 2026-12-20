@@ -43,6 +43,7 @@ export const parseCliArgs = (args) => {
   const fixQuality = flags.has("--fix-quality");
   return {
     audit: flags.has("--audit"),
+    watch: flags.has("--watch"),
     // Las banderas selectivas implican --fix: nombrar la categoría
     // ya es la orden explícita de corregirla.
     fix: flags.has("--fix") || fixDurations || fixDurationsAll || fixLyrics || fixQuality,
@@ -53,7 +54,7 @@ export const parseCliArgs = (args) => {
     refreshMetadata: flags.has("--refresh"),
     inputs: args.filter((a) => !a.startsWith("--")),
     unknownFlags: [...flags].filter(
-      (f) => !["--audit", "--refresh", ...FIX_FLAGS].includes(f),
+      (f) => !["--audit", "--watch", "--refresh", ...FIX_FLAGS].includes(f),
     ),
   };
 };
