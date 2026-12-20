@@ -1,8 +1,7 @@
 // src/orchestrator.js
 import path from "node:path";
 import fs from "node:fs";
-// [#MEJORA-3] importamos spawnSync para reemplazar execSync sin timeout.
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 
 import { checkProxyHealth } from "./utils/proxyHealth.js";
 import { getConfig } from "./config.js";
@@ -318,25 +317,52 @@ const DOWNLOAD_TASK_TIMEOUT_MS = 45 * 60_000;
 // que el peor caso por pista es el techo, no techo + intento.
 const SEARCH_FALLBACK_TIMEOUT_MS = 50 * 60_000;
 
-// [#MEJORA-3] Antes usaba execSync (sin timeout) → si python estaba
-// corrupto o "python -m spotdl --version" se colgaba, bloqueaba el event
-// loop entero. Ahora spawnSync con timeout duro de 10s y mensaje claro.
-//
-// [#NEW-SPOTDL-SKIP] Seguimos necesitando spotdl aunque saltemos la fase
-// de download: SpotifyMetadata usa `spotdl save` y syncMetadataPhase usa
-// `spotdl meta`. Si en el futuro se independiza la metadata, revisar esto.
-function ensureSpotdl(pythonExecutable) {
-  const result = spawnSync(pythonExecutable, ["-m", "spotdl", "--version"], {
-    stdio: "pipe",
-    timeout: 10_000,
+// Probe de arranque de spotdl. Async a propósito: la versión
+// spawnSync bloqueaba el event loop del servidor entero mientras
+// Python importaba spotdl. En el Debian de Arturo importar tarda
+// ~9 s en caliente y >10 s en frío (HDD viejo), así que el timeout
+// duro de 10 s mataba jobs sanos: ahora es configurable
+// (spotify.spotdl_probe_timeout_ms, default 30 s) y el éxito se
+// cachea por proceso y ejecutable; el fallo no se cachea y el
+// siguiente job reintenta.
+const spotdlProbeOk = new Set();
+export const __resetSpotdlProbeCacheForTests = () => spotdlProbeOk.clear();
+export const ensureSpotdl = async (
+  pythonExecutable,
+  { timeoutMs = 30_000, spawnFn = spawn } = {},
+) => {
+  if (spotdlProbeOk.has(pythonExecutable)) return;
+  const result = await new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnFn(pythonExecutable, ["-m", "spotdl", "--version"], { stdio: "pipe" });
+    } catch (error) {
+      resolve({ error });
+      return;
+    }
+    let settled = false;
+    const done = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch { /* ya murió */ }
+      done({ error: Object.assign(new Error("probe timeout"), { code: "ETIMEDOUT" }) });
+    }, timeoutMs);
+    child.on("error", (error) => done({ error }));
+    child.on("close", (status) => done({ status }));
+    child.stdout?.resume();
+    child.stderr?.resume();
   });
-
-  const ok = !result.error && result.status === 0;
-  if (ok) return;
-
+  if (!result.error && result.status === 0) {
+    spotdlProbeOk.add(pythonExecutable);
+    return;
+  }
   if (result.error?.code === "ETIMEDOUT") {
     throw new AppError(
-      "spotdl tardó más de 10s en responder. Revisa tu instalación de Python.",
+      `spotdl tardó más de ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)}s` : `${timeoutMs}ms`} en responder. Revisa tu instalación de Python.`,
       "SPOTDL_TIMEOUT",
     );
   }
@@ -344,7 +370,7 @@ function ensureSpotdl(pythonExecutable) {
     "SpotDL no está instalado o no responde. Instálalo con: pip install spotdl",
     "SPOTDL_NOT_FOUND",
   );
-}
+};
 
 // El health-check TCP del proxy vive en src/utils/proxyHealth.js
 // (lo comparte el servidor web, que lo usa al arrancar cada job).
@@ -1969,7 +1995,11 @@ async function buildPipeline(
   );
   // [#FASE5-A8] En tests con deps inyectados no hay spotdl real:
   // se saltan los chequeos de dependencias externas.
-  if (!deps.skipDependencyChecks) ensureSpotdl(pythonExecutable);
+  if (!deps.skipDependencyChecks) {
+    await ensureSpotdl(pythonExecutable, {
+      timeoutMs: config.get("spotify.spotdl_probe_timeout_ms", 30_000),
+    });
+  }
 
   const mutagenAvailable = deps.skipDependencyChecks
     ? true

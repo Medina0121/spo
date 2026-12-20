@@ -72,15 +72,20 @@ const emitMetadata = (cb, event) => {
 //   JSON inválido: el caller decide; nunca lanza).
 // - extractEmbedTrackIds: IDs únicos de pista del HTML (los que el
 //   embed trae en la lista), en orden de aparición.
-const parseEmbedEntity = (html) => {
+const parseEmbedPage = (html) => {
   const raw = html.match(/<script id="__NEXT_DATA__"[^>]*>(.*?)<\/script>/s)?.[1];
-  if (!raw) return null;
+  if (!raw) return { entity: null, status: null };
   try {
-    return JSON.parse(raw)?.props?.pageProps?.state?.data?.entity ?? null;
+    const pageProps = JSON.parse(raw)?.props?.pageProps;
+    return {
+      entity: pageProps?.state?.data?.entity ?? null,
+      status: pageProps?.status ?? null,
+    };
   } catch {
-    return null;
+    return { entity: null, status: null };
   }
 };
+const parseEmbedEntity = (html) => parseEmbedPage(html).entity;
 const extractEmbedTrackIds = (html) => {
   const ids = [];
   const seen = new Set();
@@ -770,9 +775,16 @@ export default class SpotifyMetadata {
     } catch {
       return unverified("read");
     }
-    const entity = parseEmbedEntity(html);
-    // Sin entidad no se puede afirmar nada del recurso (el embed
-    // puede haber cambiado de forma): fail open, no rechazo.
+    const { entity, status: pageStatus } = parseEmbedPage(html);
+    // Spotify sirve la página de error con HTTP 200 y el 404 adentro
+    // de __NEXT_DATA__ (props.pageProps.status), sin entidad: eso sí
+    // es afirmable, igual que un 404 HTTP. Verificado en vivo con un
+    // ID inexistente en el Debian (2026-12-20).
+    if (!entity && pageStatus === 404) {
+      return { ok: false, code: "PLAYLIST_NOT_FOUND", detail: `${typeLabels[type]} no existe o no es pública en Spotify.` };
+    }
+    // Sin entidad y sin status 404 no se puede afirmar nada del
+    // recurso (el embed puede haber cambiado de forma): fail open.
     if (!entity) return unverified("no-entity");
     const name = entity.name ?? entity.title ?? null;
     if (type === "track") {
