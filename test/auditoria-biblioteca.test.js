@@ -219,6 +219,7 @@ describe("auditoría: biblioteca en disco y fix", () => {
       parseCliArgs(["--audit", "--fix", "https://open.spotify.com/playlist/X"]),
       {
         audit: true,
+        watch: false,
         fix: true,
         fixDurations: false,
         fixDurationsAll: false,

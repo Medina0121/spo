@@ -129,10 +129,34 @@ node src/index.js --audit --fix https://open.spotify.com/playlist/XXX
 #                        aunque la caché de sin-letra la tenga marcada
 #   --fix-quality        bitrate pobre
 node src/index.js --audit --fix-durations --fix-lyrics https://open.spotify.com/playlist/XXX
+# Vigía: reconcilia playlists seguidas, descarga solo lo nuevo/faltante
+node src/index.js --watch https://open.spotify.com/playlist/XXX
+node src/index.js --watch   # sin URLs usa watch.playlists de config.json
 ```
 
 La auditoría compara la metadata esperada de Spotify contra los archivos en disco y reporta en consola y en `logs/audit-report.json`: archivo ausente, posible otra canción, invitado feat. no pedido, duración distinta, bitrate/códec pobre medido con ffprobe, mix no pedido, `.lrc` ausente/plano/inválido/de otra versión y, si `fpcalc` (Chromaprint) está instalado, duplicados por huella acústica entre carpetas y conflictos ISRC↔huella con cobertura ISRC de la biblioteca (solo reporte: la huella nunca entra a `--fix`; sin `fpcalc` la auditoría sigue con aviso). Las huellas se cachean en `fingerprint-cache.json` junto a los demás cachés. Sin URLs audita toda la carpeta contra sí misma (calidad, letra, descalces nombre/tags), sin poder saber si un feat. era pedido, y sin URLs no autocorrige nada. `--fix` solo corrige lo accionable sin ambigüedad (ausente, otra canción, invitado no pedido, mix, corrupto, duración alta, `.lrc` de otra versión en alta); duraciones media/baja, letras y bitrate pobre piden su bandera selectiva porque pueden ser legítimos (intro de video, instrumental sin letra, fuente pobre que re-descargar no mejora). Código de salida de `--audit`: `0` sin hallazgos alta/media, `2` con hallazgos, `1` error fatal. Límite: nombre/tags re-etiquetados desde Spotify pueden esconder otra grabación con la misma duración; eso no se detecta sin escuchar el audio.
 
+
+### Modo vigía (`--watch`)
+
+Reconciliación one-shot de las playlists seguidas contra tu biblioteca local: no es un daemon ni trae scheduler, se corre a mano o desde cron/systemd timer/Termux y termina. Recuerda en `logs/watch-state.json` qué pistas vio en cada playlist; en cada corrida descarga solo las nuevas, las que falten en disco y los reintentos vencidos (con reutilización entre carpetas), y si no hay cambios termina tras leer la metadata, sin reprocesar letras ni calidad de toda la biblioteca. Las pistas quitadas de Spotify se reportan una vez y el archivo local **nunca** se borra. Una pista que falla (SABR, rate-limit, sin match) entra en backoff de 1, 3 y 7 días y luego semanal: no se reintenta en cada corrida del cron. Si Spotify no responde, el estado de esa playlist queda intacto. La primera corrida siembra el estado y solo descarga lo que falte. Resumen en consola y `logs/watch-report.json`; exit `0` sin fallos, `1` con fallidas o errores de metadata. No se combina con `--audit`/`--fix`. Todavía no hay vigía en el servidor ni upgrade automático de fuente/calidad.
+
+Programarlo (ejemplos; ajusta rutas y horario):
+
+```cron
+# cron: diario 03:17
+17 3 * * * cd /ruta/a/spo && pnpm start --watch >> /ruta/a/spo/watch.log 2>&1
+```
+
+```ini
+# systemd: spo-watch.service + spo-watch.timer (OnCalendar=daily)
+[Service]
+Type=oneshot
+WorkingDirectory=/ruta/a/spo
+ExecStart=/usr/bin/pnpm start --watch
+```
+
+En Termux sirve cualquier programador que corra el comando (p. ej. cron si lo tienes instalado): `cd ~/spo && pnpm start --watch`.
 
 Al final de cada corrida se imprime el reporte de calidad medido con ffprobe sobre el archivo final (no el estimado de búsqueda): bitrate/códec de lo descargado en la corrida, distribución ≥140 / 130–139 / 110–129 / <110 kbps, promedio y mediana, peor pista, opus vs mp4a/aac, letras sincronizadas/planas/ausentes, enriquecidas ISRC/género, fallidas con motivo y estado de la biblioteca. El detalle por pista queda en `logs/quality-report.json` y un resumen compacto en `last-run.json`. Sin ffprobe se reporta sin bitrate, no se inventa.
 
@@ -162,6 +186,7 @@ Los valores importantes:
 - `spotify.enrich_metadata_deezer`: `true` por defecto. Recupera ISRC, género y compositor (que la metadata sin spotdl no trae) desde la API pública de Deezer, sin cuenta y solo lectura de metadata, no audio. Solo pistas a descargar con campos faltantes, match estricto (título sin palabras extra, sin invitado no pedido, artista y duración ±3 s) y caché en `logs/deezer-enrich-cache.json`. Si Deezer falla o no calza, los tags quedan como hoy. Ponlo en `false` para desactivarlo.
 - `deezer.enabled`: `false` por defecto. Ver "Deezer".
 - `spotify.python_executable`: qué Python usar (`"python"` por defecto; en Fedora suele ser `python3`, se resuelve solo con fallback `python3 → python → py`).
+- `watch.playlists`: URLs de playlist/álbum/track que el vigía (`--watch`) reconcilia cuando se corre sin URLs. Vacío por defecto.
 - `library.reuse_local`: `true` por defecto solo en biblioteca local. Si la misma grabación ya vive en otra carpeta de playlist, spo la copia (con su `.lrc`) en vez de re-descargarla: por `song_id` registrado en `logs/identity-index.json` o, para biblioteca vieja sin índice, mismo artista+título con duración/tags compatibles y sin marcadores de versión (remix/live/acústica/etc. nunca por nombre). En jobs del servidor va apagado siempre: nunca se reutiliza entre jobs o usuarios ni se registran rutas temporales. Ponlo en `false` para desactivarlo también en local.
 - `paths.music` / `paths.log`: dónde van la música y los logs/estado. Si no pones nada (o dejas los valores del ejemplo), spo detecta la carpeta real de música del sistema y los logs van a `<music>/logs`. Ver "Dónde cae cada descarga".
 
@@ -393,6 +418,7 @@ Un `skipped` no es un fallo: estos tests se saltan solos cuando el entorno no ti
 ## Archivos de estado (en `paths.log`)
 
 - `last-run.json`: reporte del último run.
+- `watch-state.json` / `watch-report.json`: estado y resumen del vigía (`--watch`): pistas vistas por playlist, fallidas con backoff y última reconciliación.
 - `quality-report.json`: calidad medida con ffprobe de la última corrida y de la biblioteca.
 - `metadata-cache.json` / `search-cache.json`: cachés persistentes (24 h / 7 días). Playlist/artist se cachean solo 30 min (cambian; `--refresh` lo salta). La metadata de playlist se pagina completa con el token anónimo del embed (ruta no oficial, el hash de la query rota de vez en cuando; si falla, fallback a spotdl, nunca una parcial silenciosa) y se cachea por chunks de 25 pistas: cada chunk se guarda al terminar y un fallo reanuda desde el último bloque completo, con progreso en log. Esa ruta no trae ISRC, géneros ni compositor: quedan vacíos en los tags.
 - `known-failed-urls.json`: URLs irreparables. Los fallos permanentes bloquean 30 días; los transitorios (p. ej. `age-restricted` por cookies expiradas) solo 1 día.

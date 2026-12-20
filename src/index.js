@@ -4,6 +4,7 @@ import logger from "./logger.js";
 import { getConfig } from "./config.js";
 import { run } from "./orchestrator.js";
 import { parseCliArgs, runAudit } from "./audit/runAudit.js";
+import { runWatch } from "./watch/watch.js";
 // [#13] Importamos la utilidad para matar procesos hijos en el shutdown
 import { killAllChildren } from "./utils/Process.js";
 import "dotenv/config"
@@ -47,6 +48,7 @@ async function main() {
   // cubre el caso de un track/álbum cuya metadata cambió.
   const {
     audit,
+    watch,
     fix,
     fixQuality,
     fixDurations,
@@ -61,13 +63,17 @@ async function main() {
     console.error(`Flag no reconocido: ${unknownFlags.join(", ")}`);
     process.exit(1);
   }
+  if (watch && (audit || fix || fixQuality)) {
+    console.error("--watch no se combina con --audit/--fix: el vigía reconcilia y descarga solo lo nuevo.");
+    process.exit(1);
+  }
   if ((fix || fixQuality) && !audit) {
     console.error(
       "--fix/--fix-durations/--fix-durations-all/--fix-lyrics/--fix-quality solo tienen sentido con --audit.",
     );
     process.exit(1);
   }
-  if (inputs.length === 0 && !audit) {
+  if (inputs.length === 0 && !audit && !watch) {
     console.error("Uso: node src/index.js [--refresh] <spotify-url|uri> [...]");
     console.error("Ej:  node src/index.js https://open.spotify.com/track/XXXX");
     console.error(
@@ -79,14 +85,23 @@ async function main() {
     console.error(
       "Auditoría: node src/index.js --audit [playlist-url ...] [--fix] [--fix-durations] [--fix-durations-all] [--fix-lyrics] [--fix-quality]",
     );
+    console.error(
+      "Vigía: node src/index.js --watch [playlist-url ...]  (sin URLs usa watch.playlists de config.json)",
+    );
     process.exit(1);
   }
 
   try {
     // [#FIX-TESTS] La config se instancia aquí (entry point) y se
     // inyecta en run(): ningún módulo la crea al importar.
-    const { exitCode } = audit
-      ? await runAudit(inputs, {
+    const { exitCode } = watch
+      ? await runWatch(inputs, {
+          config: getConfig(),
+          signal: shutdownController.signal,
+          refreshMetadata,
+        })
+      : audit
+        ? await runAudit(inputs, {
           config: getConfig(),
           signal: shutdownController.signal,
           refreshMetadata,
