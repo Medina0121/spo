@@ -820,17 +820,11 @@ async function urlFallbackPhase(
             `  ℹ️ No se pudo sondear ${url} (${err.message}); se descarga como antes`,
           );
         }
-        if (probed?.sabrOnly) {
-          // [#MEJORAS-26] SABR predicho en probe: sin intento de
-          // descarga, registrado en reputación.
-          fallback.recordSourceOutcome?.(probed, "sabr");
-          return {
-            url,
-            ok: false,
-            error: `URL SABR-only detectada en probe, descartada antes de descargar: "${probed.title || url}"`,
-            reason: "sabr",
-          };
-        }
+        // [#MEJORAS-26/#SABR-ALTERNO] SABR predicho en probe NO se
+        // descarta: SABR depende de cliente/red y el rescate con
+        // tv_embedded/default está probado (PR #16). Se intenta
+        // solo con clientes alternos; reputación registra el
+        // resultado real (éxito si rescata, SABR si también fallan).
         if (probed) {
           const matchesAny = allTracks.some((t) => {
             const meta = {
@@ -852,7 +846,9 @@ async function urlFallbackPhase(
           }
         }
         try {
-          const result = await fallback.download(url, destination, signal);
+          const result = await fallback.download(url, destination, signal, {
+            sabrPredicted: probed?.sabrOnly === true,
+          });
           if (probed) {
             const kbps = result?.verification?.bitrateKbps;
             fallback.recordSourceOutcome?.(probed, "success", {

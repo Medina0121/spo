@@ -174,12 +174,12 @@ describe("26 reputación: nunca supera la versión correcta", () => {
   });
 });
 
-describe("26 predicción SABR pre-descarga", () => {
-  it("SABR de probe se salta sin intento y se registra el salto", async () => {
+describe("26 predicción SABR: degradar, no descartar", () => {
+  it("descargable gana: SABR predicho no gasta intento ni se registra", async () => {
     const sabr = { ...cand("sabr", "Canal SABR"), sabrOnly: true };
     const ok = cand("ok", "Canal X");
     const tried = [];
-    const skipped = [];
+    const deferred = [];
     const outcome = await downloadWithCandidateFallback(
       [
         { candidate: sabr, score: 300 },
@@ -190,28 +190,100 @@ describe("26 predicción SABR pre-descarga", () => {
         tried.push(candidate.id);
         return { file: "ok.opus" };
       },
-      { onSkipped: (entry, reason) => skipped.push([entry.candidate.id, reason]) },
+      {
+        onDeferred: (entry, reason) =>
+          deferred.push([entry.candidate.id, reason]),
+      },
     );
     assert.deepEqual(tried, ["ok"]);
-    assert.deepEqual(skipped, [["sabr", "sabr-probe"]]);
+    assert.deepEqual(deferred, [["sabr", "sabr-probe-deferred"]]);
     assert.deepEqual(outcome.skippedIds, ["sabr"]);
+    assert.equal(outcome.sabrFailure, null);
     assert.equal(outcome.result.file, "ok.opus");
   });
 
-  it("solo SABR: cero intentos y sabrFailure para ampliar pool", async () => {
+  it("solo SABR predicho: se intenta como último recurso y rescata", async () => {
     const sabr = { ...cand("sabr", "Canal SABR"), sabrOnly: true };
-    let attempts = 0;
+    const tried = [];
+    const outcome = await downloadWithCandidateFallback(
+      [{ candidate: sabr, score: 300 }],
+      meta,
+      async ({ candidate }) => {
+        tried.push(candidate.id);
+        return { file: "rescatada.opus" };
+      },
+    );
+    assert.deepEqual(tried, ["sabr"]);
+    assert.equal(outcome.attempts, 1);
+    assert.equal(outcome.sabrFailure, null);
+    assert.deepEqual(outcome.skippedIds, []);
+    assert.equal(outcome.result.file, "rescatada.opus");
+  });
+
+  it("descargable falla: SABR predicho rescata después, en ese orden", async () => {
+    const sabr = { ...cand("sabr", "Canal SABR"), sabrOnly: true };
+    const ok = cand("ok", "Canal X");
+    const tried = [];
+    const outcome = await downloadWithCandidateFallback(
+      [
+        { candidate: sabr, score: 300 },
+        { candidate: ok, score: 150 },
+      ],
+      meta,
+      async ({ candidate }) => {
+        tried.push(candidate.id);
+        if (candidate.id === "ok") throw new Error("fallo genérico");
+        return { file: "rescatada.opus" };
+      },
+    );
+    assert.deepEqual(tried, ["ok", "sabr"]);
+    assert.equal(outcome.result.file, "rescatada.opus");
+    assert.equal(outcome.sabrFailure, null);
+  });
+
+  it("límite normal agotado: el SABR predicho igual merece intento alterno", async () => {
+    const sabr = { ...cand("sabr", "Canal SABR"), sabrOnly: true };
+    const tried = [];
+    const outcome = await downloadWithCandidateFallback(
+      [
+        { candidate: sabr, score: 300 },
+        { candidate: cand("a", "Canal A"), score: 200 },
+        { candidate: cand("b", "Canal B"), score: 190 },
+        { candidate: cand("c", "Canal C"), score: 180 },
+        { candidate: cand("d", "Canal D"), score: 170 },
+      ],
+      meta,
+      async ({ candidate }) => {
+        tried.push(candidate.id);
+        if (candidate.id !== "sabr") throw new Error("fallo genérico");
+        return { file: "rescatada.opus" };
+      },
+    );
+    // 3 descargables (límite) + rescate alterno; "d" no se prueba.
+    assert.deepEqual(tried, ["a", "b", "c", "sabr"]);
+    assert.equal(outcome.result.file, "rescatada.opus");
+  });
+
+  it("SABR predicho falla también en alternos: sabrFailure real para ampliar pool", async () => {
+    const sabr = { ...cand("sabr", "Canal SABR"), sabrOnly: true };
+    const failures = [];
     const outcome = await downloadWithCandidateFallback(
       [{ candidate: sabr, score: 300 }],
       meta,
       async () => {
-        attempts++;
-        return { file: "x.opus" };
+        const err = new Error("Only images are available");
+        err.sabrOnly = true;
+        throw err;
+      },
+      {
+        onFailure: (entry, err) => failures.push([entry.candidate.id, err.sabrOnly]),
       },
     );
-    assert.equal(attempts, 0);
+    assert.equal(outcome.attempts, 1);
     assert.equal(outcome.result, null);
     assert.equal(outcome.sabrFailure.sabrOnly, true);
+    assert.deepEqual(failures, [["sabr", true]]);
+    assert.deepEqual(outcome.triedIds, ["sabr"]);
   });
 });
 

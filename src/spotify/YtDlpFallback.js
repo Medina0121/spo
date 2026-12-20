@@ -806,6 +806,12 @@ export const annotateReputation = (scored, meta, reputation) => {
 // evita quemar minutos en Termux probando todo el pool: cada intento
 // ya reintenta extractores dentro de #run.
 export const MAX_CANDIDATE_DOWNLOAD_ATTEMPTS = 3;
+// [#MEJORAS-26/#SABR-ALTERNO] Tope de candidatos SABR predichos que
+// se intentan como último recurso (cada uno solo con clientes
+// alternos en #run): predicción sí, descarte absoluto no. SABR
+// depende de cliente/red; «Amnesia» y «Aunque Te Duela» eran SABR
+// con un cliente y bajaron con tv_embedded/default (PR #16).
+export const MAX_SABR_PREDICTED_DOWNLOADS = 2;
 export const downloadWithCandidateFallback = async (
   scored,
   meta,
@@ -814,7 +820,7 @@ export const downloadWithCandidateFallback = async (
     limit = MAX_CANDIDATE_DOWNLOAD_ATTEMPTS,
     onFailure = null,
     onSuccess = null,
-    onSkipped = null,
+    onDeferred = null,
   } = {},
 ) => {
   const acceptableAll = (scored || [])
@@ -822,38 +828,40 @@ export const downloadWithCandidateFallback = async (
       isAcceptableCandidate(candidate, meta, score),
     )
     .sort((a, b) => compareRankedCandidates(a, b, meta));
-  // [#MEJORAS-26] Predicción pre-descarga: un candidato que el probe
-  // ya marcó SABR-only (sin formatos de audio) se descarta SIN
-  // intento de descarga y se registra; gastar el intento solo quema
-  // tiempo y cuota. Queda sabrFailure sintético para que la capa de
-  // pool ampliado busque alternos, igual que si hubiera fallado.
-  const skippedSabr = acceptableAll.filter(
-    ({ candidate }) => candidate.sabrOnly,
-  );
-  const acceptable = acceptableAll.filter(
+  // [#MEJORAS-26] Predicción pre-descarga: el SABR de probe se
+  // degrada al final de la cola. No gasta intento normal si un
+  // descargable funciona; si ninguno funciona, se intenta como
+  // último recurso con el camino alterno acotado antes de fallar
+  // o ampliar el pool. Solo un fallo real tras alternos cuenta
+  // como SABR (sabrFailure/reputación); la predicción sola no.
+  const downloadable = acceptableAll.filter(
     ({ candidate }) => !candidate.sabrOnly,
+  );
+  const predictedSabr = acceptableAll.filter(
+    ({ candidate }) => candidate.sabrOnly,
   );
   let attempts = 0;
   let sabrFailure = null;
   let lastError = null;
   const triedIds = [];
-  const skippedIds = skippedSabr.map(({ candidate }) => candidate.id);
-  for (const entry of skippedSabr) onSkipped?.(entry, "sabr-probe");
-  if (skippedSabr.length > 0) {
-    sabrFailure = new AppError(
-      "Candidato SABR-only detectado en probe, descartado antes de descargar",
-      "YTDLP_SABR_ONLY",
-    );
-    sabrFailure.sabrOnly = true;
-  }
-  for (const entry of acceptable) {
-    if (attempts >= limit) break;
+  const deferredIds = () =>
+    predictedSabr
+      .map(({ candidate }) => candidate.id)
+      .filter((id) => !triedIds.includes(id));
+  const tryEntry = async (entry) => {
     attempts++;
     triedIds.push(entry.candidate.id);
     try {
       const result = await downloadOne(entry, attempts);
       onSuccess?.(entry, result, attempts);
-      return { result, entry, attempts, sabrFailure, triedIds, skippedIds };
+      return {
+        result,
+        entry,
+        attempts,
+        sabrFailure,
+        triedIds,
+        skippedIds: deferredIds(),
+      };
     } catch (err) {
       // [#MEJORAS-17] El techo por pista tampoco prueba el siguiente
       // candidato: como un abort o un rate-limit, es una orden de
@@ -867,8 +875,32 @@ export const downloadWithCandidateFallback = async (
       lastError = err;
       if (err?.sabrOnly) sabrFailure = err;
       onFailure?.(entry, err, attempts);
+      return null;
+    }
+  };
+  for (const entry of downloadable) {
+    if (attempts >= limit) break;
+    const outcome = await tryEntry(entry);
+    if (outcome) {
+      for (const deferred of predictedSabr)
+        onDeferred?.(deferred, "sabr-probe-deferred");
+      return outcome;
     }
   }
+  // Último recurso acotado: aunque el límite normal se haya
+  // agotado con descargables fallidos, el SABR predicho merece su
+  // intento alterno (es el rescate probado de PR #16).
+  let predictedAttempts = 0;
+  for (const entry of predictedSabr) {
+    if (predictedAttempts >= MAX_SABR_PREDICTED_DOWNLOADS) break;
+    predictedAttempts++;
+    const outcome = await tryEntry(entry);
+    if (outcome) return outcome;
+  }
+  for (const deferred of predictedSabr.filter(
+    ({ candidate }) => !triedIds.includes(candidate.id),
+  ))
+    onDeferred?.(deferred, "sabr-probe-deferred");
   return {
     result: null,
     entry: null,
@@ -876,7 +908,7 @@ export const downloadWithCandidateFallback = async (
     sabrFailure,
     lastError,
     triedIds,
-    skippedIds,
+    skippedIds: deferredIds(),
   };
 };
 
@@ -1817,7 +1849,7 @@ export default class YtDlpFallback {
     recordedFailure: 0,
     recordedSabr: 0,
     recordedPoorQuality: 0,
-    skippedSabrProbe: 0,
+    deferredSabrProbe: 0,
     adjustmentsApplied: 0,
   };
 
@@ -1876,11 +1908,15 @@ export default class YtDlpFallback {
     );
   }
 
-  #recordSkippedSabr(entry) {
-    this.#reputationStats.skippedSabrProbe++;
-    this.recordSourceOutcome(entry.candidate, "sabr");
-    this.#logger.warn(
-      `     ⏭ SABR predicho en probe, sin intento de descarga: "${entry.candidate.title}" (${entry.candidate.uploader || "?"})`,
+  // SABR predicho que no hizo falta intentar porque un descargable
+  // ganó (o quedó fuera del tope alterno): solo estadística/log.
+  // NO se registra SABR en reputación: la predicción no es un
+  // resultado; si luego rescata con alternos es éxito, y solo si
+  // también fallan los alternos se registra SABR real.
+  #recordDeferredSabr(entry) {
+    this.#reputationStats.deferredSabrProbe++;
+    this.#logger.info(
+      `     ⏭ SABR predicho en probe, degradado al final y no intentado: "${entry.candidate.title}" (${entry.candidate.uploader || "?"})`,
     );
   }
 
@@ -2421,7 +2457,7 @@ export default class YtDlpFallback {
     };
   }
 
-  async #run(input, destination, label, meta = {}, signal = null) {
+  async #run(input, destination, label, meta = {}, signal = null, { sabrPredicted = false } = {}) {
     this.#logger.info(`  ↻ Fallback yt-dlp (${label}): ${input}`);
 
     const cfg = this.#config.get("spotify");
@@ -2431,10 +2467,21 @@ export default class YtDlpFallback {
       (t) => t === "--extractor-args" || t.startsWith("--extractor-args="),
     );
 
+    // [#MEJORAS-26/#SABR-ALTERNO] SABR predicho en probe: directo a
+    // los clientes alternos acotados, sin gastar los normales que
+    // el probe ya vio sin formatos. Sin predicción, secuencia
+    // normal y alternos solo si un intento choca SABR (PR #16).
     const attempts = userHasExtractorArgs
       ? [null]
-      : [...EXTRACTOR_ARGS_SEQUENCE];
-    let sabrAltAdded = false;
+      : sabrPredicted
+        ? [...SABR_ALT_EXTRACTOR_ARGS]
+        : [...EXTRACTOR_ARGS_SEQUENCE];
+    let sabrAltAdded = sabrPredicted && !userHasExtractorArgs;
+    if (sabrPredicted && !userHasExtractorArgs) {
+      this.#logger.warn(
+        `  🛟 SABR predicho en probe: probando solo clientes alternos acotados (${SABR_ALT_EXTRACTOR_ARGS.join(" | ")}) para este video.`,
+      );
+    }
 
     const errors = [];
     // [#FIX2-RATELIMIT] Estado del backoff por rate-limit.
@@ -2587,8 +2634,8 @@ export default class YtDlpFallback {
     return best;
   }
 
-  async download(youtubeUrl, destination, signal = null) {
-    return this.#run(youtubeUrl, destination, "url", {}, signal);
+  async download(youtubeUrl, destination, signal = null, { sabrPredicted = false } = {}) {
+    return this.#run(youtubeUrl, destination, "url", {}, signal, { sabrPredicted });
   }
 
   /**
@@ -2978,11 +3025,12 @@ export default class YtDlpFallback {
           `search "${clean}" → ${candidate.id}`,
           effectiveMeta,
           signal,
+          { sabrPredicted: candidate.sabrOnly === true },
         );
       },
       {
         onSuccess: (entry, result) => this.#recordAttemptSuccess(entry, result),
-        onSkipped: (entry) => this.#recordSkippedSabr(entry),
+        onDeferred: (entry) => this.#recordDeferredSabr(entry),
         onFailure: (entry, err, attempt) => {
           const { candidate } = entry;
           this.#recordAttemptFailure(entry, err);
@@ -3071,13 +3119,14 @@ export default class YtDlpFallback {
               `search "${clean}" → ${candidate.id} (ampliacion SABR)`,
               effectiveMeta,
               signal,
+              { sabrPredicted: candidate.sabrOnly === true },
             );
           },
           {
             limit: MAX_SABR_EXPANSION_DOWNLOADS,
             onSuccess: (entry, result) =>
               this.#recordAttemptSuccess(entry, result),
-            onSkipped: (entry) => this.#recordSkippedSabr(entry),
+            onDeferred: (entry) => this.#recordDeferredSabr(entry),
             onFailure: (entry, err, attempt) => {
               const { candidate } = entry;
               this.#recordAttemptFailure(entry, err);

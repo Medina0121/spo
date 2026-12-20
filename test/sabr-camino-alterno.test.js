@@ -143,6 +143,57 @@ describe("SABR camino alterno: integracion", () => {
     }
   });
 
+  it("SABR predicho en probe: directo a alternos, sin gastar clientes normales", async () => {
+    origRun = Process.prototype.run;
+    const calls = { search: 0, probe: 0, download: 0 };
+    const sabr = new AppError(
+      "ERROR: [youtube] WC-BhOknFEQ: Only images are available",
+      "PROCESS_EXIT_ERROR",
+    );
+    sabr.stderr = "ERROR: [youtube] WC-BhOknFEQ: Only images are available";
+    Process.prototype.run = async function (opts) {
+      if (opts.timeoutMs === 60_000) {
+        calls.search++;
+        return {
+          code: 0,
+          stdout: "WC-BhOknFEQ|||Aunque Te Duela|||199|||Fidel Rueda|||129|||opus\n",
+          stderr: "",
+        };
+      }
+      if (opts.timeoutMs === 25_000) {
+        calls.probe++;
+        // Probe sin formatos de audio: SABR predicho.
+        return {
+          code: 0,
+          stdout: JSON.stringify({ id: "WC-BhOknFEQ", title: "Aunque Te Duela", duration: 199, uploader: "Fidel Rueda", formats: [{ vcodec: "mjpeg", acodec: "none" }] }),
+          stderr: "",
+        };
+      }
+      calls.download++;
+      throw sabr;
+    };
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "spo-sabr-alt-"));
+    try {
+      const fb = new YtDlpFallback({
+        config: stubConfig(),
+        logger: silentLogger,
+        diskCache: fakeDiskCache(),
+        pythonExecutable: "python3",
+      });
+      await assert.rejects(
+        fb.searchAndDownload("Fidel Rueda - Aunque Te Duela", dir, meta),
+        (err) => err.code === "YTDLP_SABR_ONLY" && err.sabrOnly === true,
+      );
+      // Solo tv_embedded + default: los 3 clientes normales no se gastan.
+      assert.equal(calls.download, 2);
+      assert.equal(calls.probe, 1);
+      // Tras fallar alternos, sí amplía pool acotado.
+      assert.equal(calls.search, 1 + MAX_SABR_EXPANSION_QUERIES);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("pool ampliado encuentra alterno y lo intenta con tope", async () => {
     origRun = Process.prototype.run;
     const calls = { search: 0, download: 0 };
