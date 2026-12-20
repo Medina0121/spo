@@ -17,7 +17,9 @@ import { createJobStore } from "./lib/jobStore.js";
 import { createRunner } from "./lib/runner.js";
 import { createAuthAttemptLimiter } from "./lib/rateLimit.js";
 import {
+  DEFAULT_DEEZER_ENRICH_TIMEOUT_MS,
   DEFAULT_MAX_JOB_MB,
+  DEFAULT_MAX_TRACK_SEARCH_MS,
   DEFAULT_MIN_FREE_DISK_MB,
 } from "./lib/limits.js";
 import {
@@ -84,7 +86,7 @@ const codeMatches = (given, expected) => {
   return crypto.timingSafeEqual(a, b);
 };
 
-export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetchFn, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, maxJobMb = DEFAULT_MAX_JOB_MB, minFreeDiskMb = DEFAULT_MIN_FREE_DISK_MB, statfsFn, trustProxy = DEFAULT_TRUST_PROXY, authMaxAttempts = DEFAULT_AUTH_MAX_ATTEMPTS, authBlockMs = DEFAULT_AUTH_BLOCK_MS, requireAccessCode = false, coverTimeoutMs = DEFAULT_COVER_TIMEOUT_MS, coverSpawnFn } = {}) {
+export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetchFn, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, maxJobMb = DEFAULT_MAX_JOB_MB, minFreeDiskMb = DEFAULT_MIN_FREE_DISK_MB, maxTrackSearchMs = DEFAULT_MAX_TRACK_SEARCH_MS, deezerEnrichTimeoutMs = DEFAULT_DEEZER_ENRICH_TIMEOUT_MS, statfsFn, trustProxy = DEFAULT_TRUST_PROXY, authMaxAttempts = DEFAULT_AUTH_MAX_ATTEMPTS, authBlockMs = DEFAULT_AUTH_BLOCK_MS, requireAccessCode = false, coverTimeoutMs = DEFAULT_COVER_TIMEOUT_MS, coverSpawnFn } = {}) {
   const expectedCode = String(accessCode ?? process.env.SPO_ACCESS_CODE ?? "").trim();
   // [#MEJORAS-12] Despliegue marcado como expuesto sin código: no
   // arrancar. La validación completa (con host y avisos) vive en
@@ -101,7 +103,7 @@ export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetch
   // tests, en producción mide el disco real.
   // [#MEJORAS-7] Caché compartida de metadata/search entre jobs:
   // <dataDir>/cache (en producción, server/data/cache).
-  const runner = createRunner({ jobStore, engine, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, maxJobMb, minFreeDiskMb, ...(statfsFn ? { statfsFn } : {}), sharedCacheDir: path.join(dataDir, "cache") });
+  const runner = createRunner({ jobStore, engine, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, maxJobMb, minFreeDiskMb, maxTrackSearchMs, deezerEnrichTimeoutMs, ...(statfsFn ? { statfsFn } : {}), sharedCacheDir: path.join(dataDir, "cache") });
 
   const app = express();
   // [#MEJORAS-10] Trust proxy acotado: solo los saltos de proxy de

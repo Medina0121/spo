@@ -769,7 +769,15 @@ export const downloadWithCandidateFallback = async (
       const result = await downloadOne(entry, attempts);
       return { result, entry, attempts, sabrFailure, triedIds };
     } catch (err) {
-      if (err?.rateLimited || err?.name === "AbortError") throw err;
+      // [#MEJORAS-17] El techo por pista tampoco prueba el siguiente
+      // candidato: como un abort o un rate-limit, es una orden de
+      // parar, no un fallo de ese vídeo.
+      if (
+        err?.rateLimited ||
+        err?.name === "AbortError" ||
+        err?.code === "TRACK_SEARCH_TIMEOUT"
+      )
+        throw err;
       lastError = err;
       if (err?.sabrOnly) sabrFailure = err;
       onFailure?.(entry, err, attempts);
@@ -2500,6 +2508,38 @@ export default class YtDlpFallback {
       composer: meta.composer || null,
     };
 
+    // [#MEJORAS-17] Techo por pista (solo servidor): el config del
+    // job lo inyecta el runner (server.max_track_search_ms); en el
+    // CLI el default es null = sin techo, sin cambio de conducta.
+    // Se comprueba entre fases (búsqueda, probe, descarga, ampliación
+    // SABR): un intento en curso ya tiene su propio timeout (yt-dlp
+    // 5 min, búsqueda 60 s, probe 25 s) y la cola del orquestador
+    // mata el proceso al vencer el mismo techo, así que el peor caso
+    // por pista es el techo, no techo + intento. Basura en config
+    // (no número) = sin techo, nunca un fallo raro a mitad de pista.
+    const ceilingMs = (() => {
+      const raw = this.#config.get("server.max_track_search_ms", null);
+      return typeof raw === "number" && Number.isFinite(raw) && raw > 0
+        ? raw
+        : null;
+    })();
+    const searchStartedAt = Date.now();
+    const ceilingLabel =
+      ceilingMs === null
+        ? null
+        : ceilingMs >= 60_000
+          ? `${Math.round(ceilingMs / 60_000)} min`
+          : ceilingMs >= 1000
+            ? `${Math.round(ceilingMs / 1000)} s`
+            : `${ceilingMs} ms`;
+    const throwIfCeilingExceeded = () => {
+      if (ceilingMs === null) return;
+      if (Date.now() - searchStartedAt < ceilingMs) return;
+      const msg = `Techo de búsqueda por pista agotado (${ceilingLabel}): "${clean}" no se descargó a tiempo`;
+      this.#logger.warn(`     ⏱ ${msg}`);
+      throw new AppError(msg, "TRACK_SEARCH_TIMEOUT");
+    };
+
     // [#CALIDAD-AUDIO] Artista sin comillas para las queries: el
     // nombre legal con comillas literales rompe la busqueda del
     // Topic/audio en YouTube.
@@ -2561,6 +2601,7 @@ export default class YtDlpFallback {
     let best = null; // { candidate, score, authority }
 
     for (const { query, source } of queries) {
+      throwIfCeilingExceeded();
       this.#logger.info(
         `  🔎 Buscando${source === "ytmusic" ? " en YouTube Music" : ""}: "${query}"`,
       );
@@ -2702,11 +2743,13 @@ export default class YtDlpFallback {
           `     🔬 Tras probe, mejor: "${top.candidate.title}" (score ${top.score.toFixed(0)}${formatCandidateQuality(top.candidate) ? `, ${formatCandidateQuality(top.candidate)}` : ""})`,
         );
     }
+    throwIfCeilingExceeded();
     let cacheInvalidated = false;
     const outcome = await downloadWithCandidateFallback(
       finalScored,
       effectiveMeta,
       async ({ candidate, score }) => {
+        throwIfCeilingExceeded();
         const quality = formatCandidateQuality(candidate);
         this.#logger.info(
           `     ✔ Elegido: "${candidate.title}" (score ${score.toFixed(0)}${quality ? `, ${quality}` : ", calidad no expuesta por yt-dlp"})`,
@@ -2764,6 +2807,7 @@ export default class YtDlpFallback {
       const tried = new Set(outcome.triedIds || []);
       const expanded = new Map();
       for (const { query, source } of expansionQueries) {
+        throwIfCeilingExceeded();
         this.#logger.info(`  🔎 Buscando (ampliacion SABR): "${query}"`);
         const candidates = await this.#searchCandidates(
           query,
@@ -2795,6 +2839,7 @@ export default class YtDlpFallback {
           expandedScored,
           effectiveMeta,
           async ({ candidate, score }) => {
+            throwIfCeilingExceeded();
             this.#logger.info(
               `     ✔ Elegido (ampliacion SABR): "${candidate.title}" (score ${score.toFixed(0)})`,
             );

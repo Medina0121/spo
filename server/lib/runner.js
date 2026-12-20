@@ -55,8 +55,10 @@ import { checkProxyHealth } from "../../src/utils/proxyHealth.js";
 import { normalizeMetadataError } from "../../src/spotify/metadataErrors.js";
 import logger from "../../src/logger.js";
 import {
+  DEFAULT_DEEZER_ENRICH_TIMEOUT_MS,
   DEFAULT_MAX_JOB_MB,
   DEFAULT_MAX_PLAYLIST_TRACKS,
+  DEFAULT_MAX_TRACK_SEARCH_MS,
   DEFAULT_MIN_FREE_DISK_MB,
   DEFAULT_JOB_TIMEOUT_MS,
   MB_BYTES,
@@ -350,7 +352,7 @@ const metadataProgressText = (progress) => {
 // emite una línea en la terminal; si no responde o no hay proxy
 // configurado, el job sigue sin proxy y también se avisa. Sin UI de
 // proxy: el visitante no configura nada.
-export async function realEngine({ url, jobDir, onProgress, signal, _run, sharedCacheDir = null } = {}) {
+export async function realEngine({ url, jobDir, onProgress, signal, _run, sharedCacheDir = null, maxTrackSearchMs = DEFAULT_MAX_TRACK_SEARCH_MS, deezerEnrichTimeoutMs = DEFAULT_DEEZER_ENRICH_TIMEOUT_MS } = {}) {
   // [#MEJORAS-7] La caché del motor vive en la carpeta compartida,
   // no en la del job: sin esto cada job estrenaba cachés vacíos.
   const cacheDir = sharedCacheDir ?? resolveSharedCacheDir();
@@ -374,6 +376,14 @@ export async function realEngine({ url, jobDir, onProgress, signal, _run, shared
       }),
     },
     deezer: { enabled: false },
+    // [#MEJORAS-17] Techo por pista y timeout de enriquecimiento
+    // Deezer, solo servidor (resueltos en server/index.js desde el
+    // config.json del repo o env; el CLI no los inyecta y su default
+    // en src/config.js es null = sin techo).
+    server: {
+      max_track_search_ms: maxTrackSearchMs,
+      deezer_enrich_timeout_ms: deezerEnrichTimeoutMs,
+    },
   });
   fs.mkdirSync(jobDir, { recursive: true });
   const jobConfigPath = path.join(jobDir, "config.json");
@@ -428,6 +438,12 @@ export function createRunner({
   // filesystem que el dataDir).
   maxJobMb = DEFAULT_MAX_JOB_MB,
   minFreeDiskMb = DEFAULT_MIN_FREE_DISK_MB,
+  // [#MEJORAS-17] Techo por pista y timeout de enriquecimiento Deezer
+  // (defaults en server/lib/limits.js; server/index.js los resuelve
+  // desde el config.json del repo). processJob los pasa al engine, que
+  // los inyecta en el config del job (ver realEngine).
+  maxTrackSearchMs = DEFAULT_MAX_TRACK_SEARCH_MS,
+  deezerEnrichTimeoutMs = DEFAULT_DEEZER_ENRICH_TIMEOUT_MS,
   statfsFn = fs.statfsSync,
 } = {}) {
   const queue = []; // ids en espera
@@ -633,6 +649,10 @@ export function createRunner({
         onProgress: handleProgress,
         signal: currentController.signal,
         sharedCacheDir,
+        // [#MEJORAS-17] El engine real los inyecta en el config del
+        // job; un engine inyectado en tests los ignora sin romperse.
+        maxTrackSearchMs,
+        deezerEnrichTimeoutMs,
       });
     } catch (err) {
       thrown = err;

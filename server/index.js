@@ -14,8 +14,10 @@ import { fileURLToPath } from "node:url";
 import { createApp } from "./app.js";
 import { resolveLocalLibraryDir } from "./lib/runner.js";
 import {
+  resolveDeezerEnrichTimeoutMs,
   resolveMaxJobMb,
   resolveMaxPlaylistTracks,
+  resolveMaxTrackSearchMs,
   resolveMinFreeDiskMb,
   resolveJobTimeoutMs,
 } from "./lib/limits.js";
@@ -91,6 +93,21 @@ if (repoConfig.server?.cover_timeout_ms !== undefined) {
   console.log(`Portada (Cast): timeout ffmpeg ${coverTimeoutMs} ms`);
 }
 
+// [#MEJORAS-17] Techo por pista y timeout de enriquecimiento Deezer
+// (config.json del repo o env SPO_MAX_TRACK_SEARCH_MS /
+// SPO_DEEZER_ENRICH_TIMEOUT_MS). Solo los aplica el servidor: el CLI
+// no los inyecta y su default en src/config.js es null = sin techo.
+const maxTrackSearchMs = resolveMaxTrackSearchMs({ repoConfig });
+const deezerEnrichTimeoutMs = resolveDeezerEnrichTimeoutMs({ repoConfig });
+if (
+  repoConfig.server?.max_track_search_ms !== undefined ||
+  repoConfig.server?.deezer_enrich_timeout_ms !== undefined
+) {
+  console.log(
+    `Techo por pista: ${Math.round(maxTrackSearchMs / 60000)} min; enriquecimiento Deezer: ${Math.round(deezerEnrichTimeoutMs / 1000)} s`,
+  );
+}
+
 const host = resolveServerHost({ repoConfig });
 const trustProxy = resolveTrustProxy({ repoConfig });
 const requireAccessCode = resolveRequireAccessCode({ repoConfig });
@@ -116,6 +133,8 @@ const { app, jobStore, runner } = createApp({
   jobTimeoutMs,
   maxJobMb,
   minFreeDiskMb,
+  maxTrackSearchMs,
+  deezerEnrichTimeoutMs,
   trustProxy,
   authMaxAttempts,
   authBlockMs,

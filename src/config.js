@@ -157,6 +157,13 @@ const DEFAULTS = {
     // server/lib/limits.js para la fórmula de estimación.
     max_job_mb: 2048,
     min_free_disk_mb: 256,
+    // [#MEJORAS-17] Techo de búsqueda por pista (10 min) y timeout
+    // del enriquecimiento Deezer (180 s), solo servidor: null = sin
+    // techo (default en el CLI, que no cambia). El servidor inyecta
+    // su valor resuelto (server/lib/limits.js) en el config de cada
+    // job; si se escribe aquí un número, también aplica al CLI.
+    max_track_search_ms: null,
+    deezer_enrich_timeout_ms: null,
   },
 };
 
@@ -419,6 +426,20 @@ export class Config {
     rawNum("server.max_job_mb", { integer: true, min: 1 });
     rawNum("server.min_free_disk_mb", { integer: true, min: 1 });
     rawNum("server.cover_timeout_ms", { min: 1 });
+    // [#MEJORAS-17] null = sin techo (default); un valor escrito debe
+    // ser >= 1. No usa rawNum: ese helper rechaza null y aquí null
+    // es el default legítimo del CLI.
+    for (const pathStr of ["server.max_track_search_ms", "server.deezer_enrich_timeout_ms"]) {
+      let v = this.#rawUser;
+      for (const part of pathStr.split(".")) v = v?.[part];
+      if (v === undefined || v === null) continue;
+      const n = Number(v);
+      if (!Number.isFinite(n) || n < 1) {
+        errors.push(
+          `${pathStr} inválido: ${JSON.stringify(v)} (debe ser un número >= 1 o null)`,
+        );
+      }
+    }
     rawNum("spotify.spotdl_token_retries", { integer: true, min: 0 });
     rawNum("spotify.lyrics_circuit_breaker.hard_threshold", { integer: true, min: 1 });
     rawNum("spotify.lyrics_circuit_breaker.soft_threshold", { integer: true, min: 1 });
