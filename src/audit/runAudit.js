@@ -165,6 +165,33 @@ export const runAudit = async (
   // Caché de huellas junto a los demás cachés (paths.cache cae a
   // paths.log en el CLI). Clave ruta+mtime+tamaño: sin TTL corto,
   // la propia clave invalida si el archivo cambia.
+  // [#MEJORAS-22] Espectro solo en auditoría, nunca en descargas
+  // ni jobs del servidor. Apagado: ni se mide ni se crea la caché.
+  const spectrumConfig = config.get("spectrum", {}) ?? {};
+  const spectrum =
+    spectrumConfig.enabled === false
+      ? null
+      : {
+          enabled: true,
+          slopeThresholdDb: spectrumConfig.slope_threshold_db ?? -30,
+          dropThresholdDb: spectrumConfig.drop_threshold_db ?? -8,
+          cache:
+            deps.spectrumCache ??
+            new PersistentCache({
+              filePath: path.join(
+                config.get("paths.cache") || logDir,
+                "spectrum-cache.json",
+              ),
+              logger,
+              ttlMs: 365 * 24 * 3600 * 1000,
+              maxEntries: 5000,
+            }),
+          measureFn: deps.spectrumMeasureFn,
+          onProgress: (done, total) =>
+            logger.info(
+              `  🎚️ Espectro: ${done}/${total} archivo(s) (primera vez decodifica todo; luego manda la caché).`,
+            ),
+        };
   const fingerprintCache =
     deps.fingerprintCache ??
     new PersistentCache({
@@ -189,6 +216,7 @@ export const runAudit = async (
       fingerprintCache,
       fingerprintFileFn: deps.fingerprintFileFn,
       detectSilenceFn,
+      spectrum,
     });
   } else {
     const { tracks, errors, metadata } = await fetchExpectedTracks({
@@ -209,6 +237,7 @@ export const runAudit = async (
       fingerprintCache,
       fingerprintFileFn: deps.fingerprintFileFn,
       detectSilenceFn,
+      spectrum,
     });
     report.metadataErrors = errors;
     report._metadata = metadata;

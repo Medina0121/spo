@@ -70,6 +70,11 @@
     "threshold_db": -50,
     "min_seconds": 2
   },
+  "spectrum": {
+    "enabled": true,
+    "slope_threshold_db": -30,
+    "drop_threshold_db": -8
+  },
   "deezer": {
     "enabled": false,
     "quality": 3
