@@ -148,6 +148,9 @@ describe("searchAndDownload con SABR-only", () => {
         (err) => {
           assert.equal(err.code, "YTDLP_NO_MATCH");
           assert.equal(err.sabrOnly, undefined);
+          // [#MEJORAS-26] Hubo intentos reales: el motivo es el
+          // fallo de descarga, no un rechazo del pool.
+          assert.match(err.message, /Descarga falló/);
           return true;
         },
       );

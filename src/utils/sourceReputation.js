@@ -91,6 +91,61 @@ export const reputationAdjustmentFromRecord = (record, nowMs = Date.now()) => {
   return Math.round(clamped * 10) / 10;
 };
 
+// [#MEJORAS-26] Bot-check de YouTube ("Sign in to confirm you're
+// not a bot", con o sin pedido de cookies): es un muro de IP/sesión,
+// no una propiedad del canal. Como rate-limit/abort, NO se registra
+// en reputación: en la prueba real de Cumbia castigó con 3 fallos
+// al canal oficial correcto y alcanzó solo el mínimo de muestras.
+// Si el error trae warning SABR pero el error final es bot, manda
+// bot. Ojo: "Sign in to confirm your age" NO es bot-check (es edad
+// del vídeo) y sí cuenta como fallo.
+const BOT_CHECK_RE =
+  /sign in to confirm (?:you['’]re|you are) not a bot|confirm (?:you['’]re|you are) not a bot|not a bot[^\n]*(?:cookies|sign in)|(?:cookies|sign in)[^\n]*not a bot|bot[- ]?check/i;
+
+export const isBotCheckError = (err) => {
+  const text =
+    typeof err === "string"
+      ? err
+      : `${err?.message || ""} ${err?.tail || ""} ${err?.stderr || ""}`;
+  return BOT_CHECK_RE.test(text);
+};
+
+// [#MEJORAS-26] Sesión de outcomes de UNA pista: varios candidatos
+// del mismo canal para la misma pista son UNA muestra, no N (tres
+// vídeos del canal oficial caídos por el mismo muro no son tres
+// evidencias). Se acumula en memoria local de la llamada —sin
+// estado global, seguro con jobs concurrentes del servidor— y se
+// vuelca una vez al resolver la pista: éxito manda sobre fallo/SABR
+// previo del mismo canal (si un candidato rescata, no queda el
+// fallo duplicado), SABR manda sobre fallo genérico, y canales
+// distintos cuentan cada uno lo suyo.
+const OUTCOME_PRIORITY = { failure: 1, sabr: 2, success: 3 };
+
+export const createTrackOutcomeSession = (recordFn) => {
+  const pending = new Map();
+  let flushed = false;
+  return {
+    record: (candidate, outcome, { poorQuality = false } = {}) => {
+      if (!candidate || flushed) return;
+      const key =
+        channelKeyOf(candidate) || `candidate:${candidate.id || "?"}`;
+      const previous = pending.get(key);
+      if (!previous || OUTCOME_PRIORITY[outcome] > OUTCOME_PRIORITY[previous.outcome]) {
+        pending.set(key, { candidate, outcome, poorQuality });
+      } else if (outcome === previous.outcome && poorQuality) {
+        previous.poorQuality = true;
+      }
+    },
+    flush: () => {
+      if (flushed) return;
+      flushed = true;
+      for (const { candidate, outcome, poorQuality } of pending.values())
+        recordFn(candidate, outcome, { poorQuality });
+      pending.clear();
+    },
+  };
+};
+
 export const createSourceReputation = ({ cache, now = () => Date.now() } = {}) => {
   if (!cache) return null;
   const keyFor = (candidate) => {

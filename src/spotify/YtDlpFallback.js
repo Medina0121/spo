@@ -10,6 +10,10 @@ import { resolvePythonExecutable } from "../utils/python.js";
 import { sanitizeFileName } from "../utils/files.js";
 // [#FASE5-M12] Tokenizador de argv (también lo usa Config).
 import { tokenizeArgs } from "../utils/args.js";
+import {
+  createTrackOutcomeSession,
+  isBotCheckError,
+} from "../utils/sourceReputation.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RETAG_SCRIPT = path.join(__dirname, "..", "utils", "retag.py");
@@ -1850,6 +1854,7 @@ export default class YtDlpFallback {
     recordedSabr: 0,
     recordedPoorQuality: 0,
     deferredSabrProbe: 0,
+    ignoredBotCheck: 0,
     adjustmentsApplied: 0,
   };
 
@@ -1888,24 +1893,49 @@ export default class YtDlpFallback {
     return { enabled: true, ...this.#reputationStats };
   }
 
-  // [#MEJORAS-26] Clasifica y registra el resultado real de un
-  // intento: éxito verificado (calidad pobre si ffprobe midió
-  // <128 kbps), SABR, o fallo (bot-check incluido). Rate-limit,
-  // abort y techo no llegan aquí: no son culpa del canal.
-  #recordAttemptSuccess(entry, result) {
-    const kbps = result?.verification?.bitrateKbps;
-    this.recordSourceOutcome(entry.candidate, "success", {
-      poorQuality: typeof kbps === "number" && kbps < 128,
-    });
+  // [#MEJORAS-26] Sesión de outcomes de una pista: máximo una
+  // muestra por canal y pista, volcada al resolverla. Local a la
+  // llamada, sin estado global: jobs concurrentes no se mezclan.
+  #trackOutcomeSession() {
+    return createTrackOutcomeSession((candidate, outcome, opts) =>
+      this.recordSourceOutcome(candidate, outcome, opts),
+    );
   }
 
-  #recordAttemptFailure(entry, err) {
+  // [#MEJORAS-26] Clasifica y registra el fallo real de un intento.
+  // Bot-check, rate-limit, abort y techo NO se registran: son muro
+  // de IP/sesión o decisión del usuario, no culpa del canal (el
+  // bot-check con warning SABR también manda bot: no SABR ni fallo).
+  // Público para la fase por URL del orchestrator.
+  recordSourceFailure(candidate, err, session = null) {
+    if (
+      isBotCheckError(err) ||
+      err?.rateLimited ||
+      err?.name === "AbortError" ||
+      err?.code === "TRACK_SEARCH_TIMEOUT"
+    ) {
+      if (isBotCheckError(err)) this.#reputationStats.ignoredBotCheck++;
+      return false;
+    }
     const text = `${err?.message || ""} ${err?.tail || ""}`;
-    this.recordSourceOutcome(
-      entry.candidate,
-      err?.sabrOnly ? "sabr" : "failure",
-      { poorQuality: /bitrate \d+ kbps </i.test(text) },
-    );
+    const outcome = err?.sabrOnly ? "sabr" : "failure";
+    const opts = { poorQuality: /bitrate \d+ kbps </i.test(text) };
+    if (session) session.record(candidate, outcome, opts);
+    else this.recordSourceOutcome(candidate, outcome, opts);
+    return true;
+  }
+
+  #recordAttemptSuccess(entry, result, session = null) {
+    const kbps = result?.verification?.bitrateKbps;
+    const opts = {
+      poorQuality: typeof kbps === "number" && kbps < 128,
+    };
+    if (session) session.record(entry.candidate, "success", opts);
+    else this.recordSourceOutcome(entry.candidate, "success", opts);
+  }
+
+  #recordAttemptFailure(entry, err, session = null) {
+    this.recordSourceFailure(entry.candidate, err, session);
   }
 
   // SABR predicho que no hizo falta intentar porque un descargable
@@ -2762,6 +2792,11 @@ export default class YtDlpFallback {
       genre: meta.genre || null,
       composer: meta.composer || null,
     };
+    // [#MEJORAS-26] Una muestra de reputación por canal en esta
+    // pista, aunque se intenten varios candidatos suyos. Si la
+    // pista muere por rate-limit/abort/techo, lo acumulado no se
+    // vuelca: perder una muestra es conservador, castigar de más no.
+    const outcomeSession = this.#trackOutcomeSession();
 
     // [#MEJORAS-17] Techo por pista (solo servidor): el config del
     // job lo inyecta el runner (server.max_track_search_ms); en el
@@ -3029,11 +3064,14 @@ export default class YtDlpFallback {
         );
       },
       {
-        onSuccess: (entry, result) => this.#recordAttemptSuccess(entry, result),
+        onSuccess: (entry, result) => {
+          this.#recordAttemptSuccess(entry, result, outcomeSession);
+          outcomeSession.flush();
+        },
         onDeferred: (entry) => this.#recordDeferredSabr(entry),
         onFailure: (entry, err, attempt) => {
           const { candidate } = entry;
-          this.#recordAttemptFailure(entry, err);
+          this.#recordAttemptFailure(entry, err, outcomeSession);
           this.#logger.warn(
             `     ⚠️ Descarga del elegido falló (intento ${attempt}/${MAX_CANDIDATE_DOWNLOAD_ATTEMPTS}, ${candidate.id}): ${err.message.split("\n")[0]}. Probando siguiente aceptable del pool.`,
           );
@@ -3054,6 +3092,8 @@ export default class YtDlpFallback {
       };
     }
     let sabrFailure = outcome.sabrFailure;
+    let downloadFailure = outcome.lastError || null;
+    let downloadAttempts = outcome.attempts || 0;
 
     // [#SABR-ALTERNO] Capa pool ampliado: el aceptable era SABR y el
     // pool no trajo otro descargable (o los intentos se agotaron).
@@ -3124,12 +3164,14 @@ export default class YtDlpFallback {
           },
           {
             limit: MAX_SABR_EXPANSION_DOWNLOADS,
-            onSuccess: (entry, result) =>
-              this.#recordAttemptSuccess(entry, result),
+            onSuccess: (entry, result) => {
+              this.#recordAttemptSuccess(entry, result, outcomeSession);
+              outcomeSession.flush();
+            },
             onDeferred: (entry) => this.#recordDeferredSabr(entry),
             onFailure: (entry, err, attempt) => {
               const { candidate } = entry;
-              this.#recordAttemptFailure(entry, err);
+              this.#recordAttemptFailure(entry, err, outcomeSession);
               this.#logger.warn(
                 `     ⚠️ Alterno SABR fallo (intento ${attempt}/${MAX_SABR_EXPANSION_DOWNLOADS}, ${candidate.id}): ${err.message.split("\n")[0]}`,
               );
@@ -3137,6 +3179,9 @@ export default class YtDlpFallback {
             },
           },
         );
+        downloadAttempts += expandedOutcome.attempts || 0;
+        if (expandedOutcome.lastError)
+          downloadFailure = expandedOutcome.lastError;
         if (expandedOutcome.result) {
           return {
             ...expandedOutcome.result,
@@ -3162,9 +3207,24 @@ export default class YtDlpFallback {
     for (const q of queries) {
       this.#diskCache.delete(`search::${q.source}::8::${q.query}`);
     }
+    outcomeSession.flush();
     // [#FASE7-SABR] El mejor candidato era el correcto pero su vídeo es
     // SABR-only: el motivo real no es "sin match".
     if (sabrFailure) throw sabrFailure;
+    // [#MEJORAS-26] Hubo candidato elegido e intentos reales: el
+    // motivo es el fallo de descarga (bot/SABR/red), no el rechazo
+    // de otro candidato que quedó en el pool ("artista no coincide"
+    // mentía en Cumbia tras 3 bot-checks del canal oficial). Se
+    // conserva el código YTDLP_NO_MATCH que ya espera el resto.
+    if (downloadFailure) {
+      const firstLine = String(downloadFailure.message || downloadFailure)
+        .split("\n")[0]
+        .trim();
+      throw new AppError(
+        `Descarga falló para "${clean}" tras ${downloadAttempts} intento(s): ${firstLine}`,
+        "YTDLP_NO_MATCH",
+      );
+    }
     if (pooled.size === 0) {
       throw new AppError(`Sin candidatos para "${clean}"`, "YTDLP_NO_MATCH");
     }

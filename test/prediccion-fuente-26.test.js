@@ -15,6 +15,8 @@ import YtDlpFallback, {
 import {
   channelKeyOf,
   createSourceReputation,
+  createTrackOutcomeSession,
+  isBotCheckError,
   reputationAdjustmentFromRecord,
 } from "../src/utils/sourceReputation.js";
 import PersistentCache from "../src/utils/PersistentCache.js";
@@ -362,5 +364,99 @@ describe("26 registro y persistencia", () => {
       }),
     );
     assert.throws(() => new Config({ configPath }), /source_reputation/);
+  });
+});
+
+describe("26 reputación: bot-check no castiga y una pista = una muestra", () => {
+  const botError = () => {
+    const err = new Error(
+      "ERROR: [youtube] abc: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication.",
+    );
+    err.tail = err.message;
+    return err;
+  };
+
+  const makeFallback = (reputation) =>
+    new YtDlpFallback({
+      config: { get: (k, fallback) => fallback },
+      logger: silentLogger,
+      reputation,
+    });
+
+  it("clasifica bot-check (con cookies) pero no edad ni fallo genérico", () => {
+    assert.equal(isBotCheckError(botError()), true);
+    assert.equal(
+      isBotCheckError("Sign in to confirm you’re not a bot"),
+      true,
+    );
+    assert.equal(isBotCheckError("Sign in to confirm your age"), false);
+    assert.equal(isBotCheckError("Video unavailable"), false);
+  });
+
+  it("bot-check no se registra en reputación", () => {
+    const reputation = createSourceReputation({ cache: fakeCache() });
+    const fb = makeFallback(reputation);
+    const c = cand("a", "Cumbias Poblanas");
+    assert.equal(fb.recordSourceFailure(c, botError()), false);
+    assert.equal(reputation.describe(c).attempts, 0);
+    assert.equal(fb.reputationReport().ignoredBotCheck, 1);
+    assert.equal(fb.reputationReport().recordedFailure, 0);
+  });
+
+  it("bot-check con warning SABR tampoco registra SABR ni fallo", () => {
+    const reputation = createSourceReputation({ cache: fakeCache() });
+    const fb = makeFallback(reputation);
+    const c = cand("a", "Cumbias Poblanas");
+    const err = botError();
+    err.sabrOnly = true;
+    err.tail = `WARNING: SABR streaming\n${err.message}`;
+    assert.equal(fb.recordSourceFailure(c, err), false);
+    const info = reputation.describe(c);
+    assert.equal(info.sabr, 0);
+    assert.equal(info.failures, 0);
+    assert.equal(info.attempts, 0);
+  });
+
+  it("3 candidatos del mismo canal y pista = 1 muestra", () => {
+    const recorded = [];
+    const session = createTrackOutcomeSession((candidate, outcome, opts) =>
+      recorded.push({ id: candidate.id, outcome, ...opts }),
+    );
+    for (const id of ["a", "b", "c"])
+      session.record(cand(id, "Cumbias Poblanas"), "failure");
+    session.flush();
+    session.flush();
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0].outcome, "failure");
+  });
+
+  it("éxito posterior del mismo canal no deja fallo+éxito duplicados", () => {
+    const recorded = [];
+    const session = createTrackOutcomeSession((candidate, outcome, opts) =>
+      recorded.push({ id: candidate.id, outcome, ...opts }),
+    );
+    session.record(cand("a", "Canal A"), "failure", { poorQuality: true });
+    session.record(cand("b", "Canal A"), "sabr");
+    session.record(cand("c", "Canal A"), "success");
+    session.flush();
+    assert.deepEqual(recorded, [
+      { id: "c", outcome: "success", poorQuality: false },
+    ]);
+  });
+
+  it("canales distintos en la misma pista sí cuentan cada uno", () => {
+    const recorded = [];
+    const session = createTrackOutcomeSession((candidate, outcome) =>
+      recorded.push({ uploader: candidate.uploader, outcome }),
+    );
+    session.record(cand("a", "Canal A"), "failure");
+    session.record(cand("b", "Canal B"), "failure");
+    session.record(cand("c", "Canal A"), "failure");
+    session.flush();
+    assert.equal(recorded.length, 2);
+    assert.deepEqual(
+      recorded.map((r) => r.uploader).sort(),
+      ["Canal A", "Canal B"],
+    );
   });
 });

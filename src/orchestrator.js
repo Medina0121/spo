@@ -858,17 +858,9 @@ async function urlFallbackPhase(
           return { url, ok: true, file: result.file };
         } catch (err) {
           const reason = classifyYtDlpFailure(err.tail || err.message || "");
-          if (probed && !err?.rateLimited && err?.name !== "AbortError") {
-            fallback.recordSourceOutcome?.(
-              probed,
-              err?.sabrOnly ? "sabr" : "failure",
-              {
-                poorQuality: /bitrate \d+ kbps </i.test(
-                  `${err.message || ""} ${err.tail || ""}`,
-                ),
-              },
-            );
-          }
+          // [#MEJORAS-26] recordSourceFailure clasifica: bot-check,
+          // rate-limit y abort no castigan al canal.
+          if (probed) fallback.recordSourceFailure?.(probed, err);
           return { url, ok: false, error: err.message, reason };
         }
     },
