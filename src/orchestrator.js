@@ -1737,6 +1737,7 @@ async function buildPipeline(
     processFactory,
     logger,
     diskCache: metadataCache,
+    pathfinderHash: config.get("spotify.pathfinder_hash"),
   });
   const downloader =
     deps.downloader ??
