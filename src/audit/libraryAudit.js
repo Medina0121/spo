@@ -35,6 +35,12 @@ import {
   fingerprintSimilarity,
 } from "../utils/audioFingerprint.js";
 import {
+  isPoorSpectrum,
+  measureSpectrumFile,
+  SPECTRUM_DEFAULT_DROP_THRESHOLD_DB,
+  SPECTRUM_DEFAULT_SLOPE_THRESHOLD_DB,
+} from "../utils/spectrumQuality.js";
+import {
   AUDIO_EXT_RE,
   ensureDir,
   listAudioFiles,
@@ -103,6 +109,30 @@ export const qualityFinding = (probe) => {
   return null;
 };
 
+// [#MEJORAS-22] Fuente pobre por espectro, SOLO reporte: regla
+// combinada calibrada con la biblioteca real (slope < -30 dB y
+// drop < -8 dB marcó 2/398; un umbral simple marcaría 10-23%
+// porque YouTube ya corta agudos). Severidad baja y fuera de
+// todo plan --fix: es sospecha para revisar, no orden de
+// re-descargar (la fuente nueva puede traer el mismo corte).
+export const spectrumFinding = (spectrum, thresholds = {}) => {
+  if (!isPoorSpectrum(spectrum, thresholds)) return null;
+  return {
+    ...finding(
+      "baja",
+      "espectro-fuente-pobre",
+      `espectro de fuente pobre (pendiente 14→20 kHz ${spectrum.slope14to20} dB, ` +
+        `caída 16→20 kHz ${spectrum.drop16to20} dB): posible re-encode de fuente ` +
+        "con agudos cortados; solo reporte, no entra a --fix",
+    ),
+    spectrum: {
+      slope14to20: spectrum.slope14to20,
+      drop16to20: spectrum.drop16to20,
+      high16: spectrum.high16 ?? null,
+    },
+  };
+};
+
 // Subtítulo entre paréntesis/corchetes no es otra canción:
 // "Loco" en disco contra "Loco (Tu Forma De Ser)" en Spotify (y al
 // revés) es la misma pista; el nombre de archivo además ya viene
@@ -131,7 +161,7 @@ const titleCoverageOf = (expectedTitle, actualTitle) => {
 // Clasifica una pista esperada contra el archivo encontrado (o su
 // ausencia), el probe ffprobe y el texto del .lrc. Función pura:
 // los tests la alimentan con fixtures sin tocar disco ni red.
-export const auditTrack = ({ track, file = null, probe = null, lrcText = null, plainLyrics = false, duplicates = [], internal = false, silence = null }) => {
+export const auditTrack = ({ track, file = null, probe = null, lrcText = null, plainLyrics = false, duplicates = [], internal = false, silence = null, spectrum = null, spectrumThresholds = {} }) => {
   const meta = metaFromSpotifyTrack(track);
   const findings = [];
   if (!file) {
@@ -246,6 +276,8 @@ export const auditTrack = ({ track, file = null, probe = null, lrcText = null, p
   }
   const quality = qualityFinding(probe);
   if (quality) findings.push(quality);
+  const spectrumSuspect = spectrumFinding(spectrum, spectrumThresholds);
+  if (spectrumSuspect) findings.push(spectrumSuspect);
   // [#MEJORAS-25] Silencio casi total en bordes: solo se detecta
   // cuando la auditoría lo pide (--fix-silence), porque decodificar
   // cada archivo con silencedetect cuesta. Severidad baja: no es
@@ -292,7 +324,7 @@ export const auditTrack = ({ track, file = null, probe = null, lrcText = null, p
       findings.push(finding("media", "lrc-otra-version", `.lrc sospechoso de otra versión: ${suspect}`));
     }
   }
-  return { track, meta, file, probe, findings, silence };
+  return { track, meta, file, probe, findings, silence, spectrum };
 };
 
 export const worstSeverity = (findings) =>
@@ -687,6 +719,112 @@ const attachIdentity = (entries, identity, unavailableReason) => {
   }
 };
 
+// [#MEJORAS-22] Espectro solo sobre las pistas auditadas: con URLs
+// son los archivos principales de esas pistas (no toda la
+// biblioteca, a diferencia de la huella); sin URLs, la biblioteca
+// completa. Caché por ruta+mtime+tamaño en spectrum-cache.json:
+// la primera auditoría completa decodifica todo (~7 min en
+// Termux para 398 pistas) y las siguientes casi no cuestan.
+// Concurrencia 2, progreso cada 25, guardado de caché cada 50
+// mediciones para sobrevivir interrupciones. Sin ffmpeg se
+// detecta en el primer archivo y no se insiste; un error por
+// pista se cuenta y la auditoría sigue. Nada de esto entra a
+// --fix ni al scoring.
+export const measureSpectrumForEntries = async ({
+  entries,
+  musicDir,
+  spectrum = null,
+}) => {
+  if (!spectrum?.enabled) return null;
+  const thresholds = {
+    slopeThresholdDb:
+      spectrum.slopeThresholdDb ?? SPECTRUM_DEFAULT_SLOPE_THRESHOLD_DB,
+    dropThresholdDb:
+      spectrum.dropThresholdDb ?? SPECTRUM_DEFAULT_DROP_THRESHOLD_DB,
+  };
+  const measureFn = spectrum.measureFn ?? measureSpectrumFile;
+  const cache = spectrum.cache ?? null;
+  const files = [...new Set(entries.map((e) => e.file).filter(Boolean))];
+  const summary = {
+    enabled: true,
+    files: files.length,
+    measured: 0,
+    fromCache: 0,
+    skipped: 0,
+    flagged: 0,
+    thresholds,
+    unavailableReason: null,
+  };
+  const metricsByFile = new Map();
+  let unavailableReason = null;
+  let done = 0;
+  let sinceSave = 0;
+  const measureOne = async (file) => {
+    const full = path.join(musicDir, file);
+    let stat = null;
+    try {
+      stat = fs.statSync(full);
+    } catch {
+      summary.skipped++;
+      return;
+    }
+    const cacheKey = `spectrum::${file}::${Math.round(stat.mtimeMs)}::${stat.size}`;
+    const cached = cache?.get(cacheKey);
+    if (cached && Number.isFinite(cached.slope14to20)) {
+      metricsByFile.set(file, cached);
+      summary.fromCache++;
+      return;
+    }
+    if (unavailableReason) {
+      summary.skipped++;
+      return;
+    }
+    let result = null;
+    try {
+      result = await measureFn(full);
+    } catch (err) {
+      result = { skipped: true, reason: err.message };
+    }
+    if (result?.skipped || !Number.isFinite(result?.slope14to20)) {
+      if (result?.unavailable) unavailableReason = result.reason;
+      summary.skipped++;
+      return;
+    }
+    metricsByFile.set(file, result);
+    summary.measured++;
+    cache?.set(cacheKey, result);
+    sinceSave++;
+    if (sinceSave >= 50) {
+      cache?.save?.();
+      sinceSave = 0;
+    }
+  };
+  const withProgress = async (file) => {
+    await measureOne(file);
+    done++;
+    if (done % 25 === 0 || done === files.length) {
+      spectrum.onProgress?.(done, files.length);
+    }
+  };
+  if (files.length > 0) {
+    await withProgress(files[0]);
+    await mapBounded(files.slice(1), 2, withProgress);
+  }
+  cache?.save?.();
+  summary.unavailableReason = unavailableReason;
+  for (const entry of entries) {
+    if (!entry.file) continue;
+    const metrics = metricsByFile.get(entry.file) ?? null;
+    entry.spectrum = metrics;
+    const suspect = spectrumFinding(metrics, thresholds);
+    if (suspect) {
+      entry.findings.push(suspect);
+      summary.flagged++;
+    }
+  }
+  return summary;
+};
+
 // Auditoría contra metadata esperada de Spotify (playlist/track).
 export const auditExpectedTracks = async ({
   tracks,
@@ -696,6 +834,7 @@ export const auditExpectedTracks = async ({
   fingerprintCache = null,
   fingerprintFileFn = fingerprintFile,
   detectSilenceFn = null,
+  spectrum = null,
 }) => {
   const relativeFiles = fs.existsSync(musicDir) ? listAudioFiles(musicDir) : [];
   // Dos pasadas: primero el archivo principal de cada pista. Un
@@ -740,7 +879,12 @@ export const auditExpectedTracks = async ({
   });
   const identity = analyzeIdentity(records);
   attachIdentity(entries, identity, unavailableReason);
-  return buildReport({ mode: "spotify", musicDir, entries, relativeFiles, identity });
+  const spectrumSummary = await measureSpectrumForEntries({
+    entries,
+    musicDir,
+    spectrum,
+  });
+  return buildReport({ mode: "spotify", musicDir, entries, relativeFiles, identity, spectrumSummary });
 };
 
 // Auditoría interna de toda la carpeta sin URLs: lo esperado sale
@@ -754,6 +898,7 @@ export const auditWholeLibrary = async ({
   fingerprintCache = null,
   fingerprintFileFn = fingerprintFile,
   detectSilenceFn = null,
+  spectrum = null,
 }) => {
   const relativeFiles = fs.existsSync(musicDir) ? listAudioFiles(musicDir) : [];
   const entries = await mapBounded(relativeFiles, concurrency, async (file) => {
@@ -786,10 +931,15 @@ export const auditWholeLibrary = async ({
   });
   const identity = analyzeIdentity(records);
   attachIdentity(entries, identity, unavailableReason);
-  return buildReport({ mode: "biblioteca", musicDir, entries, relativeFiles, identity });
+  const spectrumSummary = await measureSpectrumForEntries({
+    entries,
+    musicDir,
+    spectrum,
+  });
+  return buildReport({ mode: "biblioteca", musicDir, entries, relativeFiles, identity, spectrumSummary });
 };
 
-export const buildReport = ({ mode, musicDir, entries, relativeFiles, identity = null }) => {
+export const buildReport = ({ mode, musicDir, entries, relativeFiles, identity = null, spectrumSummary = null }) => {
   const bySeverity = { alta: 0, media: 0, baja: 0, info: 0 };
   const byCode = {};
   let ok = 0;
@@ -814,6 +964,7 @@ export const buildReport = ({ mode, musicDir, entries, relativeFiles, identity =
       bySeverity,
       byCode,
       identity: identity?.summary ?? null,
+      spectrum: spectrumSummary,
     },
     duplicateClusters: identity?.duplicateClusters ?? [],
     duplicateClusterSimilarities: identity?.duplicateClusterSimilarities ?? [],
@@ -833,6 +984,7 @@ export const buildReport = ({ mode, musicDir, entries, relativeFiles, identity =
         : null,
       severity: worstSeverity(entry.findings),
       silence: entry.silence ?? null,
+      spectrum: entry.spectrum ?? null,
       findings: entry.findings,
     })),
   };
@@ -858,6 +1010,17 @@ export const formatAuditReport = (report) => {
         `ISRC en ${id.isrc.withIsrc}/${id.isrc.total}` +
         (id.isrc.percent != null ? ` (${id.isrc.percent}%)` : "") +
         ". Solo reporte: la huella no entra a --fix.",
+    );
+  }
+  if (s.spectrum) {
+    const sp = s.spectrum;
+    lines.push(
+      sp.unavailableReason
+        ? `   Espectro: ${sp.unavailableReason}, sin medición de fuente pobre.`
+        : `   Espectro: ${sp.measured + sp.fromCache}/${sp.files} archivo(s) medido(s)` +
+            ` (${sp.fromCache} de caché), ${sp.flagged} con sospecha de fuente pobre` +
+            ` (pendiente < ${sp.thresholds.slopeThresholdDb} dB y caída < ${sp.thresholds.dropThresholdDb} dB).` +
+            " Solo reporte: no entra a --fix.",
     );
   }
   for (const t of report.tracks) {

@@ -146,6 +146,12 @@ const DEFAULTS = {
   // se aplica con --audit --fix-silence explícito; enabled=false
   // lo apaga incluso con la bandera.
   silence: { enabled: true, threshold_db: -50, min_seconds: 2 },
+  // [#MEJORAS-22] Espectro de fuente pobre, solo hallazgo de
+  // auditoría (nunca scoring ni --fix). Regla combinada calibrada
+  // con la biblioteca real: slope < -30 dB y drop < -8 dB marcó
+  // 2/398. Caché en logs/spectrum-cache.json; enabled=false =
+  // comportamiento anterior exacto, sin medir ni escribir caché.
+  spectrum: { enabled: true, slope_threshold_db: -30, drop_threshold_db: -8 },
   deezer: {
     enabled: false,
     arl: "",
@@ -282,7 +288,7 @@ export class Config {
   }
 
   #validate() {
-    for (const key of ["spotify", "paths", "logging", "deezer", "server", "library", "watch", "source_reputation", "whisper", "silence"]) {
+    for (const key of ["spotify", "paths", "logging", "deezer", "server", "library", "watch", "source_reputation", "whisper", "silence", "spectrum"]) {
       if (!this.#config[key]) {
         throw new AppError(`Falta la sección "${key}"`, "INVALID_CONFIG");
       }
@@ -395,7 +401,8 @@ export class Config {
     );
     checkKeys(this.#rawUser.whisper, Object.keys(DEFAULTS.whisper), "whisper.");
     checkKeys(this.#rawUser.silence, Object.keys(DEFAULTS.silence), "silence.");
-    for (const [section, key] of [["whisper", "enabled"], ["silence", "enabled"]]) {
+    checkKeys(this.#rawUser.spectrum, Object.keys(DEFAULTS.spectrum), "spectrum.");
+    for (const [section, key] of [["whisper", "enabled"], ["silence", "enabled"], ["spectrum", "enabled"]]) {
       if (
         this.#rawUser[section]?.[key] !== undefined &&
         typeof this.#rawUser[section][key] !== "boolean"
@@ -490,6 +497,8 @@ export class Config {
     rawNum("whisper.timeout_factor", { min: 0.5 });
     rawNum("silence.threshold_db", { min: -90, max: -20 });
     rawNum("silence.min_seconds", { min: 0.5 });
+    rawNum("spectrum.slope_threshold_db", { min: -80, max: 0 });
+    rawNum("spectrum.drop_threshold_db", { min: -40, max: 0 });
     rawNum("spotify.threads", { integer: true, min: 1, max: 16 });
     rawNum("spotify.lyrics_timeout_ms", { min: 1 });
     rawNum("spotify.lyrics_missing_cache_ttl_ms", { min: 0 });
