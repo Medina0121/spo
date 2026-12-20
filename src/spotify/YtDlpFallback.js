@@ -37,10 +37,17 @@ export function sanitizeQuery(name) {
 
 export function splitArtistTitle(name) {
   const clean = sanitizeQuery(name);
-  const dash = clean.match(/^(.+?)\s*[-–—]\s*(.+)$/);
+  // Preferir el separador espaciado "Artista - Título": artistas con
+  // guion sin espacios (C-Kan, In-Grid, Haus-A-Holics) no se parten
+  // en su primer guion. Solo sin separador espaciado se cae al guion
+  // pegado de candidatos tipo "Artista-Título".
+  const dash =
+    clean.match(/^(.+?)\s+[-\u2013\u2014]\s+(.+)$/) ??
+    clean.match(/^(.+?)\s*[-\u2013\u2014]\s*(.+)$/);
   if (dash) return { artist: dash[1].trim(), title: dash[2].trim(), clean };
   return { artist: "", title: clean, clean };
 }
+
 
 // [#FIX-ARTIST-LIG] Ligaduras latinas (œ/æ/ø/ß) NO se descomponen con
 // NFD: "Mœnia" quedaba "mœnia" y nunca matcheaba "Moenia" de YouTube.

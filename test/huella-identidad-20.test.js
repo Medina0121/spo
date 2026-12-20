@@ -13,8 +13,10 @@ import {
   fingerprintSimilarity,
   parseFpcalcOutput,
 } from "../src/utils/audioFingerprint.js";
+import { splitArtistTitle } from "../src/spotify/YtDlpFallback.js";
 import {
   analyzeIdentity,
+  auditTrack,
   auditWholeLibrary,
   fingerprintLibrary,
   planFix,
@@ -300,5 +302,88 @@ describe("identidad: caché y auditoría completa", () => {
     assert.equal(report.summary.identity.duplicateClusters, 1);
     assert.equal(report.summary.byCode["duplicado-huella"], 2);
     assert.equal(report.tracks[0].probe.isrc, "USXX10000001");
+  });
+});
+
+describe("correcciones tras primera auditoría real", () => {
+  it("splitArtistTitle respeta guion en el artista", () => {
+    for (const [name, artist, title] of [
+      ["Haus-A-Holics - Que Pasa", "Haus-A-Holics", "Que Pasa"],
+      ["In-Grid - Tu Es Foutu - Radio Edit", "In-Grid", "Tu Es Foutu - Radio Edit"],
+      ["C-Kan - Viajando en una Nube", "C-Kan", "Viajando en una Nube"],
+      ["MC Magic, C-Kan - Loco", "MC Magic, C-Kan", "Loco"],
+    ]) {
+      const parsed = splitArtistTitle(name);
+      assert.equal(parsed.artist, artist, name);
+      assert.equal(parsed.title, title, name);
+    }
+  });
+
+  it("splitArtistTitle cae a guion pegado sin separador espaciado", () => {
+    const parsed = splitArtistTitle("Artista-Título");
+    assert.equal(parsed.artist, "Artista");
+    assert.equal(parsed.title, "Título");
+  });
+
+  it("interna: descalce tags/nombre es media, sin falsos alta", () => {
+    const entry = auditTrack({
+      track: {
+        artist: "Rauw Alejandro, Chencho Corleone, KEVVO",
+        artists: ["Rauw Alejandro", "Chencho Corleone", "KEVVO"],
+        name: "El Efecto - Remix",
+        duration: 200,
+      },
+      file: "Todo/Rauw Alejandro - El Efecto - Remix.opus",
+      probe: {
+        codec: "opus", bitrateKbps: 141, duration: 200, size: 4_000_000,
+        tags: { title: "El Efecto", artist: "Rauw Alejandro" },
+      },
+      lrcText: "[00:01.00] hola\n",
+      internal: true,
+    });
+    const codes = entry.findings.map((f) => f.code);
+    assert.ok(codes.includes("descalce-tags-nombre"));
+    assert.ok(!codes.includes("posible-otra-cancion"));
+    assert.ok(!codes.includes("invitado-no-pedido"));
+    assert.ok(!codes.includes("mix-no-pedido"));
+    assert.ok(entry.findings.every((f) => f.severity !== "alta"));
+    assert.match(entry.findings[0].message, /sin referencia Spotify/);
+  });
+
+  it("Spotify: el mismo descalce conserva alta", () => {
+    const entry = auditTrack({
+      track: {
+        artist: "Rauw Alejandro",
+        artists: ["Rauw Alejandro"],
+        name: "El Amor",
+        duration: 200,
+      },
+      file: "Todo/Rauw Alejandro - Llueve El Amor.opus",
+      probe: {
+        codec: "opus", bitrateKbps: 141, duration: 200, size: 4_000_000,
+        tags: { title: "Llueve El Amor", artist: "Rauw Alejandro" },
+      },
+      lrcText: "[00:01.00] hola\n",
+    });
+    assert.ok(entry.findings.some(
+      (f) => f.code === "posible-otra-cancion" && f.severity === "alta",
+    ));
+  });
+
+  it("duplicado-huella muestra similitud en mensaje y cluster JSON", () => {
+    const a = makeFingerprint(42);
+    const identity = analyzeIdentity([
+      { file: "Todo/El Clavo.opus", isrc: null, fingerprint: a },
+      { file: "Todo/El Clavo - Remix.opus", isrc: null, fingerprint: reencode(a) },
+    ]);
+    const finding = (identity.findingsByFile.get("Todo/El Clavo.opus") || [])
+      .find((f) => f.code === "duplicado-huella");
+    assert.match(finding.message, /\(\d+(\.\d+)?%\)/);
+    assert.equal(identity.duplicateClusters.length, 1);
+    assert.deepEqual(identity.duplicateClusters[0], [
+      "Todo/El Clavo.opus",
+      "Todo/El Clavo - Remix.opus",
+    ]);
+    assert.ok(identity.duplicateClusterSimilarities[0][0].similarity >= 90);
   });
 });

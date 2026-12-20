@@ -131,7 +131,7 @@ const titleCoverageOf = (expectedTitle, actualTitle) => {
 // Clasifica una pista esperada contra el archivo encontrado (o su
 // ausencia), el probe ffprobe y el texto del .lrc. Función pura:
 // los tests la alimentan con fixtures sin tocar disco ni red.
-export const auditTrack = ({ track, file = null, probe = null, lrcText = null, plainLyrics = false, duplicates = [] }) => {
+export const auditTrack = ({ track, file = null, probe = null, lrcText = null, plainLyrics = false, duplicates = [], internal = false }) => {
   const meta = metaFromSpotifyTrack(track);
   const findings = [];
   if (!file) {
@@ -160,6 +160,21 @@ export const auditTrack = ({ track, file = null, probe = null, lrcText = null, p
       { title: stripParentheticalSegments(title), artist },
       meta,
     );
+    if (internal) {
+      // Sin referencia Spotify, lo esperado sale del propio archivo:
+      // un descalce tags/nombre es solo eso, un descalce. No se puede
+      // declarar otra canción, invitado no pedido ni mix en alta.
+      if (extra.length > 0 || titleCoverageOf(meta.title, title) < 0.7) {
+        findings.push(
+          finding(
+            "media",
+            "descalce-tags-nombre",
+            `descalce ${source}/nombre sin referencia Spotify: "${title}" vs "${meta.title}"`,
+          ),
+        );
+      }
+      continue;
+    }
     if (extra.length > 0) {
       findings.push(
         finding(
@@ -253,7 +268,7 @@ export const auditTrack = ({ track, file = null, probe = null, lrcText = null, p
     };
     const suspect = inspectExistingLrcVersion(lrcText, wanted);
     const check = validateLrc(lrcText, meta.duration ?? probe?.duration ?? null);
-    if (suspect && /invitado/.test(suspect)) {
+    if (suspect && /invitado/.test(suspect) && !internal) {
       findings.push(finding("alta", "lrc-otra-version", `.lrc sospechoso de otra versión: ${suspect}`));
     } else if (!check.ok) {
       findings.push(finding("media", "lrc-invalida", `.lrc inválido: ${check.reason}`));
@@ -482,16 +497,39 @@ export const analyzeIdentity = (records) => {
     if (!clustersByRoot.has(root)) clustersByRoot.set(root, []);
     clustersByRoot.get(root).push(idx);
   });
-  const duplicateClusters = [...clustersByRoot.values()]
-    .filter((members) => members.length > 1)
-    .map((members) => members.map((idx) => usable[idx].file));
+  const similarityByPair = new Map(
+    pairs
+      .filter((pair) => !pair.isrcConflict)
+      .map((pair) => [`${pair.i}:${pair.j}`, pair.similarity]),
+  );
+  const similarityOf = (a, b) =>
+    similarityByPair.get(a < b ? `${a}:${b}` : `${b}:${a}`) ?? null;
+  const duplicateMembers = [...clustersByRoot.values()].filter(
+    (members) => members.length > 1,
+  );
+  const duplicateClusters = duplicateMembers.map((members) =>
+    members.map((idx) => usable[idx].file),
+  );
+  const duplicateClusterSimilarities = duplicateMembers.map((members) =>
+    members.flatMap((a, pos) =>
+      members.slice(pos + 1).map((b) => ({
+        files: [usable[a].file, usable[b].file],
+        similarity: similarityOf(a, b),
+      })),
+    ),
+  );
   for (const members of clustersByRoot.values()) {
     if (members.length < 2) continue;
     const isrcs = [...new Set(members.map((idx) => usable[idx].isrc).filter(Boolean))];
     for (const idx of members) {
       const others = members
         .filter((other) => other !== idx)
-        .map((other) => usable[other].file);
+        .map((other) => {
+          const similarity = similarityOf(idx, other);
+          return similarity == null
+            ? usable[other].file
+            : `${usable[other].file} (${similarity}%)`;
+        });
       addFinding(
         usable[idx].file,
         finding(
@@ -547,6 +585,7 @@ export const analyzeIdentity = (records) => {
       },
     },
     duplicateClusters,
+    duplicateClusterSimilarities,
   };
 };
 
@@ -710,7 +749,7 @@ export const auditWholeLibrary = async ({
       list_name: path.dirname(file) === "." ? null : path.dirname(file),
     };
     const { lrcText, plainLyrics } = readSiblingLyrics(full);
-    return auditTrack({ track, file, probe, lrcText, plainLyrics });
+    return auditTrack({ track, file, probe, lrcText, plainLyrics, internal: true });
   });
   const probeByFile = new Map(entries.map((e) => [e.file, e.probe]));
   const { records, unavailableReason } = await fingerprintLibrary({
@@ -753,6 +792,7 @@ export const buildReport = ({ mode, musicDir, entries, relativeFiles, identity =
       identity: identity?.summary ?? null,
     },
     duplicateClusters: identity?.duplicateClusters ?? [],
+    duplicateClusterSimilarities: identity?.duplicateClusterSimilarities ?? [],
     tracks: entries.map((entry) => ({
       name: displayNameOf(entry.track),
       collection: entry.track.list_name || null,
