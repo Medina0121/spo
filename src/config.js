@@ -137,6 +137,11 @@ const DEFAULTS = {
   // corrida; min_coverage es la puerta anti-otra-versión.
   whisper: {
     enabled: true,
+    // Alcance: "run" (default) solo pistas descargadas/reutilizadas
+    // en esta corrida; "library" también existentes con letra plana.
+    // Una corrida normal de relleno no debe quemar CPU en viejas:
+    // biblioteca solo explícito (--whisper-library/--fix-lyrics).
+    scope: "run",
     binary: "",
     model: "",
     threads: 4,
@@ -412,6 +417,12 @@ export class Config {
       ) {
         errors.push(`${section}.${key} debe ser true o false`);
       }
+    }
+    if (
+      this.#rawUser.whisper?.scope !== undefined &&
+      !["run", "library"].includes(this.#rawUser.whisper.scope)
+    ) {
+      errors.push('whisper.scope debe ser "run" o "library"');
     }
     for (const key of ["binary", "model", "language"]) {
       if (
