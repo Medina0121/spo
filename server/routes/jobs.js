@@ -66,7 +66,7 @@ import path from "node:path";
 import { ZipArchive } from "archiver";
 import { parseAllowedSpotifyUrl } from "../lib/spotifyAllowlist.js";
 import { createRateLimiter, createSseLimiter } from "../lib/rateLimit.js";
-import { sanitizeFileName } from "../../src/utils/files.js";
+import { sanitizeCollectionName, sanitizeFileName } from "../../src/utils/files.js";
 import { attachJobStream } from "../lib/sse.js";
 import { isTerminal } from "../lib/jobStore.js";
 import {
@@ -288,6 +288,23 @@ export function createJobsRouter({
       });
     }
 
+    // Huella del payload de la operación para idempotencia/dedupe:
+    // mismo kind+url con otras actions/knownTracks NO es la misma
+    // operación. El request vive en memoria (_request); si ya no
+    // está (reinicio, job terminal viejo) no se puede comparar y
+    // manda url+kind, como antes.
+    const operationFingerprint = (op) =>
+      JSON.stringify({
+        kind: op.kind,
+        knownTracks: op.knownTracks ?? [],
+        actions: op.actions ?? [],
+        options: op.options ?? {},
+      });
+    const sameOperationPayload = (job) => {
+      const prev = jobStore.peekRequest(job.id);
+      return !prev || operationFingerprint(prev) === operationFingerprint(operation);
+    };
+
     // API v2 idempotencia: mismo principal + clientOperationId
     // devuelve el job ya creado (200, deduplicated:true) sin crear
     // otro ni consumir rate-limit. La clave vive mientras el job
@@ -302,7 +319,11 @@ export function createJobsRouter({
             (j.ownerPrincipal ?? LOCAL_PRINCIPAL) === principal,
         );
       if (existing) {
-        if (existing.url !== canonical || existing.operation?.kind !== operation.kind) {
+        if (
+          existing.url !== canonical ||
+          existing.operation?.kind !== operation.kind ||
+          !sameOperationPayload(existing)
+        ) {
           return res.status(409).json({
             error: "clientOperationId ya se usó para otra operación.",
             errorCode: "IDEMPOTENCY_KEY_REUSED",
@@ -315,6 +336,7 @@ export function createJobsRouter({
           createdAt: existing.createdAt,
           position: runner.position(existing.id),
           apiVersion: 2,
+          clientOperationId: operation.clientOperationId,
           operation: existing.operation ?? { kind: operation.kind, phase: "queued" },
           deduplicated: true,
         });
@@ -331,6 +353,7 @@ export function createJobsRouter({
             j.apiVersion === 2 &&
             j.url === canonical &&
             j.operation?.kind === operation.kind &&
+            sameOperationPayload(j) &&
             (j.status === "queued" || j.status === "running") &&
             (j.ownerPrincipal ?? LOCAL_PRINCIPAL) === principal,
         );
@@ -342,6 +365,7 @@ export function createJobsRouter({
           createdAt: active.createdAt,
           position: runner.position(active.id),
           apiVersion: 2,
+          clientOperationId: active.clientOperationId ?? operation.clientOperationId,
           operation: active.operation,
           deduplicated: true,
         });
@@ -432,7 +456,10 @@ export function createJobsRouter({
       jobStore.attachRequest(job.id, operation);
       jobStore.setCollection(job.id, {
         name: check.name ?? sourceId,
-        folder: check.name ?? sourceId,
+        // folder = subcarpeta real del job (saneada, igual que en
+        // operationRunner): el nombre crudo puede no calzar con
+        // las rutas de files{} y el cliente importa a otra carpeta.
+        folder: sanitizeCollectionName(check.name ?? sourceId, "Sin nombre"),
         kind: sourceType,
         spotifyId: sourceId,
         url: canonical,
@@ -448,6 +475,7 @@ export function createJobsRouter({
       ...(operation
         ? {
             apiVersion: 2,
+            clientOperationId: operation.clientOperationId,
             operation: { kind: operation.kind, phase: "queued", plan: null, result: null },
             deduplicated: false,
           }

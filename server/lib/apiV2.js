@@ -75,7 +75,10 @@ export const validateOperationBody = (body) => {
   if (!isPlainObject(body)) {
     return fail("INVALID_BODY", "El cuerpo debe ser un objeto JSON.");
   }
-  const extra = unknownKeys(body, ["url", "apiVersion", "operation"]);
+  // Compat: S!Play <= ed355a2 mandaba clientOperationId arriba, no
+  // dentro de operation. Se acepta en ambos sitios (canónico:
+  // dentro); si vienen los dos deben coincidir.
+  const extra = unknownKeys(body, ["url", "apiVersion", "operation", "clientOperationId"]);
   if (extra.length > 0) {
     return fail(
       "INVALID_BODY",
@@ -112,17 +115,24 @@ export const validateOperationBody = (body) => {
     );
   }
   let clientOperationId = null;
-  if (op.clientOperationId !== undefined) {
+  for (const candidate of [op.clientOperationId, body.clientOperationId]) {
+    if (candidate === undefined) continue;
     if (
-      typeof op.clientOperationId !== "string" ||
-      !CLIENT_OPERATION_ID_RE.test(op.clientOperationId)
+      typeof candidate !== "string" ||
+      !CLIENT_OPERATION_ID_RE.test(candidate)
     ) {
       return fail(
         "INVALID_CLIENT_OPERATION_ID",
         "clientOperationId debe ser texto de 8 a 128 caracteres [A-Za-z0-9._:-].",
       );
     }
-    clientOperationId = op.clientOperationId;
+    if (clientOperationId !== null && clientOperationId !== candidate) {
+      return fail(
+        "INVALID_CLIENT_OPERATION_ID",
+        "clientOperationId de arriba y de operation no coinciden.",
+      );
+    }
+    clientOperationId = candidate;
   }
 
   // knownTracks: manifiesto mínimo del cliente. Obligatorio en
@@ -167,23 +177,34 @@ export const validateOperationBody = (body) => {
         );
       }
       seen.add(entry.songId);
-      if (typeof entry.audio !== "boolean") {
+      // Canónico: audio boolean, lyrics synced|plain|none. Compat
+      // S!Play <= ed355a2: audio 'present'|'missing' y lyrics
+      // 'missing'|'unknown' (ambos = sin letra conocida = none).
+      const audio =
+        typeof entry.audio === "boolean"
+          ? entry.audio
+          : entry.audio === "present"
+            ? true
+            : entry.audio === "missing"
+              ? false
+              : null;
+      if (audio === null) {
         return fail(
           "INVALID_KNOWN_TRACKS",
           "knownTrack.audio debe ser true o false.",
         );
       }
-      if (!["synced", "plain", "none"].includes(entry.lyrics)) {
+      const lyrics =
+        entry.lyrics === "missing" || entry.lyrics === "unknown"
+          ? "none"
+          : entry.lyrics;
+      if (!["synced", "plain", "none"].includes(lyrics)) {
         return fail(
           "INVALID_KNOWN_TRACKS",
           "knownTrack.lyrics debe ser 'synced', 'plain' o 'none'.",
         );
       }
-      knownTracks.push({
-        songId: entry.songId,
-        audio: entry.audio,
-        lyrics: entry.lyrics,
-      });
+      knownTracks.push({ songId: entry.songId, audio, lyrics });
     }
   } else if (op.kind === "check" || op.kind === "refresh") {
     return fail(
@@ -196,11 +217,18 @@ export const validateOperationBody = (body) => {
   let actions = [];
   if (op.actions !== undefined) {
     if (op.kind !== "repair") {
-      return fail(
-        "INVALID_ACTIONS",
-        "operation.actions solo aplica a repair.",
-      );
-    }
+      // Compat: S!Play mandaba actions: [] en toda operación.
+      // Vacío se ignora; con acciones sí es error (no se ejecutan
+      // a medias ni se finge que se pidieron).
+      if (Array.isArray(op.actions) && op.actions.length === 0) {
+        // actions queda []
+      } else {
+        return fail(
+          "INVALID_ACTIONS",
+          "operation.actions solo aplica a repair.",
+        );
+      }
+    } else {
     if (!Array.isArray(op.actions) || op.actions.length === 0) {
       return fail(
         "INVALID_ACTIONS",
@@ -247,6 +275,7 @@ export const validateOperationBody = (body) => {
       seen.add(key);
       actions.push({ type: action.type, songId: action.songId });
     }
+    }
   } else if (op.kind === "repair") {
     return fail("INVALID_ACTIONS", "repair necesita operation.actions.");
   }
@@ -257,12 +286,21 @@ export const validateOperationBody = (body) => {
     if (!isPlainObject(op.options)) {
       return fail("INVALID_OPTIONS", "operation.options debe ser un objeto.");
     }
-    const optExtra = unknownKeys(op.options, ["lyrics", "includePlainLyrics"]);
+    // Compat: S!Play mandaba options.deviceId. Se valida la forma
+    // y se descarta: no se persiste, no se loguea, no decide nada
+    // (el dueño del job es el principal del código de acceso).
+    const optExtra = unknownKeys(op.options, ["lyrics", "includePlainLyrics", "deviceId"]);
     if (optExtra.length > 0) {
       return fail(
         "INVALID_OPTIONS",
         `Opciones no soportadas: ${optExtra.join(", ")}.`,
       );
+    }
+    if (
+      op.options.deviceId !== undefined &&
+      (typeof op.options.deviceId !== "string" || op.options.deviceId.length > 128)
+    ) {
+      return fail("INVALID_OPTIONS", "options.deviceId debe ser texto corto.");
     }
     for (const key of ["lyrics", "includePlainLyrics"]) {
       if (op.options[key] !== undefined) {
@@ -431,6 +469,10 @@ export const buildCapabilities = ({
     refreshOnlyMissing: true,
     lyricsOnly: true,
     plainLyricsFile: true,
+    // Alias que lee S!Play (features.plainLyrics / features.cancel):
+    // la cancelación existe desde el job clásico (POST .../cancel).
+    plainLyrics: true,
+    cancel: true,
     replaceAudio: true,
     idempotentClientOperationId: true,
     dedupeActiveOperation: true,

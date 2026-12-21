@@ -98,6 +98,11 @@ function normalizeTrack(track) {
         }
       : null,
     plain: Boolean(track.plain),
+    // Alias planos de files.lyrics/files.plainLyrics: es la forma
+    // que S!Play lee (track.lyricsFile / track.plainLyricsFile).
+    // files{} sigue siendo la forma canónica completa.
+    lyricsFile: track.files?.lyrics ?? track.lyricsFile ?? null,
+    plainLyricsFile: track.files?.plainLyrics ?? track.plainLyricsFile ?? null,
     quality: track.quality && typeof track.quality === "object"
       ? {
           codec: str(track.quality.codec),
@@ -127,7 +132,7 @@ function mergeTrack(prev, next) {
   // fase que re-emite) no pisa una pista ya resuelta ok/failed.
   // API v2: un evento parcial del motor (sin songId/plan) no borra
   // la identidad ni el plan ya conocidos de la pista.
-  for (const key of ["songId", "album", "durationSec", "action", "diff", "localState", "lyricsState", "files", "quality", "reasonCode"]) {
+  for (const key of ["songId", "album", "durationSec", "action", "diff", "localState", "lyricsState", "files", "lyricsFile", "plainLyricsFile", "quality", "reasonCode"]) {
     if (merged[key] == null && prev[key] != null) merged[key] = prev[key];
   }
   if (next.plain === false && prev.plain === true && merged.files?.plainLyrics) {

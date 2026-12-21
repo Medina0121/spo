@@ -386,14 +386,27 @@ clásico `{ url }`:
 - `download`: todo, como el job clásico pero con tracks ricas.
 - Idempotencia: mismo código + `clientOperationId` devuelve el job
   ya creado (`200`, `deduplicated: true`) mientras exista en el
-  store (máx. 20 jobs / 7 días). Una operación activa idéntica
-  (misma fuente, dueño y `kind`) también se deduplica.
+  store (máx. 20 jobs / 7 días); reusar el id con otro payload
+  (url/kind/knownTracks/actions/options) da `409`. Una operación
+  activa idéntica (misma fuente, dueño, `kind` y payload) también
+  se deduplica; con payload distinto se encola como job nuevo.
+- Compatibilidad S!Play viejo: se acepta `clientOperationId`
+  arriba (fuera de `operation`, si coincide), `knownTracks` con
+  `audio: "present"|"missing"` y `lyrics: "missing"|"unknown"`
+  (= `none`), `actions: []` fuera de `repair` y
+  `options.deviceId` (se valida y se descarta, no se guarda).
 - Detalle v2: `operation { kind, phase, plan, result }`,
   `collection { name, folder, kind, spotifyId, url }`, tracks con
   `songId/title/artists/album/durationSec/action/diff/localState/
-  lyricsState/files {audio, lyrics, plainLyrics}/plain/quality/
-  reasonCode/progress` y `summary.operation` separado del summary
-  clásico. SSE suma `operation` y `plan` a los eventos de siempre.
+  lyricsState (synced|plain|none|unknown)/files {audio, lyrics,
+  plainLyrics} + alias lyricsFile/plainLyricsFile/plain/quality/
+  reasonCode/progress`, fases `queued|metadata|plan|execute|done`
+  y `summary.operation` separado del summary clásico. SSE suma
+  `operation` y `plan` a los eventos de siempre (`metadata` es
+  progreso de lectura, no la lista de pistas). Parcial v2:
+  `status: failed` + `errorCode: OPERATION_PARTIAL` con lo que sí
+  llegó en tracks/files. Fixture del contrato compartida con
+  S!Play: `test/fixtures/splay-contract-v2.json`.
 - El manifiesto `knownTracks`/`actions` vive solo en memoria: no
   se persiste ni se loguea. Si el servidor se reinicia con el job
   en cola, el job queda `error` como cualquier otro; al reintentar
