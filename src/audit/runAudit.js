@@ -62,9 +62,13 @@ export const parseCliArgs = (args) => {
     fixQuality,
     fixSilence,
     refreshMetadata: flags.has("--refresh"),
+    // Explícito: Whisper también sobre existentes con letra plana.
+    // Sin esta bandera (y sin --fix-lyrics) manda alcance corrida.
+    whisperLibrary: flags.has("--whisper-library"),
     inputs: args.filter((a) => !a.startsWith("--")),
     unknownFlags: [...flags].filter(
-      (f) => !["--audit", "--watch", "--refresh", ...FIX_FLAGS].includes(f),
+      (f) =>
+        !["--audit", "--watch", "--refresh", "--whisper-library", ...FIX_FLAGS].includes(f),
     ),
   };
 };
@@ -317,6 +321,10 @@ export const runAudit = async (
       // caché de sin-letra las tenga marcadas (instrumental incluida:
       // si sigue sin haber, la caché se renueva y no se insiste más).
       forceLyricsFiles: plan.lyricsFiles,
+      // --fix-lyrics es la orden explícita sobre la biblioteca:
+      // si el proveedor sigue dejando letra plana, Whisper puede
+      // intentarlo en esas existentes sin re-descargar audio bueno.
+      whisperScope: fixLyrics ? "library" : null,
       // Misma instancia: RAM-caché de la auditoría, sin releer la
       // playlist entera en la re-descarga (Comunes tardó 14 min ahí).
       deps: { ...(deps.rerunDeps ?? {}), metadata: sharedMetadata },

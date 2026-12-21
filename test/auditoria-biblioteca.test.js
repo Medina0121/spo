@@ -227,6 +227,7 @@ describe("auditoría: biblioteca en disco y fix", () => {
         fixQuality: false,
         fixSilence: false,
         refreshMetadata: false,
+        whisperLibrary: false,
         inputs: ["https://open.spotify.com/playlist/X"],
         unknownFlags: [],
       },

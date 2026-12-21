@@ -1505,22 +1505,33 @@ async function lyricsPhase(
 // ─────────────────────────────────────────────
 // [#MEJORAS-21] .lrc generado con Whisper (opcional, CPU)
 // ─────────────────────────────────────────────
-// Solo pistas de esta corrida sin .lrc pero con letra plana
-// hermana. Concurrencia 1 (CPU) y tope por corrida: a 0.62×
+// Alcance "run" (default): solo pistas descargadas, recuperadas o
+// reutilizadas EN esta corrida sin .lrc pero con letra plana
+// hermana. Las existentes intactas se cuentan y se omiten: una
+// corrida de relleno en Termux quemó ~7 min en 2 viejas (20 dic).
+// Alcance "library" solo explícito (--whisper-library o
+// --audit --fix-lyrics, o whisper.scope="library" en config).
+// Concurrencia 1 (CPU) y tope por corrida: a 0.62×
 // tiempo real medido en Termux, una playlist entera serían horas.
 // Sin binario/modelo degrada con un log y la corrida sigue igual.
 // Nunca pisa un .lrc de proveedor (generateWhisperLrc escribe con
 // flag exclusivo y se salta si ya existe).
 const whisperPhase = async (
   allTracks,
-  { destination, config, lyricsMap, plainLyricsMap, lyricsMissingCache, fallback, onProgress, signal, generateFn = null },
+  { destination, config, lyricsMap, plainLyricsMap, lyricsMissingCache, fallback, onProgress, signal, generateFn = null, runFiles = null, scopeOverride = null },
 ) => {
   const emit = createProgressEmitter(onProgress);
   const whisperConfig = config.get("whisper", {}) ?? {};
+  const scope =
+    scopeOverride === "library" || whisperConfig.scope === "library"
+      ? "library"
+      : "run";
   const stats = {
     enabled: whisperConfig.enabled !== false,
     available: false,
+    scope,
     candidates: 0,
+    skippedExisting: 0,
     attempted: 0,
     generated: 0,
     rejected: 0,
@@ -1537,11 +1548,23 @@ const whisperPhase = async (
   for (const file of plainLyricsMap.keys()) {
     if (!byFile.has(file)) byFile.set(file, null);
   }
-  const candidates = [...byFile.entries()].filter(([file]) => {
+  const plainCandidates = [...byFile.entries()].filter(([file]) => {
     const full = path.join(destination, file);
     const base = full.replace(/\.[^.]+$/, "");
     return !fs.existsSync(`${base}.lrc`) && fs.existsSync(`${base}.lyrics.txt`);
   });
+  const runFileSet = new Set(runFiles ?? []);
+  const candidates =
+    scope === "library"
+      ? plainCandidates
+      : plainCandidates.filter(([file]) => runFileSet.has(file));
+  stats.skippedExisting = plainCandidates.length - candidates.length;
+  if (stats.skippedExisting > 0) {
+    logger.info(
+      `⏭ Whisper: ${stats.skippedExisting} pista(s) existente(s) con letra plana ` +
+        `omitida(s) (alcance corrida; biblioteca solo con --whisper-library o --audit --fix-lyrics).`,
+    );
+  }
   stats.candidates = candidates.length;
   if (candidates.length === 0) return stats;
   if (!generateFn && !resolveWhisperPaths(whisperConfig)) {
@@ -1862,7 +1885,7 @@ function checkMutagen(pythonExecutable) {
 // las fases.
 export async function run(
   inputs,
-  { config: configOverride, onProgress, signal, deps, refreshMetadata = false, forceLyricsFiles = [], onlySongIds = null } = {},
+  { config: configOverride, onProgress, signal, deps, refreshMetadata = false, forceLyricsFiles = [], onlySongIds = null, whisperScope = null } = {},
 ) {
   const ctx = await buildPipeline(inputs, {
     config: configOverride,
@@ -1872,6 +1895,7 @@ export async function run(
     refreshMetadata,
     forceLyricsFiles,
     onlySongIds,
+    whisperScope,
   });
   let exitCode = 1;
   let summary = null;
@@ -1913,7 +1937,7 @@ export async function run(
 // (sin red ni procesos externos).
 async function buildPipeline(
   inputs,
-  { config: configOverride, onProgress, signal, deps = {}, refreshMetadata = false, forceLyricsFiles = [], onlySongIds = null },
+  { config: configOverride, onProgress, signal, deps = {}, refreshMetadata = false, forceLyricsFiles = [], onlySongIds = null, whisperScope = null },
 ) {
   // [#FASE5-C5] La config se crea aquí (o se inyecta): nunca más un
   // global mutable. getConfig() es singleton de solo lectura, así que
@@ -2273,6 +2297,7 @@ async function buildPipeline(
     fingerprintFileFn: deps.fingerprintFileFn ?? undefined,
     copyFileFn: deps.copyFileFn ?? null,
     whisperGenerateFn: deps.whisperGenerateFn ?? null,
+    whisperScope,
     reusedTracks,
     persistStateStores,
     lyricsMap,
@@ -2448,6 +2473,20 @@ async function executePhases(ctx) {
 
   // [#MEJORAS-21] .lrc con Whisper para las que quedaron con solo
   // letra plana. Después de proveedores: su .lrc siempre manda.
+  // Alcance corrida: nuevo en disco (descargada/reutilizada) o
+  // recuperado por fallback aunque pisara un nombre existente.
+  // En jobs del servidor destination es la carpeta del job: solo
+  // entra lo descargado en ese job, nunca biblioteca ajena.
+  const audioFilesBeforeWhisper = listAudioFiles(destination);
+  const whisperRunFiles = [
+    ...new Set([
+      ...audioFilesBeforeWhisper.filter((f) => !initialAudioFiles.has(f)),
+      ...[...recoveredFiles]
+        .map((f) => path.relative(destination, f))
+        .filter((f) => audioFilesBeforeWhisper.includes(f)),
+      ...reusedTracks.map((t) => t.file),
+    ]),
+  ];
   const whisperStats = await whisperPhase(allTracks, {
     destination,
     config,
@@ -2458,6 +2497,8 @@ async function executePhases(ctx) {
     onProgress: emit,
     signal,
     generateFn: ctx.whisperGenerateFn,
+    runFiles: whisperRunFiles,
+    scopeOverride: ctx.whisperScope,
   });
 
   // [PHASES.METADATA_SYNC] Sync metadatos (async)
@@ -2618,6 +2659,7 @@ return {
   lyricsMissingTotal,
   lyricsMissingLine,
   reusedTracks,
+  whisperStats,
 };
 }
 

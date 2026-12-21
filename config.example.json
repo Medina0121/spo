@@ -58,6 +58,7 @@
   },
   "whisper": {
     "enabled": true,
+    "scope": "run",
     "binary": "",
     "model": "",
     "threads": 4,

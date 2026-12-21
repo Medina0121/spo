@@ -56,6 +56,7 @@ async function main() {
     fixLyrics,
     fixSilence,
     refreshMetadata,
+    whisperLibrary,
     inputs,
     unknownFlags,
   } =
@@ -66,6 +67,10 @@ async function main() {
   }
   if (watch && (audit || fix || fixQuality || fixSilence)) {
     console.error("--watch no se combina con --audit/--fix: el vigía reconcilia y descarga solo lo nuevo.");
+    process.exit(1);
+  }
+  if (whisperLibrary && (audit || watch)) {
+    console.error("--whisper-library va con una corrida normal; en auditoría usa --audit --fix-lyrics.");
     process.exit(1);
   }
   if ((fix || fixQuality || fixSilence) && !audit) {
@@ -117,6 +122,7 @@ async function main() {
           config: getConfig(),
           signal: shutdownController.signal,
           refreshMetadata,
+          whisperScope: whisperLibrary ? "library" : null,
         });
     await logger.flush();
     // Si hubo señal de parada, manda su código (130/143) aunque el
