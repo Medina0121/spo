@@ -34,6 +34,9 @@ export function isTerminal(status) {
 }
 
 function trackKey(track) {
+  // API v2: la identidad es el songId de Spotify (dos pistas con el
+  // mismo título/artista no se pisan). Sin songId, la clave clásica.
+  if (track.songId) return `song:${track.songId}`;
   const artists = Array.isArray(track.artists)
     ? track.artists.join(",")
     : (track.artists ?? "");
@@ -49,7 +52,10 @@ function normalizeTrack(track) {
     : track.artists
       ? [track.artists]
       : [];
-  return {
+  const str = (v) => (typeof v === "string" && v ? stripEmojis(v) : null);
+  const num = (v) =>
+    typeof v === "number" && Number.isFinite(v) ? v : null;
+  const base = {
     title: stripEmojis(track.title ?? ""),
     artists: artists.map((a) => stripEmojis(a)),
     status: track.status ?? "pending",
@@ -69,6 +75,38 @@ function normalizeTrack(track) {
         ? Math.min(100, Math.max(0, Math.round(track.progress)))
         : null,
   };
+  // API v2: identidad y plan por pista. Solo aparecen si la pista
+  // trae songId: un job clásico devuelve exactamente la forma de
+  // siempre (compatibilidad con clientes y tests existentes).
+  if (!track.songId) return base;
+  return {
+    ...base,
+    songId: str(track.songId),
+    album: str(track.album),
+    durationSec: num(track.durationSec),
+    action: str(track.action),
+    diff: str(track.diff),
+    localState: str(track.localState),
+    lyricsState: str(track.lyricsState),
+    // Archivos entregables de la pista (rutas relativas al job):
+    // { audio, lyrics, plainLyrics } con null en lo que no aplica.
+    files: track.files && typeof track.files === "object"
+      ? {
+          audio: track.files.audio ?? null,
+          lyrics: track.files.lyrics ?? null,
+          plainLyrics: track.files.plainLyrics ?? null,
+        }
+      : null,
+    plain: Boolean(track.plain),
+    quality: track.quality && typeof track.quality === "object"
+      ? {
+          codec: str(track.quality.codec),
+          bitrateKbps: num(track.quality.bitrateKbps),
+          durationSec: num(track.quality.durationSec),
+        }
+      : null,
+    reasonCode: str(track.reasonCode),
+  };
 }
 
 // Merge de un evento de pista sobre el estado previo. Reglas:
@@ -87,8 +125,16 @@ function mergeTrack(prev, next) {
   }
   // El estado nunca retrocede: un pending/downloading tardío (replay,
   // fase que re-emite) no pisa una pista ya resuelta ok/failed.
-  const prevTerminal = prev.status === "ok" || prev.status === "failed";
-  const nextActive = merged.status === "pending" || merged.status === "downloading";
+  // API v2: un evento parcial del motor (sin songId/plan) no borra
+  // la identidad ni el plan ya conocidos de la pista.
+  for (const key of ["songId", "album", "durationSec", "action", "diff", "localState", "lyricsState", "files", "quality", "reasonCode"]) {
+    if (merged[key] == null && prev[key] != null) merged[key] = prev[key];
+  }
+  if (next.plain === false && prev.plain === true && merged.files?.plainLyrics) {
+    merged.plain = true;
+  }
+  const prevTerminal = ["ok", "failed", "present", "skipped"].includes(prev.status);
+  const nextActive = ["pending", "downloading", "planned"].includes(merged.status);
   if (prevTerminal && nextActive) {
     merged.status = prev.status;
     merged.progress = prev.progress ?? merged.progress;
@@ -104,6 +150,15 @@ function clone(value) {
   return value === undefined ? value : JSON.parse(JSON.stringify(value));
 }
 
+// API v2: `_request` (knownTracks/actions) vive SOLO en memoria: ni
+// se persiste en state.json ni sale por get/list. El manifiesto del
+// cliente no se guarda completo en ningún sitio.
+const cloneJob = (job) => {
+  if (!job) return null;
+  const { _request, ...rest } = job;
+  return clone(rest);
+};
+
 export function createJobStore(dataDir) {
   const jobsDir = path.join(dataDir, "jobs");
   fs.mkdirSync(jobsDir, { recursive: true });
@@ -115,7 +170,8 @@ export function createJobStore(dataDir) {
     const tmpPath = path.join(jobsDir, job.id, `.state.${process.pid}.tmp`);
     const finalPath = path.join(jobsDir, job.id, "state.json");
     try {
-      fs.writeFileSync(tmpPath, JSON.stringify(job, null, 2));
+      const { _request, ...persisted } = job;
+      fs.writeFileSync(tmpPath, JSON.stringify(persisted, null, 2));
       fs.renameSync(tmpPath, finalPath);
     } catch (err) {
       // [#MEJORAS-1] Un fallo al persistir ya no es silencioso: si el
@@ -160,6 +216,10 @@ export function createJobStore(dataDir) {
       if (job.errorCode === undefined) job.errorCode = null;
       if (job.errorDetail === undefined) job.errorDetail = null;
       if (job.metadataProgress === undefined) job.metadataProgress = null;
+      if (job.ownerPrincipal === undefined) job.ownerPrincipal = null;
+      if (job.apiVersion === undefined) job.apiVersion = 1;
+      if (job.clientOperationId === undefined) job.clientOperationId = null;
+      if (job.operation === undefined) job.operation = null;
       if (job.status === "running" || job.status === "queued") {
         job.status = "error";
         job.finishedAt = new Date().toISOString();
@@ -185,11 +245,19 @@ export function createJobStore(dataDir) {
     // espacio libre del disco antes de encolar (camino A).
     dataDir,
 
-    create(url) {
+    create(url, extras = {}) {
       const now = new Date().toISOString();
       const job = {
         id: crypto.randomUUID(),
         url,
+        // API v2: dueño (principal derivado del código, nunca el
+        // código), versión y operación pedida SIN el manifiesto
+        // completo: knownTracks/actions no se persisten, solo el
+        // plan resultante vive en tracks/operation.
+        ownerPrincipal: extras.ownerPrincipal ?? null,
+        apiVersion: extras.apiVersion ?? 1,
+        clientOperationId: extras.clientOperationId ?? null,
+        operation: extras.operation ?? null,
         status: "queued",
         createdAt: now,
         startedAt: null,
@@ -212,18 +280,29 @@ export function createJobStore(dataDir) {
       fs.mkdirSync(dirFor(job.id), { recursive: true });
       jobs.set(job.id, job);
       persist(job);
-      return clone(job);
+      return cloneJob(job);
     },
 
     get(id) {
+      return cloneJob(jobs.get(id) ?? null);
+    },
+
+    // API v2: adjunta la petición en memoria (sin persistir) y la
+    // lee el runner al procesar. get() la oculta a propósito; el
+    // runner usa peekRequest.
+    attachRequest(id, request) {
       const job = jobs.get(id);
-      return job ? clone(job) : null;
+      if (job) job._request = request;
+    },
+
+    peekRequest(id) {
+      return jobs.get(id)?._request ?? null;
     },
 
     list() {
       return [...jobs.values()]
         .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
-        .map((job) => clone(job));
+        .map((job) => cloneJob(job));
     },
 
     update(id, patch) {
@@ -239,13 +318,14 @@ export function createJobStore(dataDir) {
           error: job.error,
           errorCode: job.errorCode ?? null,
           errorDetail: job.errorDetail ?? null,
+          operation: job.operation ?? null,
         },
       };
       emit(id, statusEvent);
       if (patch.status && isTerminal(patch.status)) {
         emit(id, { type: "done", data: statusEvent.data });
       }
-      return clone(job);
+      return cloneJob(job);
     },
 
     appendLine(id, text, level = "info") {
@@ -268,7 +348,17 @@ export function createJobStore(dataDir) {
       if (!job) return;
       const normalized = normalizeTrack(track);
       const key = trackKey(normalized);
-      const idx = job.tracks.findIndex((t) => trackKey(t) === key);
+      // Un evento del motor sin songId calza con su pista v2 por
+      // artista::título en vez de duplicarla.
+      const idx = job.tracks.findIndex(
+        (t) =>
+          trackKey(t) === key ||
+          (!normalized.songId &&
+            t.songId &&
+            t.title.toLowerCase() === normalized.title.toLowerCase() &&
+            t.artists.join(",").toLowerCase() ===
+              normalized.artists.join(",").toLowerCase()),
+      );
       const merged =
         idx === -1 ? normalized : mergeTrack(job.tracks[idx], normalized);
       if (idx === -1) job.tracks.push(merged);
@@ -301,9 +391,31 @@ export function createJobStore(dataDir) {
         kind: ["playlist", "album", "track"].includes(collection.kind)
           ? collection.kind
           : "playlist",
+        // API v2: identidad de la colección en Spotify (solo si
+        // se conoce; el job clásico conserva su forma exacta).
+        ...((collection.spotifyId ?? job.collection?.spotifyId)
+          ? { spotifyId: collection.spotifyId ?? job.collection.spotifyId }
+          : {}),
+        ...((collection.url ?? job.collection?.url)
+          ? { url: collection.url ?? job.collection.url }
+          : {}),
       };
       persist(job);
       emit(id, { type: "collection", data: { collection: clone(job.collection) } });
+    },
+
+    // API v2: estado de la operación {kind, phase, plan, result}.
+    // Emite `operation` siempre y `plan` cuando el plan se conoce;
+    // el SSE los reenvía y el replay los reconstruye desde el job.
+    setOperation(id, operation) {
+      const job = jobs.get(id);
+      if (!job || !operation || typeof operation !== "object") return;
+      job.operation = { ...(job.operation ?? {}), ...operation };
+      persist(job);
+      emit(id, { type: "operation", data: { operation: clone(job.operation) } });
+      if (operation.plan) {
+        emit(id, { type: "plan", data: { plan: clone(operation.plan), operation: clone(job.operation) } });
+      }
     },
 
     setSummary(id, summary) {
@@ -319,6 +431,7 @@ export function createJobStore(dataDir) {
           error: job.error,
           errorCode: job.errorCode ?? null,
           errorDetail: job.errorDetail ?? null,
+          operation: job.operation ?? null,
         },
       });
     },

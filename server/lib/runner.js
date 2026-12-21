@@ -53,6 +53,13 @@ import { killAllChildren } from "../../src/utils/Process.js";
 import { isTerminal } from "./jobStore.js";
 import { checkProxyHealth } from "../../src/utils/proxyHealth.js";
 import { normalizeMetadataError } from "../../src/spotify/metadataErrors.js";
+import { executeOperation } from "./operationRunner.js";
+import { summarizeOperation } from "./apiV2.js";
+import SpotifyMetadata from "../../src/spotify/SpotifyMetadata.js";
+import LyricsFetcher from "../../src/utils/LyricsFetcher.js";
+import PersistentCache from "../../src/utils/PersistentCache.js";
+import ProcessFactory from "../../src/utils/ProcessFactory.js";
+import { resolvePythonExecutable } from "../../src/utils/python.js";
 import logger from "../../src/logger.js";
 import {
   DEFAULT_DEEZER_ENRICH_TIMEOUT_MS,
@@ -140,7 +147,7 @@ export function copyFinishedTracksToLocalLibrary({ jobDir, tracks, localLibraryD
     if (track?.status !== "ok" || !track.file) continue;
     const rel = String(track.file);
     if (path.isAbsolute(rel) || rel.split(path.sep).includes("..")) continue;
-    const siblings = [rel, rel.replace(/\.[^.]+$/, ".lrc")];
+    const siblings = [rel, rel.replace(/\.[^.]+$/, ".lrc"), rel.replace(/\.[^.]+$/, ".lyrics.txt")];
     for (const [i, sibling] of siblings.entries()) {
       const src = path.join(jobDir, sibling);
       if (!fs.existsSync(src)) {
@@ -385,7 +392,7 @@ const metadataProgressText = (progress) => {
 // emite una línea en la terminal; si no responde o no hay proxy
 // configurado, el job sigue sin proxy y también se avisa. Sin UI de
 // proxy: el visitante no configura nada.
-export async function realEngine({ url, jobDir, onProgress, signal, _run, sharedCacheDir = null, maxTrackSearchMs = DEFAULT_MAX_TRACK_SEARCH_MS, deezerEnrichTimeoutMs = DEFAULT_DEEZER_ENRICH_TIMEOUT_MS } = {}) {
+export async function realEngine({ url, jobDir, onProgress, signal, _run, sharedCacheDir = null, maxTrackSearchMs = DEFAULT_MAX_TRACK_SEARCH_MS, deezerEnrichTimeoutMs = DEFAULT_DEEZER_ENRICH_TIMEOUT_MS, onlySongIds = null, refreshMetadata = false, lyricsEnabled = true } = {}) {
   // [#MEJORAS-7] La caché del motor vive en la carpeta compartida,
   // no en la del job: sin esto cada job estrenaba cachés vacíos.
   const cacheDir = sharedCacheDir ?? resolveSharedCacheDir();
@@ -402,6 +409,9 @@ export async function realEngine({ url, jobDir, onProgress, signal, _run, shared
   const jobConfig = deepMerge(repoConfig, {
     paths: { music: jobDir, log: jobDir, cache: cacheDir },
     spotify: {
+      // API v2 options.lyrics=false: sin proveedores no se busca
+      // letra en la descarga (el cliente ya la tiene o no la quiere).
+      ...(lyricsEnabled === false ? { lyrics_providers: [] } : {}),
       proxy: buildJobProxyConfig({
         repoConfig,
         proxyUrl: proxy?.url,
@@ -454,8 +464,94 @@ export async function realEngine({ url, jobDir, onProgress, signal, _run, shared
 
   const run = _run ?? (await import("../../src/orchestrator.js")).run;
   const config = new Config({ configPath: jobConfigPath, env });
-  return run([url], { config, onProgress, signal });
+  // API v2: onlySongIds acota el pipeline al subconjunto planeado
+  // (refresh/repair) y refreshMetadata fuerza metadata fresca.
+  return run([url], {
+    config,
+    onProgress,
+    signal,
+    refreshMetadata,
+    onlySongIds: onlySongIds ? new Set(onlySongIds) : null,
+  });
 }
+
+// API v2: metadata fresca sin pasar por el pipeline de descarga.
+// Misma SpotifyMetadata y misma caché compartida que el motor, con
+// forceRefresh: check/refresh/repair nunca deciden con metadata
+// vieja. El fallback spotdl save usa el mismo ProcessFactory.
+const defaultFetchMetadata = ({ sharedCacheDir, metadataFetchFn }) => {
+  const repoConfig = readJsonIfExists(path.join(REPO_ROOT, "config.json")) ?? {};
+  const cacheDir = sharedCacheDir ?? resolveSharedCacheDir();
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const metadata = new SpotifyMetadata({
+    processFactory: new ProcessFactory(
+      resolvePythonExecutable(repoConfig.spotify?.python_executable, { logger }),
+      ["-m", "spotdl"],
+    ),
+    logger,
+    diskCache: new PersistentCache({
+      filePath: path.join(cacheDir, "metadata-cache.json"),
+      logger,
+      ttlMs: repoConfig.spotify?.metadata_cache_ttl_ms ?? 24 * 3600 * 1000,
+      maxEntries: 200,
+    }),
+    fetchFn: metadataFetchFn ?? null,
+    pathfinderHash:
+      process.env.SPO_PATHFINDER_HASH ??
+      repoConfig.spotify?.pathfinder_hash ??
+      null,
+  });
+  return {
+    fetchMetadata: (url, { signal, onProgress } = {}) =>
+      metadata.fetch(url, signal, { forceRefresh: true, onProgress }),
+    fetchCollectionName: (url, signal) => metadata.fetchCollectionName(url, signal),
+  };
+};
+
+// API v2 repair lyrics: LyricsFetcher con la misma config de proxy
+// del servidor que un job normal, sin descargar audio. Escribe
+// .lrc o .lyrics.txt en la carpeta del job.
+const defaultFetchLyrics = async ({ track, outputDir, basename, jobDir, sharedCacheDir }) => {
+  const cacheDir = sharedCacheDir ?? resolveSharedCacheDir();
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const repoConfig = readJsonIfExists(path.join(REPO_ROOT, "config.json")) ?? {};
+  const proxy = resolveServerProxy({ env: process.env, repoConfig });
+  let proxyActive = false;
+  if (proxy) {
+    const health = await checkProxyHealth(proxy.url, {
+      timeoutMs: PROXY_HEALTH_TIMEOUT_MS,
+    });
+    proxyActive = health.ok;
+  }
+  const jobConfig = deepMerge(repoConfig, {
+    paths: { music: jobDir, log: jobDir, cache: cacheDir },
+    spotify: {
+      proxy: buildJobProxyConfig({
+        repoConfig,
+        proxyUrl: proxy?.url,
+        proxyActive,
+      }),
+    },
+    deezer: { enabled: false },
+    library: { reuse_local: false },
+  });
+  const configPath = path.join(jobDir, "config.json");
+  if (!fs.existsSync(configPath)) {
+    const tmpPath = path.join(jobDir, `.config.${process.pid}.tmp`);
+    fs.writeFileSync(tmpPath, JSON.stringify(jobConfig, null, 2));
+    fs.renameSync(tmpPath, configPath);
+  }
+  const env = { ...process.env };
+  if (!proxyActive) delete env.SPOTIFY_PROXY_URL;
+  const config = new Config({ configPath, env });
+  const fetcher = new LyricsFetcher(logger, config);
+  const artists = track.artists?.length ? track.artists : [track.artist].filter(Boolean);
+  return fetcher.saveLrc(artists[0] ?? "", track.name ?? "", outputDir, basename, {
+    duration: track.duration ?? null,
+    album: track.album_name ?? null,
+    artists,
+  });
+};
 
 export function createRunner({
   jobStore,
@@ -483,6 +579,10 @@ export function createRunner({
   maxTrackSearchMs = DEFAULT_MAX_TRACK_SEARCH_MS,
   deezerEnrichTimeoutMs = DEFAULT_DEEZER_ENRICH_TIMEOUT_MS,
   statfsFn = fs.statfsSync,
+  // API v2: deps inyectables de la operación (tests). Sin ellas se
+  // usan metadata fresca real y LyricsFetcher real.
+  operationDeps = {},
+  metadataFetchFn = null,
 } = {}) {
   const queue = []; // ids en espera
   let currentId = null;
@@ -556,6 +656,13 @@ export function createRunner({
     const handleProgress = (event) => {
       if (!event || typeof event !== "object") return;
       switch (event.type) {
+        case "operation":
+          if (event.operation) jobStore.setOperation(id, event.operation);
+          break;
+        case "plan":
+          // setOperation ya emite `plan` al guardar el plan; aquí
+          // solo se registra si llega suelto sin operation.
+          break;
         case "metadata": {
           const progress = {
             step: event.step ?? "metadata",
@@ -589,6 +696,7 @@ export function createRunner({
           // Llega antes que cualquier descarga porque fetch() emite
           // el "ok" con el conteo al final de la lectura de metadata.
           if (
+            job.apiVersion !== 2 &&
             progress.status === "ok" &&
             typeof progress.count === "number" &&
             !tooLarge
@@ -613,6 +721,7 @@ export function createRunner({
           // de descargar la primera pista. Si el disco no da, se
           // aborta el engine igual que con tooLarge.
           if (
+            job.apiVersion !== 2 &&
             progress.status === "ok" &&
             typeof progress.count === "number" &&
             !tooLarge &&
@@ -681,17 +790,52 @@ export function createRunner({
     let result = null;
     let thrown = null;
     try {
-      result = await engine({
-        url: job.url,
-        jobDir,
-        onProgress: handleProgress,
-        signal: currentController.signal,
-        sharedCacheDir,
-        // [#MEJORAS-17] El engine real los inyecta en el config del
-        // job; un engine inyectado en tests los ignora sin romperse.
-        maxTrackSearchMs,
-        deezerEnrichTimeoutMs,
-      });
+      if (job.apiVersion === 2) {
+        const defaults = operationDeps.fetchMetadata
+          ? {}
+          : defaultFetchMetadata({ sharedCacheDir, metadataFetchFn });
+        result = await executeOperation({
+          job: { ...job, _request: jobStore.peekRequest(id) ?? {} },
+          jobDir,
+          onProgress: handleProgress,
+          signal: currentController.signal,
+          maxPlaylistTracks,
+          checkTrackCountFn: checkTrackCount,
+          diskCheckFn: (trackCount) =>
+            checkDiskSpace({
+              freeBytes: getFreeDiskBytes(jobDir, statfsFn),
+              estimatedBytes: estimateJobBytes(trackCount),
+              maxJobBytes: maxJobMb * MB_BYTES,
+              minFreeBytes: minFreeDiskMb * MB_BYTES,
+            }),
+          fetchMetadata: operationDeps.fetchMetadata ?? defaults.fetchMetadata,
+          fetchCollectionName:
+            operationDeps.fetchCollectionName ?? defaults.fetchCollectionName ?? null,
+          fetchLyrics:
+            operationDeps.fetchLyrics ??
+            ((args) => defaultFetchLyrics({ ...args, jobDir, sharedCacheDir })),
+          engine: (args) =>
+            engine({
+              ...args,
+              sharedCacheDir,
+              maxTrackSearchMs,
+              deezerEnrichTimeoutMs,
+              lyricsEnabled: jobStore.peekRequest(id)?.options?.lyrics !== false,
+            }),
+        });
+      } else {
+        result = await engine({
+          url: job.url,
+          jobDir,
+          onProgress: handleProgress,
+          signal: currentController.signal,
+          sharedCacheDir,
+          // [#MEJORAS-17] El engine real los inyecta en el config del
+          // job; un engine inyectado en tests los ignora sin romperse.
+          maxTrackSearchMs,
+          deezerEnrichTimeoutMs,
+        });
+      }
     } catch (err) {
       thrown = err;
     }
@@ -701,6 +845,9 @@ export function createRunner({
     // manda sobre el progreso parcial: si el engine escribió el
     // reporte, las pistas y el resumen salen de ahí.
     const current = jobStore.get(id);
+    // API v2: la operación ya reconcilia sus tracks (plan + disco);
+    // buildJobReport las pisaría con la forma clásica sin songId.
+    const v2Result = job.apiVersion === 2 && result?.tracks ? result : null;
     const {
       tracks,
       summary,
@@ -708,9 +855,25 @@ export function createRunner({
       metadataError: reportMetadataError,
       errorCode: reportErrorCode,
       errorDetail: reportErrorDetail,
-    } = buildJobReport(jobDir, current?.tracks ?? []);
+    } = v2Result
+      ? {
+          tracks: v2Result.tracks,
+          summary: v2Result.summary,
+          collection: v2Result.collection,
+          metadataError: null,
+          errorCode: null,
+          errorDetail: null,
+        }
+      : buildJobReport(jobDir, current?.tracks ?? []);
     if (tracks.length > 0) jobStore.replaceTracks(id, tracks);
-    if (collection && !current?.collection) jobStore.setCollection(id, collection);
+    if (
+      collection &&
+      (!current?.collection ||
+        current.collection.name === current.collection.spotifyId)
+    ) {
+      jobStore.setCollection(id, collection);
+    }
+    if (v2Result?.operation) jobStore.setOperation(id, v2Result.operation);
 
     // [#MEJORAS-8] La cancelación pedida por el usuario se consume
     // aquí (una sola vez): si el apagado del servidor también llegó,
@@ -775,6 +938,17 @@ export function createRunner({
       errorDetail = classified.detail;
     } else if (result?.exitCode === 0) {
       status = "done";
+    } else if (job.apiVersion === 2 && v2Result) {
+      // Parcial honesto: algo salió y algo falló (o todo lo
+      // planeado falló). El detalle por pista va en tracks[].
+      const failedCount = tracks.filter((t) => t.status === "failed").length;
+      const okCount = tracks.filter(
+        (t) => t.status === "ok" || t.status === "present",
+      ).length;
+      status = "failed";
+      errorCode = okCount > 0 ? "OPERATION_PARTIAL" : "OPERATION_FAILED";
+      errorDetail = `${failedCount} pista(s) fallaron en la operación ${job.operation?.kind ?? ""}.`.trim();
+      error = errorDetail;
     } else {
       status = "failed";
       const metaErr =
@@ -912,7 +1086,21 @@ export function createRunner({
         queue.splice(idx, 1);
         const jobDir = jobStore.dirFor(jobId);
         fs.mkdirSync(jobDir, { recursive: true });
-        const { summary } = buildJobReport(jobDir, job.tracks ?? []);
+        const { summary } =
+          job.apiVersion === 2
+            ? {
+                summary: {
+                  total: (job.tracks ?? []).length,
+                  ok: 0,
+                  failed: 0,
+                  withLyrics: 0,
+                  lyricsMissingByReason: { rateLimited: 0, notFound: 0, unknown: 0 },
+                  official: 0,
+                  reuploads: 0,
+                  operation: summarizeOperation(job.tracks ?? []),
+                },
+              }
+            : buildJobReport(jobDir, job.tracks ?? []);
         const now = new Date().toISOString();
         jobStore.appendLine(jobId, "✖ El job fue cancelado.", "error");
         jobStore.update(jobId, {

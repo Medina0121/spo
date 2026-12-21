@@ -83,6 +83,11 @@ import {
 } from "../lib/limits.js";
 import { getFreeDiskBytes } from "../lib/runner.js";
 import SpotifyMetadata from "../../src/spotify/SpotifyMetadata.js";
+import {
+  LOCAL_PRINCIPAL,
+  jobVisibleTo,
+  validateOperationBody,
+} from "../lib/apiV2.js";
 
 // [#MEJORAS-3] Lector solo para el preflight: una petición al embed,
 // sin spotdl (el preflight nunca lo llama) así que el processFactory
@@ -102,6 +107,16 @@ const JOB_ID_RE =
 
 const AUDIO_EXTS = new Set([".opus", ".mp3", ".m4a", ".ogg", ".flac"]);
 const SERVABLE_EXTS = new Set([...AUDIO_EXTS, ".lrc"]);
+// API v2: la letra plana viaja como `<base>.lyrics.txt`. Solo ese
+// sufijo exacto es servible: un .txt genérico (state, logs) no.
+const isServableName = (name) => {
+  const lower = String(name ?? "").toLowerCase();
+  return lower.endsWith(".lyrics.txt") || SERVABLE_EXTS.has(path.extname(lower));
+};
+const contentTypeFor = (name) =>
+  String(name).toLowerCase().endsWith(".lyrics.txt")
+    ? "text/plain; charset=utf-8"
+    : (CONTENT_TYPES[path.extname(name).toLowerCase()] ?? "application/octet-stream");
 
 const CONTENT_TYPES = {
   ".opus": "audio/ogg",
@@ -119,6 +134,9 @@ function jobSummaryView(job) {
     status: job.status,
     createdAt: job.createdAt,
     summary: job.summary ?? null,
+    apiVersion: job.apiVersion ?? 1,
+    operation: job.operation ?? null,
+    collection: job.collection ?? null,
     // [#MEJORAS-1] Campos nuevos, junto al `error` de siempre (que
     // S!Play ya lee y no se quita).
     errorCode: job.errorCode ?? null,
@@ -137,8 +155,8 @@ function jobDetailView(job, jobTimeoutMs = DEFAULT_JOB_TIMEOUT_MS) {
     (job.tracks ?? []).length,
     job.metadataProgress?.count ?? 0,
   );
-  const done = (job.tracks ?? []).filter(
-    (t) => t.status === "ok" || t.status === "failed",
+  const done = (job.tracks ?? []).filter((t) =>
+    ["ok", "failed", "present", "skipped"].includes(t.status),
   ).length;
   return {
     id: job.id,
@@ -155,7 +173,11 @@ function jobDetailView(job, jobTimeoutMs = DEFAULT_JOB_TIMEOUT_MS) {
     errorDetail: job.errorDetail ?? null,
     metadataProgress: job.metadataProgress ?? null,
     // [#SPLAY-PROGRESO] { name, folder, kind } | null (track suelto).
+    // API v2 suma { spotifyId, url } a la colección.
     collection: job.collection ?? null,
+    apiVersion: job.apiVersion ?? 1,
+    clientOperationId: job.clientOperationId ?? null,
+    operation: job.operation ?? null,
     etaMs: running
       ? estimateEtaMs({ startedAt: job.startedAt, done, total })
       : null,
@@ -206,31 +228,136 @@ export function createJobsRouter({
     next();
   });
 
+  // API v2: un job de otro principal es indistinguible de uno
+  // inexistente (404, sin filtrar que existe).
   function loadJob(req, res) {
     const job = jobStore.get(req.params.id);
-    if (!job) {
-      res.status(404).json({ error: "Job no encontrado." });
+    if (
+      !job ||
+      !jobVisibleTo(job, req.principal ?? LOCAL_PRINCIPAL, Boolean(req.authConfigured))
+    ) {
+      res.status(404).json({ error: "Job no encontrado.", errorCode: "JOB_NOT_FOUND" });
       return null;
     }
     return job;
   }
 
-  router.post("/", jobCreationLimiter.middleware, async (req, res) => {
-    const url = req.body?.url;
+  router.post("/", async (req, res) => {
+    const principal = req.principal ?? LOCAL_PRINCIPAL;
+    const body = req.body ?? {};
+    // API v2 si trae apiVersion/operation; si no, job clásico {url}
+    // de siempre (compatibilidad total con S!Play/web actuales).
+    const isV2 = body.apiVersion !== undefined || body.operation !== undefined;
+    let operation = null;
+    if (isV2) {
+      const validated = validateOperationBody(body);
+      if (!validated.ok) {
+        return res.status(400).json({
+          error: validated.error,
+          errorCode: validated.errorCode,
+          errorDetail: validated.error,
+        });
+      }
+      operation = validated.operation;
+    }
+    const url = body.url;
     if (typeof url !== "string" || !url.trim()) {
-      return res.status(400).json({ error: "Falta 'url' (string)." });
+      return res.status(400).json({
+        error: "Falta 'url' (string).",
+        errorCode: "INVALID_URL",
+      });
     }
     let canonical;
+    let sourceType;
+    let sourceId;
     try {
       const parsed = parseAllowedSpotifyUrl(url.trim());
       if (!["playlist", "album", "track"].includes(parsed.type)) {
         return res.status(400).json({
           error: `Solo se aceptan playlists, álbumes y tracks de Spotify (recibido: ${parsed.type}).`,
+          errorCode: "UNSUPPORTED_SPOTIFY_TYPE",
         });
       }
       canonical = parsed.canonical;
+      sourceType = parsed.type;
+      sourceId = parsed.id;
     } catch (err) {
-      return res.status(400).json({ error: err?.message ?? "URL de Spotify inválida." });
+      return res.status(400).json({
+        error: err?.message ?? "URL de Spotify inválida.",
+        errorCode: "INVALID_URL",
+      });
+    }
+
+    // API v2 idempotencia: mismo principal + clientOperationId
+    // devuelve el job ya creado (200, deduplicated:true) sin crear
+    // otro ni consumir rate-limit. La clave vive mientras el job
+    // exista en el store (máx. 20 jobs / 7 días, poda existente).
+    if (operation?.clientOperationId) {
+      const existing = jobStore
+        .list()
+        .find(
+          (j) =>
+            j.clientOperationId === operation.clientOperationId &&
+            jobVisibleTo(j, principal, Boolean(req.authConfigured)) &&
+            (j.ownerPrincipal ?? LOCAL_PRINCIPAL) === principal,
+        );
+      if (existing) {
+        if (existing.url !== canonical || existing.operation?.kind !== operation.kind) {
+          return res.status(409).json({
+            error: "clientOperationId ya se usó para otra operación.",
+            errorCode: "IDEMPOTENCY_KEY_REUSED",
+          });
+        }
+        return res.status(200).json({
+          id: existing.id,
+          status: existing.status,
+          url: existing.url,
+          createdAt: existing.createdAt,
+          position: runner.position(existing.id),
+          apiVersion: 2,
+          operation: existing.operation ?? { kind: operation.kind, phase: "queued" },
+          deduplicated: true,
+        });
+      }
+    }
+    // API v2 dedupe activa: misma fuente + mismo principal + misma
+    // operación en curso → se devuelve esa en vez de encolar otra
+    // idéntica detrás (la cola es de 1 en 1; duplicar solo retrasa).
+    if (operation) {
+      const active = jobStore
+        .list()
+        .find(
+          (j) =>
+            j.apiVersion === 2 &&
+            j.url === canonical &&
+            j.operation?.kind === operation.kind &&
+            (j.status === "queued" || j.status === "running") &&
+            (j.ownerPrincipal ?? LOCAL_PRINCIPAL) === principal,
+        );
+      if (active) {
+        return res.status(200).json({
+          id: active.id,
+          status: active.status,
+          url: active.url,
+          createdAt: active.createdAt,
+          position: runner.position(active.id),
+          apiVersion: 2,
+          operation: active.operation,
+          deduplicated: true,
+        });
+      }
+    }
+
+    // Rate-limit de creación (10/hora/IP): tras idempotencia, para
+    // que un reintento legítimo no consuma cuota.
+    const rate = jobCreationLimiter.check(req.ip ?? "unknown");
+    if (!rate.allowed) {
+      res.setHeader("Retry-After", String(rate.retryAfterSec));
+      return res.status(429).json({
+        error: "Demasiados jobs creados. Espera una hora o reintenta más tarde.",
+        errorCode: "RATE_LIMITED",
+        retryAfterSec: rate.retryAfterSec,
+      });
     }
 
     // [#MEJORAS-3] Preflight antes de encolar: un link inexistente,
@@ -254,13 +381,9 @@ export function createJobsRouter({
       });
     }
 
-    // [#MEJORAS-4] Camino A del límite de tamaño: si el preflight
-    // conoce el conteo exacto y supera el límite, 400 con
-    // PLAYLIST_TOO_LARGE sin crear el job (ni su carpeta) y sin
-    // ocupar la cola. Si el conteo es null (embed truncado a 100
-    // pistas: el preflight no puede saber si son 100 o 900), fail
-    // open: se encola igual y el runner aplica el límite en el
-    // camino B, cuando la metadata completa ya leyó la lista.
+    // [#MEJORAS-4] Camino A del límite de tamaño (ver limits.js).
+    // En check/refresh/repair el conteo fresco manda en el runner;
+    // aquí solo se rechaza lo que el preflight ya sabe exacto.
     if (typeof check.trackCount === "number") {
       const sizeCheck = checkTrackCount(check.trackCount, maxPlaylistTracks);
       if (!sizeCheck.ok) {
@@ -272,33 +395,49 @@ export function createJobsRouter({
       }
     }
 
-    // [#MEJORAS-13] Camino A del tope de disco: antes de encolar se
-    // comprueba que el job estimado cabe (tope por job) y que tras
-    // él queda la reserva mínima libre. La estimación es por nº de
-    // pistas (5 MB/pista, ver limits.js); con conteo null (≥100
-    // pistas) se estima con el piso de 100 y el camino B decide con
-    // el conteo real. Si el espacio no se puede medir, fail open con
-    // aviso, como el preflight: sin medición no se bloquea nada.
-    const diskCheck = checkDiskSpace({
-      freeBytes: getFreeDiskBytes(jobStore.dataDir, statfsFn),
-      estimatedBytes: estimateJobBytes(check.trackCount),
-      maxJobBytes: maxJobMb * MB_BYTES,
-      minFreeBytes: minFreeDiskMb * MB_BYTES,
-    });
-    if (!diskCheck.ok) {
-      return res.status(400).json({
-        error: diskCheck.detail,
-        errorCode: diskCheck.code,
-        errorDetail: diskCheck.detail,
+    // [#MEJORAS-13] Camino A del tope de disco. check no descarga:
+    // no estima disco. refresh/repair estiman en el runner según el
+    // plan real; aquí el piso clásico solo aplica a download.
+    if (!operation || operation.kind === "download") {
+      const diskCheck = checkDiskSpace({
+        freeBytes: getFreeDiskBytes(jobStore.dataDir, statfsFn),
+        estimatedBytes: estimateJobBytes(check.trackCount),
+        maxJobBytes: maxJobMb * MB_BYTES,
+        minFreeBytes: minFreeDiskMb * MB_BYTES,
       });
-    }
-    if (diskCheck.unverified) {
-      console.warn(
-        "Tope de disco: no se pudo medir el espacio libre, se encola sin verificar.",
-      );
+      if (!diskCheck.ok) {
+        return res.status(400).json({
+          error: diskCheck.detail,
+          errorCode: diskCheck.code,
+          errorDetail: diskCheck.detail,
+        });
+      }
+      if (diskCheck.unverified) {
+        console.warn(
+          "Tope de disco: no se pudo medir el espacio libre, se encola sin verificar.",
+        );
+      }
     }
 
-    const job = jobStore.create(canonical);
+    const job = jobStore.create(canonical, {
+      ownerPrincipal: principal,
+      apiVersion: operation ? 2 : 1,
+      clientOperationId: operation?.clientOperationId ?? null,
+      operation: operation
+        ? { kind: operation.kind, phase: "queued", plan: null, result: null }
+        : null,
+    });
+    if (operation) {
+      // En memoria, nunca persistido ni logueado (ver jobStore).
+      jobStore.attachRequest(job.id, operation);
+      jobStore.setCollection(job.id, {
+        name: check.name ?? sourceId,
+        folder: check.name ?? sourceId,
+        kind: sourceType,
+        spotifyId: sourceId,
+        url: canonical,
+      });
+    }
     const position = runner.enqueue(job.id);
     return res.status(201).json({
       id: job.id,
@@ -306,11 +445,26 @@ export function createJobsRouter({
       url: job.url,
       createdAt: job.createdAt,
       position,
+      ...(operation
+        ? {
+            apiVersion: 2,
+            operation: { kind: operation.kind, phase: "queued", plan: null, result: null },
+            deduplicated: false,
+          }
+        : {}),
     });
   });
 
   router.get("/", (req, res) => {
-    res.json(jobStore.list().map(jobSummaryView));
+    const principal = req.principal ?? LOCAL_PRINCIPAL;
+    res.json(
+      jobStore
+        .list()
+        .filter((job) =>
+          jobVisibleTo(job, principal, Boolean(req.authConfigured)),
+        )
+        .map(jobSummaryView),
+    );
   });
 
   router.get("/:id", (req, res) => {
@@ -336,6 +490,7 @@ export function createJobsRouter({
     if (isTerminal(job.status)) {
       return res.status(409).json({
         error: `El job ya terminó (status: ${job.status}).`,
+        errorCode: "JOB_ALREADY_FINISHED",
         status: job.status,
       });
     }
@@ -344,6 +499,7 @@ export function createJobsRouter({
       if (current && isTerminal(current.status)) {
         return res.status(409).json({
           error: `El job ya terminó (status: ${current.status}).`,
+          errorCode: "JOB_ALREADY_FINISHED",
           status: current.status,
         });
       }
@@ -374,6 +530,7 @@ export function createJobsRouter({
     if (!isTerminal(job.status)) {
       return res.status(409).json({
         error: `El job aún no terminó (status: ${job.status}).`,
+        errorCode: "JOB_NOT_FINISHED",
         status: job.status,
       });
     }
@@ -413,10 +570,7 @@ export function createJobsRouter({
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
         if (entry.isDirectory()) walk(path.join(dir, entry.name), rel);
-        else if (
-          entry.isFile() &&
-          SERVABLE_EXTS.has(path.extname(entry.name).toLowerCase())
-        ) {
+        else if (entry.isFile() && isServableName(entry.name)) {
           servable.push(rel);
         }
       }
@@ -441,6 +595,8 @@ export function createJobsRouter({
       errorDetail: job.errorDetail ?? null,
       metadataProgress: job.metadataProgress ?? null,
       collection: job.collection ?? null,
+      apiVersion: job.apiVersion ?? 1,
+      operation: job.operation ?? null,
     };
     archive.append(JSON.stringify(report, null, 2), { name: "report.json" });
     await archive.finalize();
@@ -452,6 +608,7 @@ export function createJobsRouter({
     if (!isTerminal(job.status)) {
       return res.status(409).json({
         error: `El job aún no terminó (status: ${job.status}).`,
+        errorCode: "JOB_NOT_FINISHED",
         status: job.status,
       });
     }
@@ -461,7 +618,6 @@ export function createJobsRouter({
     // importar). Segmentos validados uno a uno + resolve dentro del
     // job: sin "..", sin absolutos, sin backslash, solo audio/.lrc.
     const name = req.params.name;
-    const ext = path.extname(name ?? "").toLowerCase();
     const segments = typeof name === "string" ? name.split("/") : [];
     if (
       !name ||
@@ -470,9 +626,9 @@ export function createJobsRouter({
       segments.length === 0 ||
       segments.length > 3 ||
       segments.some((seg) => !seg || seg === "." || seg === "..") ||
-      !SERVABLE_EXTS.has(ext)
+      !isServableName(name)
     ) {
-      return res.status(404).json({ error: "Archivo no encontrado." });
+      return res.status(404).json({ error: "Archivo no encontrado.", errorCode: "FILE_NOT_FOUND" });
     }
     const jobDir = jobStore.dirFor(job.id);
     const full = path.resolve(jobDir, ...segments);
@@ -486,9 +642,17 @@ export function createJobsRouter({
       return res.status(404).json({ error: "Archivo no encontrado." });
     }
     if (!stat.isFile()) {
-      return res.status(404).json({ error: "Archivo no encontrado." });
+      return res.status(404).json({ error: "Archivo no encontrado.", errorCode: "FILE_NOT_FOUND" });
     }
-    res.setHeader("Content-Type", CONTENT_TYPES[ext] ?? "application/octet-stream");
+    // Un symlink dentro del job no puede sacar el archivo servido
+    // fuera de su carpeta.
+    const realFull = fs.realpathSync(full);
+    const realJobDir = fs.realpathSync(jobDir);
+    if (!realFull.startsWith(realJobDir + path.sep)) {
+      return res.status(404).json({ error: "Archivo no encontrado.", errorCode: "FILE_NOT_FOUND" });
+    }
+    res.setHeader("Content-Type", contentTypeFor(name));
+    res.setHeader("Content-Disposition", "attachment");
     return res.sendFile(full);
   });
 

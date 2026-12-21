@@ -18,10 +18,18 @@ import { createRunner } from "./lib/runner.js";
 import { createAuthAttemptLimiter } from "./lib/rateLimit.js";
 import {
   DEFAULT_DEEZER_ENRICH_TIMEOUT_MS,
+  DEFAULT_JOB_TIMEOUT_MS,
   DEFAULT_MAX_JOB_MB,
+  DEFAULT_MAX_PLAYLIST_TRACKS,
   DEFAULT_MAX_TRACK_SEARCH_MS,
   DEFAULT_MIN_FREE_DISK_MB,
 } from "./lib/limits.js";
+import {
+  JOBS_BODY_LIMIT,
+  LOCAL_PRINCIPAL,
+  buildCapabilities,
+  principalForCode,
+} from "./lib/apiV2.js";
 import {
   DEFAULT_AUTH_BLOCK_MS,
   DEFAULT_AUTH_MAX_ATTEMPTS,
@@ -86,8 +94,24 @@ const codeMatches = (given, expected) => {
   return crypto.timingSafeEqual(a, b);
 };
 
-export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetchFn, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, maxJobMb = DEFAULT_MAX_JOB_MB, minFreeDiskMb = DEFAULT_MIN_FREE_DISK_MB, maxTrackSearchMs = DEFAULT_MAX_TRACK_SEARCH_MS, deezerEnrichTimeoutMs = DEFAULT_DEEZER_ENRICH_TIMEOUT_MS, statfsFn, trustProxy = DEFAULT_TRUST_PROXY, authMaxAttempts = DEFAULT_AUTH_MAX_ATTEMPTS, authBlockMs = DEFAULT_AUTH_BLOCK_MS, requireAccessCode = false, coverTimeoutMs = DEFAULT_COVER_TIMEOUT_MS, coverSpawnFn } = {}) {
-  const expectedCode = String(accessCode ?? process.env.SPO_ACCESS_CODE ?? "").trim();
+// API v2: varios códigos, uno por persona (SPO_ACCESS_CODES
+// separados por coma o salto de línea), sin romper el único
+// SPO_ACCESS_CODE de siempre: ambos se suman y se deduplican. Cada
+// código deriva su principal dueño de jobs (apiV2.principalForCode);
+// el valor del código nunca se guarda ni se loguea.
+export const parseAccessCodes = ({ accessCode, accessCodes, env = process.env } = {}) => {
+  const raw = [
+    accessCode ?? env.SPO_ACCESS_CODE ?? "",
+    ...(Array.isArray(accessCodes)
+      ? accessCodes
+      : String(accessCodes ?? env.SPO_ACCESS_CODES ?? "").split(/[\n,]/)),
+  ];
+  return [...new Set(raw.map((c) => String(c ?? "").trim()).filter(Boolean))];
+};
+
+export function createApp({ dataDir, engine, musicDir, accessCode, accessCodes, operationDeps, metadataFetchFn, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, maxJobMb = DEFAULT_MAX_JOB_MB, minFreeDiskMb = DEFAULT_MIN_FREE_DISK_MB, maxTrackSearchMs = DEFAULT_MAX_TRACK_SEARCH_MS, deezerEnrichTimeoutMs = DEFAULT_DEEZER_ENRICH_TIMEOUT_MS, statfsFn, trustProxy = DEFAULT_TRUST_PROXY, authMaxAttempts = DEFAULT_AUTH_MAX_ATTEMPTS, authBlockMs = DEFAULT_AUTH_BLOCK_MS, requireAccessCode = false, coverTimeoutMs = DEFAULT_COVER_TIMEOUT_MS, coverSpawnFn } = {}) {
+  const expectedCodes = parseAccessCodes({ accessCode, accessCodes });
+  const expectedCode = expectedCodes[0] ?? "";
   // [#MEJORAS-12] Despliegue marcado como expuesto sin código: no
   // arrancar. La validación completa (con host y avisos) vive en
   // server/index.js; aquí el freno mínimo para no depender de ella.
@@ -103,7 +127,7 @@ export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetch
   // tests, en producción mide el disco real.
   // [#MEJORAS-7] Caché compartida de metadata/search entre jobs:
   // <dataDir>/cache (en producción, server/data/cache).
-  const runner = createRunner({ jobStore, engine, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, maxJobMb, minFreeDiskMb, maxTrackSearchMs, deezerEnrichTimeoutMs, ...(statfsFn ? { statfsFn } : {}), sharedCacheDir: path.join(dataDir, "cache") });
+  const runner = createRunner({ jobStore, engine, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, maxJobMb, minFreeDiskMb, maxTrackSearchMs, deezerEnrichTimeoutMs, ...(statfsFn ? { statfsFn } : {}), sharedCacheDir: path.join(resolvedDataDir, "cache"), operationDeps: operationDeps ?? {}, metadataFetchFn: metadataFetchFn ?? null });
 
   const app = express();
   // [#MEJORAS-10] Trust proxy acotado: solo los saltos de proxy de
@@ -112,41 +136,71 @@ export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetch
   // 10 jobs/hora se aplica por cliente, no por proxy.
   if (Number(trustProxy) > 0) app.set("trust proxy", Math.floor(Number(trustProxy)));
   app.use(securityHeaders);
-  // 10kb basta de sobra para { url }: un JSON mayor es abuso o un
-  // cliente roto, no una playlist.
-  app.use(express.json({ limit: "10kb" }));
 
-  if (expectedCode) {
-    // [#MEJORAS-11] Tras N fallos consecutivos desde una IP, esa IP
-    // queda bloqueada (429 con Retry-After); un acierto limpia el
-    // contador. La IP es `req.ip`: con trust proxy, la real del
-    // cliente detrás de Funnel.
-    const authLimiter = createAuthAttemptLimiter({ maxFailures: authMaxAttempts, blockMs: authBlockMs });
-    app.use("/api", (req, res, next) => {
-      const ip = req.ip ?? "unknown";
-      const blocked = authLimiter.isBlocked(ip);
-      if (blocked) {
-        res.setHeader("Retry-After", String(blocked.retryAfterSec));
-        return res.status(429).json({
-          error: "Demasiados intentos fallidos con el código de acceso. Espera un rato.",
-          retryAfterSec: blocked.retryAfterSec,
-        });
-      }
-      if (codeMatches(req.get(ACCESS_CODE_HEADER), expectedCode)) {
-        authLimiter.recordSuccess(ip);
-        return next();
-      }
-      const failed = authLimiter.recordFailure(ip);
-      if (failed.blocked) {
-        res.setHeader("Retry-After", String(failed.retryAfterSec));
-        return res.status(429).json({
-          error: "Demasiados intentos fallidos con el código de acceso. Espera un rato.",
-          retryAfterSec: failed.retryAfterSec,
-        });
-      }
-      res.status(401).json({ error: "Código de acceso incorrecto o ausente." });
+  // Auth de /api SIEMPRE (también sin código, para fijar el
+  // principal local): con códigos, cada uno deriva su principal y
+  // los jobs se filtran por dueño; sin códigos, comportamiento
+  // local de siempre. La auth va ANTES de parsear el cuerpo: un
+  // cliente sin código no hace que el servidor parsee 256 KB.
+  const authLimiter = createAuthAttemptLimiter({ maxFailures: authMaxAttempts, blockMs: authBlockMs });
+  app.use("/api", (req, res, next) => {
+    req.authConfigured = expectedCodes.length > 0;
+    if (!req.authConfigured) {
+      req.principal = LOCAL_PRINCIPAL;
+      return next();
+    }
+    const ip = req.ip ?? "unknown";
+    const blocked = authLimiter.isBlocked(ip);
+    if (blocked) {
+      res.setHeader("Retry-After", String(blocked.retryAfterSec));
+      return res.status(429).json({
+        error: "Demasiados intentos fallidos con el código de acceso. Espera un rato.",
+        errorCode: "AUTH_RATE_LIMITED",
+        retryAfterSec: blocked.retryAfterSec,
+      });
+    }
+    const given = req.get(ACCESS_CODE_HEADER);
+    const matched = expectedCodes.find((code) => codeMatches(given, code));
+    if (matched) {
+      authLimiter.recordSuccess(ip);
+      req.principal = principalForCode(matched);
+      return next();
+    }
+    const failed = authLimiter.recordFailure(ip);
+    if (failed.blocked) {
+      res.setHeader("Retry-After", String(failed.retryAfterSec));
+      return res.status(429).json({
+        error: "Demasiados intentos fallidos con el código de acceso. Espera un rato.",
+        errorCode: "AUTH_RATE_LIMITED",
+        retryAfterSec: failed.retryAfterSec,
+      });
+    }
+    res.status(401).json({
+      error: "Código de acceso incorrecto o ausente.",
+      errorCode: "UNAUTHORIZED",
     });
-  }
+  });
+
+  // Cuerpo: /api/jobs admite 256 KB (manifiesto v2 de hasta 1000
+  // pistas mínimas); el resto de la API sigue en 10 KB. El límite
+  // grande NO es global.
+  app.use("/api/jobs", express.json({ limit: JOBS_BODY_LIMIT }));
+  app.use("/api", express.json({ limit: "10kb" }));
+
+  // API v2: capacidades reales (autenticado como toda /api).
+  app.get("/api/capabilities", (req, res) => {
+    res.json(
+      buildCapabilities({
+        maxPlaylistTracks: maxPlaylistTracks ?? DEFAULT_MAX_PLAYLIST_TRACKS,
+        jobTimeoutMs: jobTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS,
+        maxJobMb,
+        minFreeDiskMb,
+        authConfigured: expectedCodes.length > 0,
+        multiplePrincipals: expectedCodes.length > 1,
+      }),
+    );
+  });
+
   app.use("/api/jobs", createJobsRouter({ jobStore, runner, metadataFetchFn, maxPlaylistTracks, jobTimeoutMs, maxJobMb, minFreeDiskMb, ...(statfsFn ? { statfsFn } : {}) }));
   // [#MEJORAS-14] Timeout duro del ffmpeg de la portada y caché en
   // memoria (ver server/routes/cast.js); `coverSpawnFn` solo se pasa
@@ -178,10 +232,13 @@ export function createApp({ dataDir, engine, musicDir, accessCode, metadataFetch
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, next) => {
     if (err?.type === "entity.parse.failed") {
-      return res.status(400).json({ error: "JSON inválido." });
+      return res.status(400).json({ error: "JSON inválido.", errorCode: "INVALID_JSON" });
     }
     if (err?.type === "entity.too.large") {
-      return res.status(413).json({ error: "Cuerpo demasiado grande (máx. 10kb)." });
+      return res.status(413).json({
+        error: "Cuerpo demasiado grande.",
+        errorCode: "BODY_TOO_LARGE",
+      });
     }
     console.error(err);
     res.status(500).json({ error: "Error interno del servidor." });

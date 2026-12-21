@@ -116,7 +116,7 @@ let security;
 try {
   security = validateServerSecurity({
     host,
-    accessCode: process.env.SPO_ACCESS_CODE,
+    accessCode: process.env.SPO_ACCESS_CODE ?? process.env.SPO_ACCESS_CODES,
     requireAccessCode,
   });
 } catch (err) {
@@ -125,6 +125,16 @@ try {
 }
 for (const warning of security.warnings) console.warn(`\n⚠️  ${warning}`);
 if (trustProxy > 0) console.log(`Trust proxy: ${trustProxy} salto(s) de confianza.`);
+{
+  const codeCount = new Set(
+    [process.env.SPO_ACCESS_CODE ?? "", ...(process.env.SPO_ACCESS_CODES ?? "").split(/[\n,]/)]
+      .map((c) => c.trim())
+      .filter(Boolean),
+  ).size;
+  if (codeCount > 1) {
+    console.log(`Códigos de acceso: ${codeCount} (un principal por código; jobs separados por dueño).`);
+  }
+}
 
 const { app, jobStore, runner } = createApp({
   dataDir,

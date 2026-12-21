@@ -41,21 +41,39 @@ export function attachJobStream(req, res, jobStore, job) {
   if (job.metadataProgress) {
     sendSse(res, "metadata", job.metadataProgress);
   }
+  // API v2: operación y plan ya conocidos al conectar tarde.
+  if (job.operation) {
+    sendSse(res, "operation", { operation: job.operation });
+    if (job.operation.plan) {
+      sendSse(res, "plan", { plan: job.operation.plan, operation: job.operation });
+    }
+  }
   sendSse(res, "status", {
     status: job.status,
     summary: job.summary ?? null,
     error: job.error ?? null,
     errorCode: job.errorCode ?? null,
     errorDetail: job.errorDetail ?? null,
+    operation: job.operation ?? null,
   });
 
   if (isTerminal(job.status)) {
+    if (job.errorCode) {
+      sendSse(res, "error", {
+        status: job.status,
+        error: job.error ?? null,
+        errorCode: job.errorCode,
+        errorDetail: job.errorDetail ?? null,
+        operation: job.operation ?? null,
+      });
+    }
     sendSse(res, "done", {
       status: job.status,
       summary: job.summary ?? null,
       error: job.error ?? null,
       errorCode: job.errorCode ?? null,
       errorDetail: job.errorDetail ?? null,
+      operation: job.operation ?? null,
     });
     res.end();
     return;
@@ -76,6 +94,7 @@ export function attachJobStream(req, res, jobStore, job) {
   const onEvent = (event) => {
     if (closed) return;
     if (event.type === "done") {
+      if (event.data?.errorCode) sendSse(res, "error", event.data);
       sendSse(res, "done", event.data);
       cleanup();
       res.end();

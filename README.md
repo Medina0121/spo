@@ -353,6 +353,58 @@ pnpm --dir web dev      # http://localhost:5173
 
 404 para job desconocido en todos los endpoints.
 
+### API v2 (S!Play)
+
+`GET /api/capabilities` (autenticado como toda `/api`) devuelve
+`{ apiVersion: 2, operations, repairActions, features, limits }`
+con los límites vigentes. `POST /api/jobs` acepta además del
+clásico `{ url }`:
+
+```json
+{
+  "url": "https://open.spotify.com/playlist/<id>",
+  "apiVersion": 2,
+  "operation": {
+    "kind": "check | download | refresh | repair",
+    "clientOperationId": "id-estable-del-cliente",
+    "knownTracks": [{ "songId": "<id>", "audio": true, "lyrics": "synced | plain | none" }],
+    "actions": [{ "type": "download-missing | lyrics | replace-audio", "songId": "<id>" }],
+    "options": { "lyrics": true, "includePlainLyrics": true }
+  }
+}
+```
+
+- `check`: metadata fresca + plan/diff contra `knownTracks`
+  (máx. 1000). No descarga audio ni busca letras.
+- `refresh`: metadata fresca; descarga solo pistas nuevas o sin
+  audio. Una pista presente sin letra no se toca (eso es `repair`).
+- `repair`: solo las `actions` pedidas (máx. 100), validadas
+  contra la metadata fresca. `lyrics` entrega `.lrc` o
+  `.lyrics.txt` sin descargar audio; `replace-audio` descarga a la
+  carpeta temporal del job y el cliente reemplaza su copia solo si
+  el archivo llegó.
+- `download`: todo, como el job clásico pero con tracks ricas.
+- Idempotencia: mismo código + `clientOperationId` devuelve el job
+  ya creado (`200`, `deduplicated: true`) mientras exista en el
+  store (máx. 20 jobs / 7 días). Una operación activa idéntica
+  (misma fuente, dueño y `kind`) también se deduplica.
+- Detalle v2: `operation { kind, phase, plan, result }`,
+  `collection { name, folder, kind, spotifyId, url }`, tracks con
+  `songId/title/artists/album/durationSec/action/diff/localState/
+  lyricsState/files {audio, lyrics, plainLyrics}/plain/quality/
+  reasonCode/progress` y `summary.operation` separado del summary
+  clásico. SSE suma `operation` y `plan` a los eventos de siempre.
+- El manifiesto `knownTracks`/`actions` vive solo en memoria: no
+  se persiste ni se loguea. Si el servidor se reinicia con el job
+  en cola, el job queda `error` como cualquier otro; al reintentar
+  tras un error terminal hay que usar otro `clientOperationId`.
+- Varios códigos: `SPO_ACCESS_CODES` (separados por coma) suma
+  códigos al `SPO_ACCESS_CODE` de siempre, uno por persona. Cada
+  código es un dueño distinto: lista, detalle, cancelación, SSE,
+  ZIP y archivos solo ven jobs propios (los ajenos dan 404). Los
+  jobs creados antes de v2, sin dueño, no se exponen cuando hay
+  códigos configurados.
+
 ### Cómo funciona por dentro
 
 - **Cola de 1 en 1**: solo un job del motor corre a la vez; los demás esperan en `queued` con su `position`. Cada job tiene su carpeta en `server/data/jobs/<id>/` (salida + logs + `state.json` + `config.json` propio).
@@ -369,10 +421,10 @@ La web es el **despliegue propio de Arturo** (su Fedora / su VPS), no un servici
 - **Rate-limit**: 10 creaciones de job por hora y por IP en `POST /api/jobs` (429 con header `Retry-After`); las conexiones SSE en vivo están topadas a 5 por IP (50 en total, 429 con `Retry-After: 30`). Límites en memoria, por proceso: un reinicio los resetea.
 - **Allowlist de URLs**: solo `https` con host `open.spotify.com`, `www.spotify.com` o `spotify.com`, path exacto `/playlist|track|album/<id>` e ID `[A-Za-z0-9]` de 8–64 caracteres. El parser del CLI es más permisivo (acepta `play.spotify.com` y URIs `spotify:`); la API no.
 - **Job id validado**: las rutas `:id` solo aceptan el UUID que genera el store; cualquier otra forma → 400 antes de tocar disco.
-- **Body JSON de 10kb** como máximo (413 si se excede).
+- **Body JSON**: 256 KB en `POST /api/jobs` (manifiesto v2) y 10 KB en el resto de la API (413 con `BODY_TOO_LARGE` si se excede).
 - **Headers**: `Content-Security-Policy` (`default-src 'self'`, `script-src 'self'` + hosts de AdSense solo cuando los anuncios están activados, `frame-ancestors 'none'`…), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`. La CSP se verificó contra el build de Vite: los scripts y estilos son del mismo origen; `style-src` lleva `'unsafe-inline'` porque React usa atributos `style` inline (no hay `<style>` inline ni scripts inline salvo el bloque JSON-LD, que es datos y CSP no lo bloquea).
 - **Sin stack traces**: los errores 500 devuelven un mensaje genérico; el detalle va solo al log del servidor. Los nombres de entrada del ZIP se sanean (sin separadores de ruta ni caracteres de control).
-- **Código de acceso**: con `SPO_ACCESS_CODE`, toda `/api` exige el header `x-spo-access-code` (obligatorio si se expone fuera de casa; sin código, solo uso local). Tras 5 fallos consecutivos desde una IP, esa IP queda bloqueada 15 min (429 con `Retry-After`); un acierto limpia el contador. Configurable en `server.access_code_max_attempts` y `server.access_code_block_ms`. En memoria: un reinicio desbloquea.
+- **Código de acceso**: con `SPO_ACCESS_CODE` (o varios en `SPO_ACCESS_CODES`, uno por persona; cada código ve solo sus jobs), toda `/api` exige el header `x-spo-access-code` (obligatorio si se expone fuera de casa; sin código, solo uso local). Tras 5 fallos consecutivos desde una IP, esa IP queda bloqueada 15 min (429 con `Retry-After`); un acierto limpia el contador. Configurable en `server.access_code_max_attempts` y `server.access_code_block_ms`. En memoria: un reinicio desbloquea.
 - **Trust proxy**: detrás de un reverse proxy (Tailscale Funnel), `server.trust_proxy: 1` (o `SPO_TRUST_PROXY=1`) hace que `req.ip` sea la IP real del cliente y el rate-limit se aplique por cliente, no por proxy. Sin proxy de confianza, déjalo en 0: con trust proxy activado sin proxy, un cliente falsifica `X-Forwarded-For` y se salta el límite.
 - **No arrancar expuesto sin código**: con `server.require_access_code: true` (o `SPO_REQUIRE_ACCESS_CODE=1`), el servidor se niega a arrancar si no hay código configurado. Márcalo en el despliegue expuesto (Debian detrás de Funnel). Sin esa marca, arranca igual pero con un aviso fuerte en la terminal. El servidor escucha en `server.host` (o `SPO_HOST`, default `0.0.0.0` — el Cast necesita la LAN: la TV descarga audio/portada/letra del servidor del celular).
 - **Tope de disco por job**: antes de encolar, el servidor comprueba que el job estimado cabe en `server.max_job_mb` (default 2048 MB, o `SPO_MAX_JOB_MB`) y que tras él quedan `server.min_free_disk_mb` libres (default 256 MB, o `SPO_MIN_FREE_DISK_MB`; reserva pensada para el celular): si no, 400 con `JOB_TOO_LARGE` o `DISK_SPACE_LOW`, sin crear el job. La estimación es 5 MB por pista (los opus salen a ~140 kbps y una pista dura 3-4 min, ~3.5 MB); con el conteo sin verificar se estima con el piso de 100 pistas y el runner lo repite con el conteo real antes de descargar nada. Si el espacio no se puede medir, se encola sin verificar.
