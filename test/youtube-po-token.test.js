@@ -6,11 +6,14 @@ import path from "node:path";
 import YtDlpFallback, {
   buildProbeArgs,
   buildSearchArgs,
+  buildYtDlpCommand,
 } from "../src/spotify/YtDlpFallback.js";
 import Process from "../src/utils/Process.js";
 import { Config } from "../src/config.js";
 import {
   createYoutubePoTokenProvider,
+  detectPoTokenPlugin,
+  detectPoTokenPluginArchive,
   normalizePoTokenConfig,
   poTokenExtractorArgs,
 } from "../src/utils/youtubePoToken.js";
@@ -25,6 +28,7 @@ const configStub = {
       "spotify.force_ipv4": true,
       "spotify.cookies_cache_ttl_ms": 0,
       "spotify.yt_dlp_args": "",
+      "spotify.yt_dlp_executable": "",
       spotify: { yt_dlp_args: "", force_ipv4: true, format: "opus" },
     })[key] ?? fallback,
 };
@@ -149,6 +153,43 @@ describe("youtube PO token local", () => {
     assert.doesNotMatch(JSON.stringify(caps), /poTokenValue|token=/i);
   });
 
+
+  it("standalone yt-dlp usa binario directo y plugin archive en plugin-dir", () => {
+    assert.deepEqual(
+      buildYtDlpCommand({ pythonExecutable: "python3", args: ["--version"] }),
+      { command: "python3", args: ["-m", "yt_dlp", "--version"] },
+    );
+    assert.deepEqual(
+      buildYtDlpCommand({
+        pythonExecutable: "python3",
+        ytDlpExecutable: "/usr/local/bin/yt-dlp",
+        args: ["--version"],
+      }),
+      { command: "/usr/local/bin/yt-dlp", args: ["--version"] },
+    );
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "spo-pot-plugin-"));
+    try {
+      const pluginDir = path.join(home, ".config", "yt-dlp", "plugins");
+      fs.mkdirSync(pluginDir, { recursive: true });
+      fs.writeFileSync(path.join(pluginDir, "bgutil-ytdlp-pot-provider-2.0.2.whl"), "wheel");
+      assert.deepEqual(
+        detectPoTokenPluginArchive({ homeDir: home, ytDlpExecutable: "/usr/local/bin/yt-dlp" }),
+        { available: true, version: "2.0.2", pluginDir },
+      );
+      const detected = detectPoTokenPlugin({
+        ytDlpExecutable: "/usr/local/bin/yt-dlp",
+        homeDir: home,
+        forceRefresh: true,
+        spawnSyncFn: () => ({ status: 0, stdout: "2026.12.12\n" }),
+      });
+      assert.equal(detected.available, true);
+      assert.equal(detected.version, "2.0.2");
+      assert.equal(detected.ytDlpVersion, "2026.12.12");
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("config rechaza URL no loopback", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "spo-pot-config-"));
     try {
@@ -186,5 +227,26 @@ describe("youtube PO token local", () => {
         < script.indexOf('REMOTE="$(provider_git remote get-url origin)"'),
     );
     assert.doesNotMatch(script, /--cookies|cookies-from-browser/);
+    // Caso Debian real: yt_dlp en ~/.local del usuario del servicio.
+    // Validar como root daba "No module named yt_dlp" y moría antes
+    // de reiniciar spo; todo candidato se prueba como SPO_USER.
+    assert.match(script, /run_as_spo\(\)/);
+    assert.match(script, /sudo -u "\$SPO_USER" env/);
+    assert.match(script, /validate_python_candidate/);
+    assert.match(script, /shebang de/);
+    assert.match(script, /\.local\/pipx\/venvs\/yt-dlp/);
+    assert.match(script, /\.local\/bin\/\$name/);
+    assert.match(script, /ExecStart\/proceso spo/);
+    assert.match(script, /config\.spotify\.python_executable = process\.env\.DETECTED_PYTHON/);
+    assert.match(script, /--user --upgrade --break-system-packages/);
+    assert.match(script, /yt-dlp\/plugins/);
+    assert.match(script, /bgutil-ytdlp-pot-provider-\$VERSION\.whl/);
+    assert.match(script, /config\.spotify\.yt_dlp_executable = process\.env\.STANDALONE_YTDLP/);
+    assert.doesNotMatch(script, /pasa --python con el Python real/);
+    assert.doesNotMatch(script, /curl -fsS[^\n]*\/ping/);
+    assert.match(script, /curl -fs --max-time 2[^\n]*2>\/dev\/null/);
+    assert.ok(
+      script.indexOf("Reinicio SIEMPRE") > script.indexOf("PLUGIN_ERROR="),
+    );
   });
 });

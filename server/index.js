@@ -162,6 +162,7 @@ const { app, jobStore, runner } = createApp({
   coverTimeoutMs,
   poTokenConfig: repoConfig.youtube?.po_token ?? {},
   pythonExecutable: repoConfig.spotify?.python_executable ?? null,
+  ytDlpExecutable: repoConfig.spotify?.yt_dlp_executable ?? "",
 });
 jobStore.prune(); // limpieza al arrancar (máx. 20 jobs / 7 días)
 

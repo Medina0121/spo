@@ -28,6 +28,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RETAG_SCRIPT = path.join(__dirname, "..", "utils", "retag.py");
 
 const YTDLP_OUTPUT_TEMPLATE = "%(artist,uploader)s - %(title)s.%(ext)s";
+
+// Normal: python -m yt_dlp. Standalone: binario directo (plugin-dir).
+export const buildYtDlpCommand = ({ pythonExecutable, ytDlpExecutable = "", args = [] } = {}) =>
+  ytDlpExecutable
+    ? { command: ytDlpExecutable, args: [...args] }
+    : { command: pythonExecutable, args: ["-m", "yt_dlp", ...args] };
 const AUDIO_EXTENSIONS = [".mp3", ".m4a", ".opus", ".ogg", ".flac", ".webm"];
 
 // ── Utilidades exportadas ───────────────────────────────────
@@ -1901,10 +1907,12 @@ export default class YtDlpFallback {
       getSharedYoutubePoTokenProvider({
         config: config.get("youtube.po_token", {}),
         pythonExecutable,
+        ytDlpExecutable: config.get("spotify.yt_dlp_executable", ""),
       });
     this.#poTokenProvider.configure?.(
       config.get("youtube.po_token", {}),
       pythonExecutable,
+      config.get("spotify.yt_dlp_executable", ""),
     );
   }
 
@@ -1916,7 +1924,8 @@ export default class YtDlpFallback {
     try {
       this.#poTokenProvider.configure?.(
         this.#config.get("youtube.po_token", {}),
-        this.#python(),
+        this.#config.get("spotify.yt_dlp_executable", "") ? this.#pythonExecutable : this.#python(),
+        this.#config.get("spotify.yt_dlp_executable", ""),
       );
     } catch {
       // Sin Python no hay yt-dlp; el error real saldrá al invocarlo.
@@ -2082,6 +2091,16 @@ export default class YtDlpFallback {
       { logger: this.#logger },
     );
     return this.#pythonExecutable;
+  }
+
+  #ytDlpProcess(args, options = undefined) {
+    const ytDlpExecutable = this.#config.get("spotify.yt_dlp_executable", "");
+    const { command, args: commandArgs } = buildYtDlpCommand({
+      pythonExecutable: ytDlpExecutable ? this.#pythonExecutable : this.#python(),
+      ytDlpExecutable,
+      args,
+    });
+    return new Process(command, commandArgs, options);
   }
 
   // [#FASE1-A9] cookies.txt solo legible por el dueño (0600).
@@ -2444,9 +2463,7 @@ export default class YtDlpFallback {
       `  ↻ yt-dlp attempt ${attempt}: ${extractorArgs || "(user args)"}`,
     );
 
-    const proc = new Process(this.#python(), ["-m", "yt_dlp", ...args], {
-      cwd: destination,
-    });
+    const proc = this.#ytDlpProcess(args, { cwd: destination });
 
     const tail = [];
     let lastDest = null;
@@ -2839,7 +2856,7 @@ export default class YtDlpFallback {
 
     let stdout;
     try {
-      const proc = new Process(this.#python(), ["-m", "yt_dlp", ...args]);
+      const proc = this.#ytDlpProcess(args);
       const result = await proc.run({ timeoutMs: 60_000, signal });
       stdout = result.stdout;
     } catch (err) {
@@ -3467,11 +3484,7 @@ export default class YtDlpFallback {
     // silencioso). Ahora instancia real, con timeout y señal.
     let result;
     try {
-      result = await new Process(this.#python(), [
-      "-m",
-      "yt_dlp",
-      ...args,
-    ]).run({
+      result = await this.#ytDlpProcess(args).run({
       timeoutMs,
       signal,
     });

@@ -66,6 +66,9 @@ const DEFAULTS = {
     // config" y la búsqueda falla con 0 candidatos. true por defecto.
     force_ipv4: true,
     python_executable: "python",
+    // Binario yt-dlp standalone (zipapp/ELF). Vacío = python -m yt_dlp.
+    // El instalador PO lo rellena solo si no hay módulo yt_dlp usable.
+    yt_dlp_executable: "",
     cookies_cache_ttl_ms: 6 * 3600 * 1000,
     known_unavailable_urls: [],
     // [#NEW-OPT3] Auto-blacklist persistente de URLs irreparables
