@@ -30,11 +30,19 @@ fi
 case "$PORT" in (*[!0-9]*|'') echo "Puerto inválido: $PORT" >&2; exit 2;; esac
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get update
-apt-get install -y --no-install-recommends \
-  ca-certificates curl git ffmpeg python3 python3-pip python3-venv \
-  build-essential pkg-config libcairo2-dev libpango1.0-dev \
-  libjpeg-dev libgif-dev librsvg2-dev
+APT_PACKAGES=(ca-certificates curl git ffmpeg python3 python3-pip python3-venv
+  build-essential pkg-config libcairo2-dev libpango1.0-dev
+  libjpeg-dev libgif-dev librsvg2-dev)
+MISSING_PACKAGES=()
+for package in "${APT_PACKAGES[@]}"; do
+  dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q 'install ok installed' || MISSING_PACKAGES+=("$package")
+done
+if [ "${#MISSING_PACKAGES[@]}" -gt 0 ]; then
+  apt-get update
+  apt-get install -y --no-install-recommends "${MISSING_PACKAGES[@]}"
+else
+  echo "Dependencias apt ya instaladas; se omite apt-get."
+fi
 
 command -v node >/dev/null || { echo "Falta Node.js >=22 (spo ya lo requiere)." >&2; exit 1; }
 command -v npm >/dev/null || { echo "Falta npm junto a Node.js." >&2; exit 1; }
@@ -50,32 +58,53 @@ if ! id "$PROVIDER_USER" >/dev/null 2>&1; then
   useradd --system --home-dir "$INSTALL_DIR" --shell /usr/sbin/nologin "$PROVIDER_USER"
 fi
 install -d -o "$PROVIDER_USER" -g "$PROVIDER_USER" "$INSTALL_DIR"
+# El clon puede venir de una corrida anterior con otro dueño. Normalizar
+# antes de cualquier git y usar safe.directory SOLO en cada comando:
+# nunca se escribe una excepción global para root ni para el usuario.
+if [ -e "$INSTALL_DIR/.git" ]; then
+  chown -R "$PROVIDER_USER:$PROVIDER_USER" "$INSTALL_DIR"
+fi
+provider_git() {
+  sudo -u "$PROVIDER_USER" git -c "safe.directory=$INSTALL_DIR" -C "$INSTALL_DIR" "$@"
+}
 
+PROVIDER_READY=0
 if [ -d "$INSTALL_DIR/.git" ]; then
-  REMOTE="$(git -C "$INSTALL_DIR" remote get-url origin)"
+  REMOTE="$(provider_git remote get-url origin)"
   if [ "$REMOTE" != "$REPO_URL" ]; then
     echo "$INSTALL_DIR ya existe pero origin es $REMOTE; no lo toco." >&2
     exit 1
   fi
-  sudo -u "$PROVIDER_USER" git -C "$INSTALL_DIR" fetch --depth 1 origin "refs/tags/$VERSION:refs/tags/$VERSION"
-  sudo -u "$PROVIDER_USER" git -C "$INSTALL_DIR" checkout --detach "$VERSION"
-  sudo -u "$PROVIDER_USER" git -C "$INSTALL_DIR" reset --hard "$VERSION"
+  CURRENT_VERSION="$(node -p 'try{require(process.argv[1]).version||""}catch{""}' "$INSTALL_DIR/server/package.json" 2>/dev/null || true)"
+  CURRENT_HEAD="$(provider_git rev-parse HEAD 2>/dev/null || true)"
+  TAG_HEAD="$(provider_git rev-parse "$VERSION^{commit}" 2>/dev/null || true)"
+  if [ "$CURRENT_VERSION" = "$VERSION" ] && [ -n "$CURRENT_HEAD" ] && [ "$CURRENT_HEAD" = "$TAG_HEAD" ] \
+    && [ -f "$INSTALL_DIR/server/build/main.js" ] && [ -d "$INSTALL_DIR/server/node_modules" ]; then
+    PROVIDER_READY=1
+    echo "Provider $VERSION ya instalado y compilado; se omite clone/fetch/npm ci."
+  else
+    provider_git fetch --depth 1 origin "refs/tags/$VERSION:refs/tags/$VERSION"
+    provider_git checkout --detach "$VERSION"
+    provider_git reset --hard "$VERSION"
+  fi
 else
   if [ -n "$(find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
     echo "$INSTALL_DIR no está vacío y no es un clon git; no lo toco." >&2
     exit 1
   fi
-  sudo -u "$PROVIDER_USER" git clone --single-branch --branch "$VERSION" --depth 1 "$REPO_URL" "$INSTALL_DIR"
+  sudo -u "$PROVIDER_USER" git -c "safe.directory=$INSTALL_DIR" clone --single-branch --branch "$VERSION" --depth 1 "$REPO_URL" "$INSTALL_DIR"
 fi
 chown -R "$PROVIDER_USER:$PROVIDER_USER" "$INSTALL_DIR"
 grep -q "\"version\": \"$VERSION\"" "$INSTALL_DIR/server/package.json" || {
   echo "La versión clonada no coincide con $VERSION." >&2; exit 1;
 }
 
-# npm ci respeta package-lock del tag. Canvas puede usar prebuild o
-# compilar con las libs apt de arriba; en HDD viejo puede tardar.
-sudo -u "$PROVIDER_USER" env HOME="$INSTALL_DIR" npm --prefix "$INSTALL_DIR/server" ci
-sudo -u "$PROVIDER_USER" env HOME="$INSTALL_DIR" sh -c "cd '$INSTALL_DIR/server' && npx tsc"
+if [ "$PROVIDER_READY" != "1" ]; then
+  # npm ci respeta package-lock del tag. Canvas puede usar prebuild o
+  # compilar con las libs apt de arriba; en HDD viejo puede tardar.
+  sudo -u "$PROVIDER_USER" env HOME="$INSTALL_DIR" npm --prefix "$INSTALL_DIR/server" ci
+  sudo -u "$PROVIDER_USER" env HOME="$INSTALL_DIR" sh -c "cd '$INSTALL_DIR/server' && npx tsc"
+fi
 test -f "$INSTALL_DIR/server/build/main.js"
 
 cat > /etc/systemd/system/bgutil-pot-provider.service <<EOF
@@ -154,16 +183,21 @@ if [ "$YTDLP_VERSION" \< "2025.05.22" ]; then
   exit 1
 fi
 
-PIP_ARGS=(install --upgrade "bgutil-ytdlp-pot-provider==$VERSION")
-if ! sudo -u "$SPO_USER" "$PYTHON_BIN" -m pip "${PIP_ARGS[@]}"; then
-  if [ "${SPO_POT_BREAK_SYSTEM_PACKAGES:-0}" = "1" ]; then
-    sudo -u "$SPO_USER" "$PYTHON_BIN" -m pip "${PIP_ARGS[@]}" --break-system-packages
-  else
-    echo "pip rechazó instalar (¿Python del sistema protegido?). Usa el venv de spo con --python $SPO_DIR/.venv/bin/python, o reintenta con SPO_POT_BREAK_SYSTEM_PACKAGES=1 si ese es deliberadamente el Python de spo." >&2
-    exit 1
+PLUGIN_VERSION="$(sudo -u "$SPO_USER" "$PYTHON_BIN" -c 'import importlib.metadata as m; print(m.version("bgutil-ytdlp-pot-provider"))' 2>/dev/null || true)"
+if [ "$PLUGIN_VERSION" = "$VERSION" ]; then
+  echo "Plugin Python $VERSION ya instalado; se omite pip."
+else
+  PIP_ARGS=(install --upgrade "bgutil-ytdlp-pot-provider==$VERSION")
+  if ! sudo -u "$SPO_USER" "$PYTHON_BIN" -m pip "${PIP_ARGS[@]}"; then
+    if [ "${SPO_POT_BREAK_SYSTEM_PACKAGES:-0}" = "1" ]; then
+      sudo -u "$SPO_USER" "$PYTHON_BIN" -m pip "${PIP_ARGS[@]}" --break-system-packages
+    else
+      echo "pip rechazó instalar (¿Python del sistema protegido?). Usa el venv de spo con --python $SPO_DIR/.venv/bin/python, o reintenta con SPO_POT_BREAK_SYSTEM_PACKAGES=1 si ese es deliberadamente el Python de spo." >&2
+      exit 1
+    fi
   fi
+  PLUGIN_VERSION="$(sudo -u "$SPO_USER" "$PYTHON_BIN" -c 'import importlib.metadata as m; print(m.version("bgutil-ytdlp-pot-provider"))')"
 fi
-PLUGIN_VERSION="$(sudo -u "$SPO_USER" "$PYTHON_BIN" -c 'import importlib.metadata as m; print(m.version("bgutil-ytdlp-pot-provider"))')"
 [ "$PLUGIN_VERSION" = "$VERSION" ] || { echo "Plugin $PLUGIN_VERSION != provider $VERSION" >&2; exit 1; }
 
 # Config spo: auto + URL loopback, preservando el resto y con respaldo.

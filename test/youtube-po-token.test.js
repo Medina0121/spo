@@ -176,6 +176,15 @@ describe("youtube PO token local", () => {
     assert.match(script, /MainPID viejo=/);
     assert.match(script, /\/api\/capabilities/);
     assert.match(script, /PO token no activo/);
+    assert.match(script, /git -c "safe\.directory=\$INSTALL_DIR"/);
+    assert.doesNotMatch(script, /git config --global[^\n]*safe\.directory/);
+    assert.doesNotMatch(script, /REMOTE="\$\(git -C/);
+    assert.match(script, /Provider \$VERSION ya instalado y compilado; se omite clone\/fetch\/npm ci/);
+    assert.match(script, /Plugin Python \$VERSION ya instalado; se omite pip/);
+    assert.ok(
+      script.indexOf('chown -R "$PROVIDER_USER:$PROVIDER_USER" "$INSTALL_DIR"')
+        < script.indexOf('REMOTE="$(provider_git remote get-url origin)"'),
+    );
     assert.doesNotMatch(script, /--cookies|cookies-from-browser/);
   });
 });
