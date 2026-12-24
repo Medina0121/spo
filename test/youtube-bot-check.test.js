@@ -127,7 +127,7 @@ describe("YtDlpFallback bot-check", () => {
     origRun = null;
   });
 
-  it("búsqueda Music bot-check corta: sin ytsearch y la siguiente pista no toca red", async () => {
+  it("Music bot-check hace fallback ytsearch acotado y solo entonces abre circuito", async () => {
     origRun = Process.prototype.run;
     let calls = 0;
     Process.prototype.run = async () => {
@@ -153,7 +153,7 @@ describe("YtDlpFallback bot-check", () => {
           err.reasonCode === YOUTUBE_BOT_CHECK &&
           err.retryAfterSec > 0,
       );
-      assert.equal(calls, 1);
+      assert.equal(calls, 2); // Music + 1 ytsearch; el segundo bot-check abre circuito
       await assert.rejects(
         fb.searchAndDownload("Fidel Rueda - Otra", dir, {
           ...meta,
@@ -161,11 +161,49 @@ describe("YtDlpFallback bot-check", () => {
         }),
         (err) => err.code === YOUTUBE_BOT_CHECK && err.circuitBlocked,
       );
-      assert.equal(calls, 1);
-      assert.equal(fb.botCheckReport().source, "ytmusic-search");
+      assert.equal(calls, 2);
+      assert.equal(fb.botCheckReport().source, "ytsearch");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("Music bot-check + ytsearch con PO rescata candidato y descarga", async () => {
+    origRun = Process.prototype.run;
+    const calls = [];
+    Process.prototype.run = async (opts) => {
+      calls.push(opts);
+      const argv = this?.args ?? [];
+      if (opts.timeoutMs === 60_000 && calls.length === 1) throw botError();
+      if (opts.timeoutMs === 60_000) return { code: 0, stdout: "WC-BhOknFEQ|||Aunque Te Duela|||199|||Fidel Rueda - Topic|||129|||opus\n", stderr: "" };
+      if (opts.timeoutMs === 25_000) return { code: 0, stdout: JSON.stringify({ id: "WC-BhOknFEQ", title: "Aunque Te Duela", duration: 199, uploader: "Fidel Rueda - Topic", formats: [{ vcodec: "none", acodec: "opus", abr: 129 }] }), stderr: "" };
+      throw new Error("descarga simulada");
+    };
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "spo-bot-"));
+    try {
+      const circuit = createYoutubeBotCheckCircuit();
+      const fb = new YtDlpFallback({ config: stubConfig(), logger: silentLogger, diskCache: fakeDiskCache(), pythonExecutable: "python3", botCheckCircuit: circuit, poTokenProvider: { configure: () => {}, status: async () => ({ available: true, enabled: true, url: "http://127.0.0.1:4416", providerVersion: "2.0.2", pluginVersion: "2.0.2", stateKey: "available:x", extractorArgs: ["--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"] }) } });
+      await assert.rejects(fb.searchAndDownload("Fidel Rueda - Aunque Te Duela", dir, meta), /descarga simulada|yt-dlp/);
+      assert.equal(circuit.isOpen(), false);
+      assert.ok(calls.length >= 3);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("candidato Topic en caché se usa antes de YouTube Music", async () => {
+    origRun = Process.prototype.run;
+    let searches = 0;
+    Process.prototype.run = async (opts) => {
+      if (opts.timeoutMs === 60_000) searches++;
+      if (opts.timeoutMs === 25_000) return { code: 0, stdout: JSON.stringify({ id: "WC-BhOknFEQ", title: "Aunque Te Duela", duration: 199, uploader: "Fidel Rueda - Topic", formats: [{ vcodec: "none", acodec: "opus", abr: 129 }] }), stderr: "" };
+      throw new Error("descarga simulada");
+    };
+    const candidate = { id: "WC-BhOknFEQ", title: "Aunque Te Duela", uploader: "Fidel Rueda - Topic", duration: 199, abr: 129, acodec: "opus" };
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "spo-bot-"));
+    try {
+      const fb = new YtDlpFallback({ config: stubConfig(), logger: silentLogger, diskCache: { get: (k) => k.startsWith("search::") ? [candidate] : undefined, set: () => {}, delete: () => {} }, pythonExecutable: "python3", botCheckCircuit: createYoutubeBotCheckCircuit() });
+      await assert.rejects(fb.searchAndDownload("Fidel Rueda - Aunque Te Duela", dir, meta), /descarga simulada|yt-dlp/);
+      assert.equal(searches, 0);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
   it("descarga bot-check: un intento, sin extractores alternos ni pool ampliado", async () => {

@@ -167,8 +167,13 @@ PLUGIN_VERSION="$(sudo -u "$SPO_USER" "$PYTHON_BIN" -c 'import importlib.metadat
 [ "$PLUGIN_VERSION" = "$VERSION" ] || { echo "Plugin $PLUGIN_VERSION != provider $VERSION" >&2; exit 1; }
 
 # Config spo: auto + URL loopback, preservando el resto y con respaldo.
-if [ -n "$SPO_DIR" ] && [ -f "$SPO_DIR/config.json" ]; then
-  cp -a "$SPO_DIR/config.json" "$SPO_DIR/config.json.bak-po-token-$(date +%Y%m%d%H%M%S)"
+# Si no existe config.json se crea mínima: el resto sale de defaults.
+if [ -n "$SPO_DIR" ]; then
+  if [ -f "$SPO_DIR/config.json" ]; then
+    cp -a "$SPO_DIR/config.json" "$SPO_DIR/config.json.bak-po-token-$(date +%Y%m%d%H%M%S)"
+  else
+    echo '{}' > "$SPO_DIR/config.json"
+  fi
   SPO_CONFIG="$SPO_DIR/config.json" SPO_POT_PORT="$PORT" node <<'NODE'
 const fs = require("node:fs");
 const file = process.env.SPO_CONFIG;
@@ -187,9 +192,48 @@ NODE
 fi
 
 if systemctl cat "$SPO_SERVICE" >/dev/null 2>&1; then
+  OLD_PID="$(systemctl show -p MainPID --value "$SPO_SERVICE" || echo 0)"
   systemctl restart "$SPO_SERVICE"
-  sleep 8
+  NEW_PID=0
+  for _ in $(seq 1 60); do
+    NEW_PID="$(systemctl show -p MainPID --value "$SPO_SERVICE" || echo 0)"
+    if systemctl is-active --quiet "$SPO_SERVICE" && [ "$NEW_PID" != "0" ] && { [ "$OLD_PID" = "0" ] || [ "$NEW_PID" != "$OLD_PID" ]; }; then
+      break
+    fi
+    sleep 1
+  done
   systemctl is-active "$SPO_SERVICE"
+  if [ "$NEW_PID" = "0" ] || { [ "$OLD_PID" != "0" ] && [ "$NEW_PID" = "$OLD_PID" ]; }; then
+    echo "spo no reinició de verdad: MainPID viejo=$OLD_PID nuevo=$NEW_PID" >&2
+    exit 1
+  fi
+  echo "spo reiniciado: MainPID $OLD_PID -> $NEW_PID"
+  SPO_PORT="$(tr '\0' '\n' < "/proc/$NEW_PID/environ" | sed -n 's/^PORT=//p' | head -n1)"
+  [ -n "$SPO_PORT" ] || SPO_PORT=3000
+  CAPS_FILE="$(mktemp)"
+  trap 'rm -f "$CAPS_FILE"' EXIT
+  CAPS_OK=0
+  for _ in $(seq 1 60); do
+    if ss -ltn | grep -E "[:.]$SPO_PORT[[:space:]]" >/dev/null; then
+      # Código desde environ del proceso, por stdin de curl: no se imprime.
+      SPO_CODE="$(tr '\0' '\n' < "/proc/$NEW_PID/environ" | sed -n 's/^SPO_ACCESS_CODE=//p' | head -n1)"
+      if [ -n "$SPO_CODE" ]; then
+        printf 'header = "x-spo-access-code: %s"\n' "$SPO_CODE" | curl -fsS --max-time 5 -K - "http://127.0.0.1:$SPO_PORT/api/capabilities" -o "$CAPS_FILE" && CAPS_OK=1 && break
+      else
+        curl -fsS --max-time 5 "http://127.0.0.1:$SPO_PORT/api/capabilities" -o "$CAPS_FILE" && CAPS_OK=1 && break
+      fi
+    fi
+    sleep 1
+  done
+  unset SPO_CODE
+  if [ "$CAPS_OK" != "1" ]; then
+    echo "spo activo (PID $NEW_PID) pero /api/capabilities no respondió en 127.0.0.1:$SPO_PORT" >&2
+    exit 1
+  fi
+  node -e 'const c=require(process.argv[1]); const p=c.youtube?.poToken; if(!p?.available){console.error(`capabilities: PO token no activo (${p?.reasonCode||"sin datos"})`);process.exit(1)} console.log(`capabilities OK: PO token activo provider ${p.providerVersion} / plugin ${p.pluginVersion}, botCheck retryAfterSec=${c.youtube?.botCheck?.retryAfterSec ?? "?"}`)' "$CAPS_FILE"
+else
+  echo "No existe servicio systemd $SPO_SERVICE; provider instalado pero spo no reiniciado." >&2
+  exit 1
 fi
 
 echo "OK: bgutil provider/plugin $VERSION, yt-dlp $YTDLP_VERSION, Python $PYTHON_BIN, http://127.0.0.1:$PORT/ping"

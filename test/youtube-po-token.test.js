@@ -173,6 +173,9 @@ describe("youtube PO token local", () => {
     assert.match(script, /bgutil-ytdlp-pot-provider==\$VERSION/);
     assert.match(script, /systemctl enable --now bgutil-pot-provider/);
     assert.match(script, /ffmpeg/);
+    assert.match(script, /MainPID viejo=/);
+    assert.match(script, /\/api\/capabilities/);
+    assert.match(script, /PO token no activo/);
     assert.doesNotMatch(script, /--cookies|cookies-from-browser/);
   });
 });

@@ -1930,8 +1930,8 @@ export default class YtDlpFallback {
           `  🔐 PO token local activo (${status.url}, provider ${status.providerVersion ?? "?"} / plugin ${status.pluginVersion ?? "?"}); spo no ve el token.`,
         );
       } else if (status.enabled) {
-        this.#logger.debug(
-          `  ℹ️ PO token local no disponible (${status.reasonCode}); se sigue sin él, sin cookies ni cuenta.`,
+        this.#logger.info(
+          `  ℹ️ PO token local inactivo (${status.reasonCode}); se sigue sin él, sin cookies ni cuenta.`,
         );
       }
     }
@@ -2804,22 +2804,31 @@ export default class YtDlpFallback {
    * buscó en los últimos N días, se devuelve el resultado cacheado sin
    * invocar yt-dlp.
    */
-  async #searchCandidates(query, count = 5, signal = null, source = "ytsearch") {
+  #cachedCandidates(query, count = 8, source = "ytsearch") {
+    if (!this.#diskCache) return null;
+    const hit = this.#diskCache.get(`search::${source}::${count}::${query}`);
+    return Array.isArray(hit) && hit.length > 0 ? hit : null;
+  }
+
+  async #searchCandidates(query, count = 5, signal = null, source = "ytsearch", searchState = null) {
     // [#MEJORA-CACHE] Chequear disco-caché primero.
     const cacheKey = `search::${source}::${count}::${query}`;
-    if (this.#diskCache) {
-      const hit = this.#diskCache.get(cacheKey);
-      if (hit) {
-        this.#logger.debug(`  💾 Búsqueda en disco-caché: "${query}"`);
-        return hit;
-      }
+    const hit = this.#cachedCandidates(query, count, source);
+    if (hit) {
+      if (searchState) searchState.fromCache = true;
+      this.#logger.debug(`  💾 Búsqueda en disco-caché: "${query}"`);
+      return hit;
     }
+    if (searchState) searchState.fromCache = false;
 
     // Caché sí (no toca YouTube); red no si el circuito está
     // abierto. Así una búsqueda Music bot-check no se repite como
     // ytsearch ni al revés en la misma corrida/proceso.
     const poTokenStatus = await this.#assertBotCheckClosed(
       source === "ytmusic" ? "ytmusic-search" : "ytsearch",
+    );
+    this.#logger.info(
+      `  ↪ Ruta ${source === "ytmusic" ? "YouTube Music (yt-dlp)" : "ytsearch (yt-dlp)"}; PO token ${poTokenStatus.available ? `activo provider ${poTokenStatus.providerVersion ?? "?"} / plugin ${poTokenStatus.pluginVersion ?? "?"}` : `inactivo (${poTokenStatus.reasonCode})`}.`,
     );
     const args = buildSearchArgs(query, count, {
       cookiesPath: this.#getCookiesPath(),
@@ -2838,10 +2847,20 @@ export default class YtDlpFallback {
       // abre el circuito y corta la pista. Seguir con la siguiente
       // query era justo el martilleo que agravó el caso real.
       if (isBotCheckError(err)) {
-        throw this.#openBotCheck(
-          source === "ytmusic" ? "ytmusic-search" : "ytsearch",
-          err,
-        );
+        // Music usa el extractor youtube:music:search_url: su
+        // bot-check no prueba que ytsearch con PO token también
+        // esté bloqueado. No abrir circuito todavía; el llamador
+        // hace un fallback acotado a ytsearch. Solo si ese también
+        // choca se abre el circuito.
+        if (source === "ytmusic") {
+          this.#ytMusicSupported = false;
+          if (searchState) searchState.musicBotCheck = true;
+          this.#logger.warn(
+            `  ⚠️ YouTube Music bot-check; fallback acotado a ytsearch con PO token ${this.#poTokenStatus?.available ? "activo" : "inactivo"}, sin abrir circuito todavía.`,
+          );
+          return [];
+        }
+        throw this.#openBotCheck("ytsearch", err);
       }
       // [#FIX-YTDLP-ERR] yt-dlp escribe avisos (p. ej. "Deprecated Feature")
       // en stderr ANTES del error real; tomar la primera línea haría creer
@@ -3031,13 +3050,49 @@ export default class YtDlpFallback {
     // solo se para antes de tiempo si el mejor aceptable es oficial.
     const pooled = new Map(); // videoId -> candidate
     let best = null; // { candidate, score, authority }
-
+    const poAtStart = await this.#refreshPoToken("search", { assertCircuit: false });
+    this.#logger.info(
+      `  🔐 Inicio búsqueda/descarga: PO token ${poAtStart.available ? `activo (${poAtStart.url}, provider ${poAtStart.providerVersion ?? "?"} / plugin ${poAtStart.pluginVersion ?? "?"})` : `inactivo (${poAtStart.reasonCode})`}; ruta inicial ${queries[0]?.source === "ytmusic" ? "YouTube Music" : "ytsearch"}.`,
+    );
+    // Candidatos conocidos antes de tocar YouTube Music: si la
+    // caché ya trae Topic/oficial exacto, no hay búsqueda de red.
     for (const { query, source } of queries) {
+      for (const c of this.#cachedCandidates(query, 8, source) ?? []) {
+        if (c.id && !pooled.has(c.id)) pooled.set(c.id, c);
+      }
+    }
+    let skipSearchLoop = false;
+    if (pooled.size > 0) {
+      const cachedScored = this.#annotate(
+        [...pooled.values()].map((c) => ({ candidate: c, score: this.#scoreCandidate(c, effectiveMeta) })),
+        effectiveMeta,
+      );
+      best = selectBestCandidate(cachedScored, effectiveMeta);
+      const bestIsTopic = best?.authority === 2 && TOPIC_RE.test(best.candidate.uploader || "");
+      const bestExactOfficial = best?.authority === 3 && !isMusicVideoCandidate(best.candidate, effectiveMeta) && effectiveMeta.duration && best.candidate.duration && Math.abs(best.candidate.duration - effectiveMeta.duration) <= 2;
+      if (best && !unexpectedFeatArtists(best.candidate, effectiveMeta).length && (bestIsTopic || bestExactOfficial)) {
+        skipSearchLoop = true;
+        this.#logger.info(`  💾 Candidato conocido en caché (${best.candidate.title} — ${best.candidate.uploader || "?"}); se salta YouTube Music y se va a probe/descarga.`);
+      } else {
+        this.#logger.info(`  💾 ${pooled.size} candidato(s) conocidos en caché precargados antes de buscar.`);
+      }
+    }
+    let musicBotFallbackBudget = null;
+
+    for (const { query, source } of skipSearchLoop ? [] : queries) {
       throwIfCeilingExceeded();
       this.#logger.info(
         `  🔎 Buscando${source === "ytmusic" ? " en YouTube Music" : ""}: "${query}"`,
       );
-      const candidates = await this.#searchCandidates(query, 8, signal, source);
+      const cached = this.#cachedCandidates(query, 8, source);
+      if (musicBotFallbackBudget !== null && musicBotFallbackBudget <= 0 && !cached) {
+        this.#logger.warn(`     ⏭ Fallback ytsearch acotado agotado; no se siguen queries de red tras bot-check de Music.`);
+        break;
+      }
+      const searchState = {};
+      const candidates = await this.#searchCandidates(query, 8, signal, source, searchState);
+      if (searchState.musicBotCheck) musicBotFallbackBudget = 2;
+      else if (musicBotFallbackBudget !== null && source === "ytsearch" && !searchState.fromCache) musicBotFallbackBudget--;
 
       if (candidates.length === 0) {
         this.#logger.warn(`     ⚠️ 0 candidatos. Probando siguiente query.`);
