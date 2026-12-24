@@ -30,6 +30,7 @@ import {
 } from "./lib/serverSecurity.js";
 import { resolveCoverTimeoutMs } from "./routes/cast.js";
 import { killAllChildren } from "../src/utils/Process.js";
+import { getMediaTools } from "../src/utils/mediaTools.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 3000);
@@ -47,6 +48,15 @@ const repoConfig = (() => {
     return {};
   }
 })();
+// ffmpeg/ffprobe al arrancar: aviso claro y degradación explícita
+// en /api/capabilities. No impide arrancar: sin ffprobe se descarga
+// sin verificación/calidad medida; sin ffmpeg la extracción falla.
+const mediaTools = getMediaTools({ forceRefresh: true });
+for (const warning of mediaTools.warnings) {
+  console.warn(`Aviso: ${warning}`);
+}
+if (mediaTools.installHint) console.warn(mediaTools.installHint);
+
 const localLibraryDir = resolveLocalLibraryDir({ repoConfig });
 if (localLibraryDir) {
   console.log(`Biblioteca local activa: ${localLibraryDir}`);

@@ -208,6 +208,8 @@ describe("ciclo crear → SSE → reporte → ZIP", () => {
       lyrics: true,
       file: "Test Artist - Test Title.opus",
       reason: null,
+      reasonCode: null,
+      retryAfterSec: null,
       coverUrl: null,
       progress: 100,
     });

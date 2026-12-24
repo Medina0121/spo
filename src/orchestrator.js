@@ -63,6 +63,12 @@ import {
 } from "./report/qualityReport.js";
 import { probeAudioFile } from "./audit/libraryAudit.js";
 import {
+  YOUTUBE_BOT_CHECK,
+  botCheckMessage,
+  isYoutubeBotCheckFailure,
+} from "./utils/youtubeBotCheck.js";
+import { getMediaTools } from "./utils/mediaTools.js";
+import {
   createIdentityIndex,
   findReusable,
   copyReusable,
@@ -139,16 +145,16 @@ export function artistsOf(track) {
 // antes cada fase armaba el objeto a mano (4 sitios con fallbacks
 // distintos). La fuente real la registra el emit wrapper de run()
 // (trackSources); aquí solo se construye el evento.
-export function trackEvent({ title, artists, status, source = "unknown", lyrics = false, file = null, reason = null, coverUrl = null, progress = null }) {
+export const trackEvent = ({ title, artists, status, source = "unknown", lyrics = false, file = null, reason = null, reasonCode = null, retryAfterSec = null, coverUrl = null, progress = null }) => {
   return {
     type: "track",
     // [#SPLAY-PROGRESO] coverUrl (portada Spotify) y progress (% real
     // cuando se conoce: 0 en espera, 100 lista; null = indeterminado,
     // p. ej. descargando: yt-dlp corre con --no-progress y su stdout
     // se captura, no se streamea, asi que no hay % honesto por pista).
-    track: { title, artists, status, source, lyrics, file, reason, coverUrl, progress },
+    track: { title, artists, status, source, lyrics, file, reason, reasonCode, retryAfterSec, coverUrl, progress },
   };
-}
+};
 
 // [#FASE3-A7/M1] Meta completa de Spotify para re-etiquetado: antes
 // solo viajaban album/date/track/cover; ISRC, albumartist, disco,
@@ -846,6 +852,19 @@ async function urlFallbackPhase(
         try {
           probed = await fallback.probeUrl(url, signal);
         } catch (err) {
+          // Bot-check en probe NO es fail-open: descargar sería
+          // pegarle otra vez al muro. Queda para reintentar luego,
+          // sin blacklist (la URL no es irreparable).
+          if (isYoutubeBotCheckFailure(err)) {
+            return {
+              url,
+              ok: false,
+              error: err.message,
+              reason: null,
+              reasonCode: YOUTUBE_BOT_CHECK,
+              retryAfterSec: err.retryAfterSec ?? null,
+            };
+          }
           logger.debug(
             `  ℹ️ No se pudo sondear ${url} (${err.message}); se descarga como antes`,
           );
@@ -887,11 +906,21 @@ async function urlFallbackPhase(
           }
           return { url, ok: true, file: result.file };
         } catch (err) {
-          const reason = classifyYtDlpFailure(err.tail || err.message || "");
+          const botCheck = isYoutubeBotCheckFailure(err);
+          const reason = botCheck
+            ? null
+            : classifyYtDlpFailure(err.tail || err.message || "");
           // [#MEJORAS-26] recordSourceFailure clasifica: bot-check,
           // rate-limit y abort no castigan al canal.
           if (probed) fallback.recordSourceFailure?.(probed, err);
-          return { url, ok: false, error: err.message, reason };
+          return {
+            url,
+            ok: false,
+            error: err.message,
+            reason,
+            reasonCode: botCheck ? YOUTUBE_BOT_CHECK : null,
+            retryAfterSec: err.retryAfterSec ?? null,
+          };
         }
     },
   });
@@ -996,9 +1025,17 @@ async function searchFallbackPhase(
   // una playlist ya descargada). Bug latente de Fase 4, nunca disparado
   // en vivo porque siempre había pistas faltantes.
   const notFoundReasons = new Map();
+  // Código estable + espera por pista (YOUTUBE_BOT_CHECK): el texto
+  // solo no basta para que API/SSE/reporte decidan sin parsear.
+  const notFoundReasonCodes = new Map();
 
   if (missingTracks.length === 0) {
-    return { recoveredBySearch, stillNotFoundTracks, notFoundReasons };
+    return {
+      recoveredBySearch,
+      stillNotFoundTracks,
+      notFoundReasons,
+      notFoundReasonCodes,
+    };
   }
 
   // [#MEJORAS-17] El techo por pista queda visible en el log del job.
@@ -1072,7 +1109,16 @@ async function searchFallbackPhase(
         // aunque el video fuera del canal oficial.
         return { fullName, ok: true, track, file: result.file, authority: result.authority, cover: result.cover ?? null };
       } catch (err) {
-        return { fullName, ok: false, track, error: err.message };
+        return {
+          fullName,
+          ok: false,
+          track,
+          error: err.message,
+          reasonCode: isYoutubeBotCheckFailure(err)
+            ? YOUTUBE_BOT_CHECK
+            : (err?.reasonCode ?? err?.code ?? null),
+          retryAfterSec: err?.retryAfterSec ?? null,
+        };
       }
     },
   });
@@ -1158,7 +1204,15 @@ async function searchFallbackPhase(
           : String(r.value?.error ?? "").split("\n")[0];
       const displayReason =
         r.status === "rejected" ? trackTimeoutReason(reason, name) : reason;
+      const reasonCode =
+        r.value?.reasonCode ??
+        (isYoutubeBotCheckFailure(r.reason) ? YOUTUBE_BOT_CHECK : null);
+      const retryAfterSec =
+        r.value?.retryAfterSec ?? r.reason?.retryAfterSec ?? null;
       notFoundReasons.set(name, displayReason || "sin match aceptable");
+      if (reasonCode) {
+        notFoundReasonCodes.set(name, { reasonCode, retryAfterSec });
+      }
       emit(trackEvent({
         title: ft?.name ?? name,
         artists: artistsOf(ft),
@@ -1166,13 +1220,20 @@ async function searchFallbackPhase(
         lyrics: false,
         file: null,
         reason: displayReason || "sin match aceptable",
+        reasonCode,
+        retryAfterSec,
         coverUrl: ft?.cover_url ?? null,
         progress: null,
       }));
     }
   }
 
-  return { recoveredBySearch, stillNotFoundTracks, notFoundReasons };
+  return {
+    recoveredBySearch,
+    stillNotFoundTracks,
+    notFoundReasons,
+    notFoundReasonCodes,
+  };
 }
 
 // ─────────────────────────────────────────────
@@ -2029,6 +2090,26 @@ async function buildPipeline(
     ? true
     : checkMutagen(pythonExecutable);
 
+  // ffmpeg/ffprobe: aviso claro al arrancar, degradación explícita
+  // en capabilities/reporte. Sin ffprobe se descarga igual, pero
+  // sin verificación ni calidad medida; sin ffmpeg la extracción
+  // de yt-dlp/spotdl va a fallar. En tests se inyecta o se salta.
+  const mediaTools =
+    deps.mediaTools ??
+    (deps.skipDependencyChecks
+      ? {
+          ffmpegAvailable: true,
+          ffprobeAvailable: true,
+          degraded: [],
+          warnings: [],
+          installHint: null,
+        }
+      : getMediaTools());
+  for (const warning of mediaTools.warnings ?? []) {
+    logger.warn(`  ⚠️ ${warning}`);
+    emit({ type: "line", text: warning, level: "warn" });
+  }
+
   // [#FIX-PROXY-HEALTH] Health-check del proxy local de letras antes
   // de arrancar: si no responde, QQMusic fallará en cada petición.
   const proxyCfg = config.get("spotify.proxy", {});
@@ -2277,6 +2358,7 @@ async function buildPipeline(
     forceLyricsFiles,
     onlySongIds,
     mutagenAvailable,
+    mediaTools,
     processFactory,
     metadata,
     downloader,
@@ -2422,7 +2504,12 @@ async function executePhases(ctx) {
     });
   }
   emit({ type: "phase", name: PHASES.SEARCH_FALLBACK.name });
-  const { recoveredBySearch, stillNotFoundTracks, notFoundReasons } =
+  const {
+    recoveredBySearch,
+    stillNotFoundTracks,
+    notFoundReasons,
+    notFoundReasonCodes = new Map(),
+  } =
     await searchFallbackPhase(missingTracks, {
       fallback,
       destination,
@@ -2598,9 +2685,15 @@ async function executePhases(ctx) {
       ...(ctx.probeFile ? { probeFile: ctx.probeFile } : {}),
       enriched: enrichedStats,
       lyricsMissingReasons,
+      mediaTools: ctx.mediaTools ?? null,
       failed: finalMissingTracks.map((t) => ({
         name: trackDisplayName(t),
         reason: notFoundReasons.get(trackDisplayName(t)) ?? null,
+        reasonCode:
+          notFoundReasonCodes.get(trackDisplayName(t))?.reasonCode ?? null,
+        retryAfterSec:
+          notFoundReasonCodes.get(trackDisplayName(t))?.retryAfterSec ??
+          null,
       })),
     });
   } catch (err) {
@@ -2641,6 +2734,7 @@ return {
   recoveredBySearch,
   stillNotFoundTracks,
   notFoundReasons,
+  notFoundReasonCodes,
   deezerStats,
   metaSyncStats,
   finalMissingTracks,
@@ -2690,6 +2784,7 @@ function finalize(ctx, outcome) {
     recoveredBySearch,
     stillNotFoundTracks,
     notFoundReasons,
+    notFoundReasonCodes = new Map(),
     deezerStats,
     metaSyncStats,
     finalMissingTracks,
@@ -2710,17 +2805,57 @@ function finalize(ctx, outcome) {
     whisperStats = null,
   } = outcome;
 
+  // Bot-check de la corrida: conteo por pista final sin archivo +
+  // estado del circuito. Va en summary SSE, last-run.json y como
+  // errorCode de la operación cuando explica el fallo.
+  const botCheckTracks = finalMissingTracks.filter(
+    (t) =>
+      notFoundReasonCodes.get(trackDisplayName(t))?.reasonCode ===
+      YOUTUBE_BOT_CHECK,
+  );
+  const botCheckStatus = ctx.fallback?.botCheckStatus?.() ?? null;
+  const youtubeBotCheck =
+    botCheckTracks.length > 0 || botCheckStatus?.open
+      ? {
+          reasonCode: YOUTUBE_BOT_CHECK,
+          tracks: botCheckTracks.length,
+          retryAfterSec:
+            botCheckStatus?.retryAfterSec ??
+            Math.max(
+              0,
+              ...botCheckTracks.map(
+                (t) =>
+                  notFoundReasonCodes.get(trackDisplayName(t))
+                    ?.retryAfterSec ?? 0,
+              ),
+            ),
+          retryAt: botCheckStatus?.retryAt ?? null,
+          circuitOpen: Boolean(botCheckStatus?.open),
+          cooldownMs: botCheckStatus?.cooldownMs ?? null,
+          message: botCheckMessage({
+            retryAfterSec: botCheckStatus?.retryAfterSec ?? null,
+          }),
+        }
+      : null;
+
   emit({ type: "phase", name: PHASES.REPORT.name });
   for (const t of allTracks) {
     const file = trackFileInDestination(t, finalAudioFiles, destination);
     const ok = file !== null;
+    const failure = ok
+      ? null
+      : notFoundReasonCodes.get(trackDisplayName(t));
     emit(trackEvent({
       title: t.name,
       artists: artistsOf(t),
       status: ok ? "ok" : "failed",
-      // reason null: si una fase anterior ya explicó el fallo (p. ej.
-      // "Sin match aceptable"), esa razón sobrevive en el runner; si
-      // no hay ninguna, el runner pone "sin archivo".
+      // Sin archivo: razón/código de la fase de búsqueda si los
+      // hay; si no, reason null y el runner pone "sin archivo".
+      reason: ok
+        ? null
+        : (notFoundReasons.get(trackDisplayName(t)) ?? null),
+      reasonCode: failure?.reasonCode ?? null,
+      retryAfterSec: failure?.retryAfterSec ?? null,
       lyrics: file ? Boolean(lyricsSnapshot.snapshot[file]) : false,
       file,
       coverUrl: t.cover_url ?? null,
@@ -2752,6 +2887,8 @@ function finalize(ctx, outcome) {
       lyricsMissingByReason,
       official,
       reuploads,
+      youtubeBotCheck,
+      mediaTools: ctx.mediaTools ?? null,
     },
   });
   emit({ type: "line", text: `Pistas totales:              ${totalPistas}`, level: "info" });
@@ -2846,12 +2983,16 @@ function finalize(ctx, outcome) {
     ? (metadataError?.code ?? "METADATA_UNKNOWN")
     : exitCode === 2
       ? "PLAYLIST_EMPTY"
-      : null;
+      : youtubeBotCheck && totalFail > 0
+        ? YOUTUBE_BOT_CHECK
+        : null;
   const errorDetail = metadataFailedEverywhere
     ? (metadataError?.detail ?? "No se pudo leer la metadata de ninguna entrada.")
     : exitCode === 2
       ? "La playlist se leyó bien pero no trae pistas."
-      : null;
+      : youtubeBotCheck && totalFail > 0
+        ? `${youtubeBotCheck.tracks} pista(s) quedaron sin descargar por bot-check de YouTube. ${youtubeBotCheck.message}`
+        : null;
 
   writeReport({
     version: 1,
@@ -2869,6 +3010,8 @@ function finalize(ctx, outcome) {
       // [#MEJORAS-26] Reputación de canales de esta corrida
       // (null si está apagada). Aditivo: nadie depende de su forma.
       sourceReputation: ctx.fallback?.reputationReport?.() ?? null,
+      youtubeBotCheck,
+      mediaTools: ctx.mediaTools ?? null,
       // [#MEJORAS-21] .lrc generados con Whisper en esta corrida.
       whisper: whisperStats,
       recovered,
@@ -2906,6 +3049,8 @@ function finalize(ctx, outcome) {
       quality: qualityReport
         ? {
             ffprobeAvailable: qualityReport.ffprobeAvailable,
+            ffmpegAvailable: qualityReport.ffmpegAvailable ?? null,
+            mediaTools: qualityReport.mediaTools ?? ctx.mediaTools ?? null,
             run: {
               tracks: qualityReport.run.tracks,
               downloaded: qualityReport.run.downloaded ?? qualityReport.run.tracks,
@@ -2954,7 +3099,13 @@ function finalize(ctx, outcome) {
       // [#FASE4-M7] Motivo del último intento (búsqueda); null si la
       // pista no llegó a la fase de búsqueda.
       reason: notFoundReasons.get(trackDisplayName(t)) ?? null,
+      reasonCode:
+        notFoundReasonCodes.get(trackDisplayName(t))?.reasonCode ?? null,
+      retryAfterSec:
+        notFoundReasonCodes.get(trackDisplayName(t))?.retryAfterSec ?? null,
     })),
+    youtubeBotCheck,
+    mediaTools: ctx.mediaTools ?? null,
     perJob,
     metadataError,
     errorCode,
@@ -2986,11 +3137,18 @@ function finalize(ctx, outcome) {
       totalFail,
       reused: reusedTracks.length,
       reusedTracks,
+      youtubeBotCheck,
+      mediaTools: ctx.mediaTools ?? null,
       missingTracks: finalMissingTracks.map((t) => ({
         key: trackKeyOf(t),
         song_id: t.song_id ?? null,
         name: t.name,
         reason: notFoundReasons.get(trackDisplayName(t)) ?? null,
+        reasonCode:
+          notFoundReasonCodes.get(trackDisplayName(t))?.reasonCode ?? null,
+        retryAfterSec:
+          notFoundReasonCodes.get(trackDisplayName(t))?.retryAfterSec ??
+          null,
       })),
     },
   };

@@ -20,7 +20,7 @@ CLI en Node.js para descargar música desde Spotify: la pista **correcta**, en l
   - `pip install spotdl`
   - `pip install yt-dlp` (o el binario `yt-dlp`)
   - `pip install mutagen` (obligatorio para el re-etiquetado; o `python3 -m pip install -r requirements.txt`)
-- `ffmpeg` en el PATH (lo usan yt-dlp y spotdl para convertir/etiquetar)
+- `ffmpeg` **y** `ffprobe` en el PATH (el paquete `ffmpeg` de Debian/Ubuntu/Fedora/Termux trae ambos; comprueba con `ffmpeg -version && ffprobe -version`). Sin `ffmpeg`, yt-dlp/spotdl no extraen ni convierten audio. Sin `ffprobe`, spo descarga degradado: no verifica duración/códec/bitrate ni mide calidad (`quality.bitrateKbps: null`, `FFPROBE_UNAVAILABLE` en capabilities/reporte), nunca inventa el dato.
 
 ## Instalación
 
@@ -84,6 +84,7 @@ Notas:
 ```bash
 curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
 sudo apt install nodejs python3-pip ffmpeg
+ffmpeg -version && ffprobe -version
 python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -r requirements.txt
@@ -183,6 +184,7 @@ Los valores importantes:
 - `spotify.use_spotdl_download`: `false` por defecto. Cuando es `false`, no se invoca `spotdl download` y **todas** las pistas se resuelven vía yt-dlp con búsqueda. Ahorra ~1:30–2 min por run cuando spotdl no aporta nada.
 - `spotify.sync_metadata`: `false` por defecto. Si es `true`, corre `spotdl meta` por archivo (20 s c/u). Tras 3 timeouts seguidos, el sync se deshabilita 7 días (ver `logs/meta-sync-failures.json`).
 - `spotify.yt_dlp_args`: argumentos extra para yt-dlp (cookies, fragmentos, etc.). Hay denylist: `--exec`, `--config-location`, `--batch-file`, `--cookies` (archivo), `--remote-components`, `--plugin-dirs`, `--postprocessor-args` y `--downloader-args` se rechazan con error de config. `--cookies-from-browser` y `--downloader`/`--external-downloader` (aria2c) sí están permitidos.
+- `spotify.bot_check_cooldown_ms`: `1800000` (30 min) por defecto, máx. 6 h. Si YouTube responde "Sign in to confirm you're not a bot" en búsqueda Music/ytsearch, probe o descarga, spo abre un circuito en el proceso/corrida: no repite queries, no prueba otro candidato, no usa clientes alternos ni amplía el pool, y no usa cookies ni cuenta como rescate. Las pistas quedan con `reasonCode: YOUTUBE_BOT_CHECK` y `retryAfterSec`; reintenta solo las faltantes tras la espera.
 - `spotify.force_ipv4`: `true` por defecto. Pasa `--force-ipv4` a yt-dlp en búsqueda, descarga y probeUrl. En redes con IPv6 roto (Infinitum) sin esto la búsqueda se cuelga 60 s y falla con 0 candidatos; ponlo en `false` solo si tu red tiene IPv6 sano y quieres desactivarlo.
 - `spotify.enrich_metadata_deezer`: `true` por defecto. Recupera ISRC, género y compositor (que la metadata sin spotdl no trae) desde la API pública de Deezer, sin cuenta y solo lectura de metadata, no audio. Solo pistas a descargar con campos faltantes, match estricto (título sin palabras extra, sin invitado no pedido, artista y duración ±3 s) y caché en `logs/deezer-enrich-cache.json`. Si Deezer falla o no calza, los tags quedan como hoy. Ponlo en `false` para desactivarlo.
 - `deezer.enabled`: `false` por defecto. Ver "Deezer".
@@ -296,6 +298,10 @@ YouTube rate-limitea las descargas por IP cuando se le pega muy seguido. En la c
 
 Si te rate-limitean mucho, baja `concurrency` y `threads` (ver "Concurrencia real") y vuelve a correr más tarde. No hay forma gratuita de evitarlo del todo: es un límite de YouTube, no un bug del código.
 
+## Bot-check de YouTube
+
+Distinto del rate-limit: YouTube responde `Sign in to confirm you're not a bot` (a veces pidiendo cookies). Es un muro de IP/sesión del servidor, no que la pista no exista ni que el candidato sea otra versión. Al primer bot-check —en búsqueda de YouTube Music, ytsearch, probe o descarga del elegido— spo abre un circuito de 30 min (`spotify.bot_check_cooldown_ms`) en el proceso/corrida y deja de tocar YouTube: no repite la búsqueda por la otra vía, no prueba el siguiente candidato, no cambia a clientes alternos (`tv_embedded`/`default`, que son solo para SABR), no amplía el pool y no usa cookies ni cuenta como rescate. Las pistas afectadas quedan `failed` con `reasonCode: YOUTUBE_BOT_CHECK`, mensaje humano y `retryAfterSec` en API, SSE, `last-run.json` y `quality-report.json`; la operación lo resume en `operation.reasonCode`/`operation.youtubeBotCheck` (parcial con entregas: `errorCode: OPERATION_PARTIAL`; sin entregas por bot-check: `errorCode: YOUTUBE_BOT_CHECK`). La caché de búsqueda no se invalida: el candidato era válido. Reintento seguro: espera el `retryAfterSec` (o unos 30 min) y vuelve a pedir solo las faltantes (`refresh`/`repair download-missing`), sin borrar cookies ni cambiar de cuenta.
+
 ## Vídeos SABR-only de YouTube
 
 Algunos vídeos existen y son el candidato correcto, pero YouTube no entrega formatos de audio descargables (`Only images are available`) o falla el challenge de firma (nsig). El reporte los marca con el motivo `vídeo solo disponible en SABR, sin formatos de audio descargables` (código `YTDLP_SABR_ONLY`). No es un problema de scoring ni de red: reintentarlo con los mismos clientes no ayuda. Antes de rendirse, spo prueba un camino alterno acotado y sin cuenta: marca el SABR en el probe sin bloquear la selección, prueba clientes distintos (`tv_embedded` y `default` solos, una vez cada uno) y amplía el pool con hasta 3 queries extra bajo las mismas reglas estrictas; si todo falla, la pista queda como estaba. Opciones: instalar el canal nightly de yt-dlp (`pip install -U --pre "yt-dlp[default]"`) y reintentar, o esperar a que YouTube rote el challenge y correr de nuevo.
@@ -356,8 +362,11 @@ pnpm --dir web dev      # http://localhost:5173
 ### API v2 (S!Play)
 
 `GET /api/capabilities` (autenticado como toda `/api`) devuelve
-`{ apiVersion: 2, operations, repairActions, features, limits }`
-con los límites vigentes. `POST /api/jobs` acepta además del
+`{ apiVersion: 2, operations, repairActions, features, limits, tools, youtube }`
+con los límites vigentes. `tools` declara `ffmpegAvailable`/
+`ffprobeAvailable`, versiones, `degraded`, `warnings` e
+`installHint` reales del servidor; `youtube.botCheck` declara si el
+circuito está abierto, su cooldown y `retryAfterSec`/`retryAt`. `POST /api/jobs` acepta además del
 clásico `{ url }`:
 
 ```json
@@ -395,17 +404,19 @@ clásico `{ url }`:
   `audio: "present"|"missing"` y `lyrics: "missing"|"unknown"`
   (= `none`), `actions: []` fuera de `repair` y
   `options.deviceId` (se valida y se descarta, no se guarda).
-- Detalle v2: `operation { kind, phase, plan, result }`,
+- Detalle v2: `operation { kind, phase, plan, result, reasonCode, youtubeBotCheck, mediaTools }`,
   `collection { name, folder, kind, spotifyId, url }`, tracks con
   `songId/title/artists/album/durationSec/action/diff/localState/
   lyricsState (synced|plain|none|unknown)/files {audio, lyrics,
   plainLyrics} + alias lyricsFile/plainLyricsFile/plain/quality/
-  reasonCode/progress`, fases `queued|metadata|plan|execute|done`
+  reasonCode/retryAfterSec/progress`, fases `queued|metadata|plan|execute|done`
   y `summary.operation` separado del summary clásico. SSE suma
   `operation` y `plan` a los eventos de siempre (`metadata` es
   progreso de lectura, no la lista de pistas). Parcial v2:
   `status: failed` + `errorCode: OPERATION_PARTIAL` con lo que sí
-  llegó en tracks/files. Fixture del contrato compartida con
+  llegó en tracks/files. Bot-check: pista y operación con
+  `YOUTUBE_BOT_CHECK` + `retryAfterSec`; si nada se entregó por ese
+  muro, el job usa `errorCode: YOUTUBE_BOT_CHECK`. Fixture del contrato compartida con
   S!Play: `test/fixtures/splay-contract-v2.json`.
 - El manifiesto `knownTracks`/`actions` vive solo en memoria: no
   se persiste ni se loguea. Si el servidor se reinicia con el job

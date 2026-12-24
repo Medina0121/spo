@@ -238,7 +238,7 @@ const resolveLyricsMissingByReason = (report) => {
 function normalizeSummary(summary) {
   const s = summary ?? {};
   const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
-  return {
+  const normalized = {
     total: num(s.total),
     ok: num(s.ok),
     failed: num(s.failed),
@@ -249,6 +249,11 @@ function normalizeSummary(summary) {
     official: num(s.official),
     reuploads: num(s.reuploads),
   };
+  // Aditivos: solo aparecen si el motor los reportó, para no
+  // cambiar la forma clásica en corridas sin bot-check.
+  if (s.youtubeBotCheck) normalized.youtubeBotCheck = s.youtubeBotCheck;
+  if (s.mediaTools) normalized.mediaTools = s.mediaTools;
+  return normalized;
 }
 
 // Reconstruye { tracks, summary } desde el last-run.json del job.
@@ -268,6 +273,12 @@ export function buildJobReport(jobDir, progressTracks = []) {
     audioFiles = [];
   }
   const lyricsByFile = report?.lyricsByFile ?? {};
+  const missingByName = new Map(
+    (report?.missingTracks ?? []).map((m) => [
+      trackKey(m.name, m.artists ?? []),
+      m,
+    ]),
+  );
 
   const metaTracks = [];
   const seen = new Set();
@@ -290,6 +301,7 @@ export function buildJobReport(jobDir, progressTracks = []) {
     const file =
       audioFiles.find((f) => trackMatchesFile(t, f)) ?? null;
     const prev = progressByKey.get(trackKey(t.name, t.artists));
+    const missing = missingByName.get(trackKey(t.name, t.artists));
     tracks.push({
       title: t.name,
       artists: t.artists,
@@ -297,8 +309,16 @@ export function buildJobReport(jobDir, progressTracks = []) {
       source: prev?.source ?? "unknown",
       lyrics: file ? Boolean(lyricsByFile[file]) : false,
       file,
-      // Si el progreso ya explicó el fallo, se conserva esa razón.
-      reason: file ? null : (prev?.reason ?? "sin archivo"),
+      // last-run.json manda (trae reasonCode); progreso de respaldo.
+      reason: file
+        ? null
+        : (missing?.reason ?? prev?.reason ?? "sin archivo"),
+      reasonCode: file
+        ? null
+        : (missing?.reasonCode ?? prev?.reasonCode ?? null),
+      retryAfterSec: file
+        ? null
+        : (missing?.retryAfterSec ?? prev?.retryAfterSec ?? null),
       // [#SPLAY-PROGRESO] Portada del progreso en vivo; el reporte en
       // disco no la guarda. % final: 100 si hay archivo, null si no.
       coverUrl: prev?.coverUrl ?? t.coverUrl ?? null,
@@ -318,6 +338,8 @@ export function buildJobReport(jobDir, progressTracks = []) {
       lyrics: Boolean(t.lyrics),
       file: t.file ?? null,
       reason: t.reason ?? null,
+      reasonCode: t.reasonCode ?? null,
+      retryAfterSec: t.retryAfterSec ?? null,
       coverUrl: t.coverUrl ?? null,
       progress: t.progress ?? null,
     });
@@ -333,6 +355,9 @@ export function buildJobReport(jobDir, progressTracks = []) {
     lyricsMissingByReason: resolveLyricsMissingByReason(report),
     official: tracks.filter((t) => t.source === "official").length,
     reuploads: tracks.filter((t) => t.source === "reupload").length,
+    youtubeBotCheck:
+      report?.youtubeBotCheck ?? report?.summary?.youtubeBotCheck ?? null,
+    mediaTools: report?.mediaTools ?? report?.summary?.mediaTools ?? null,
   });
 
   // [#SPLAY-PROGRESO] Colección desde el reporte (respaldo si el
@@ -946,8 +971,20 @@ export function createRunner({
         (t) => t.status === "ok" || t.status === "present",
       ).length;
       status = "failed";
-      errorCode = okCount > 0 ? "OPERATION_PARTIAL" : "OPERATION_FAILED";
-      errorDetail = `${failedCount} pista(s) fallaron en la operación ${job.operation?.kind ?? ""}.`.trim();
+      const botCheck = v2Result.operation?.youtubeBotCheck ?? null;
+      // Parcial con algo entregado: OPERATION_PARTIAL manda y el
+      // bot-check va en operation.reasonCode/tracks. Sin nada
+      // entregado y bot-check explicándolo, el código específico
+      // es el que el cliente necesita para esperar y reintentar.
+      errorCode =
+        okCount > 0
+          ? "OPERATION_PARTIAL"
+          : botCheck
+            ? "YOUTUBE_BOT_CHECK"
+            : "OPERATION_FAILED";
+      errorDetail = botCheck
+        ? `${failedCount} pista(s) fallaron en la operación ${job.operation?.kind ?? ""}; ${botCheck.tracks} por bot-check de YouTube. ${botCheck.message}`.trim()
+        : `${failedCount} pista(s) fallaron en la operación ${job.operation?.kind ?? ""}.`.trim();
       error = errorDetail;
     } else {
       status = "failed";

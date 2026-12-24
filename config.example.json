@@ -26,6 +26,7 @@
     "spotdl_probe_timeout_ms": 30000,
     "ytdlp_timeout_ms": 300000,
     "cookies_extract_timeout_ms": 60000,
+    "bot_check_cooldown_ms": 1800000,
     "yt_dlp_args": "",
     "force_ipv4": true,
     "cookies_cache_ttl_ms": 21600000,

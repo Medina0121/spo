@@ -70,6 +70,7 @@ const plannedTrack = (meta, planEntry) => ({
   quality: null,
   reason: null,
   reasonCode: null,
+  retryAfterSec: null,
   progress: planEntry.action === "none" ? 100 : 0,
 });
 
@@ -91,16 +92,23 @@ const siblingLyrics = (jobDir, audioRel) => {
 const qualityByFile = (jobDir) => {
   const report = readJsonIfExists(path.join(jobDir, "quality-report.json"));
   const map = new Map();
+  const ffprobeAvailable =
+    typeof report?.ffprobeAvailable === "boolean"
+      ? report.ffprobeAvailable
+      : null;
   for (const detail of report?.run?.details ?? []) {
     if (detail?.file) {
       map.set(detail.file, {
         codec: detail.codec ?? null,
         bitrateKbps: detail.bitrateKbps ?? null,
         durationSec: detail.duration ?? null,
+        ffprobeAvailable,
+        reasonCode:
+          ffprobeAvailable === false ? "FFPROBE_UNAVAILABLE" : null,
       });
     }
   }
-  return map;
+  return { map, ffprobeAvailable, mediaTools: report?.mediaTools ?? null };
 };
 
 // Ejecuta la operación. Deps inyectables para tests:
@@ -242,6 +250,7 @@ export const executeOperation = async ({
       quality: null,
       reason: "La pista ya no está en la colección.",
       reasonCode: "TRACK_NOT_IN_COLLECTION",
+      retryAfterSec: null,
       progress: null,
     };
     tracks.push(track);
@@ -249,8 +258,26 @@ export const executeOperation = async ({
   }
   for (const track of tracks) emit({ type: "track", track: { ...track } });
 
+  let operationMediaTools = null;
   const finish = (exitCode) => {
     const result = summarizeOperation(tracks);
+    const botTracks = tracks.filter(
+      (t) => t.reasonCode === "YOUTUBE_BOT_CHECK",
+    );
+    const youtubeBotCheck =
+      botTracks.length > 0
+        ? {
+            reasonCode: "YOUTUBE_BOT_CHECK",
+            tracks: botTracks.length,
+            retryAfterSec: Math.max(
+              0,
+              ...botTracks.map((t) => t.retryAfterSec ?? 0),
+            ),
+            message:
+              botTracks.find((t) => t.reason)?.reason ??
+              "YouTube pidió confirmar que no eres un bot. Espera un rato y reintenta solo las pistas faltantes.",
+          }
+        : null;
     const summary = {
       total: tracks.length,
       ok: tracks.filter((t) => t.status === "ok" || t.status === "present").length,
@@ -269,14 +296,34 @@ export const executeOperation = async ({
       official: tracks.filter((t) => t.source === "official").length,
       reuploads: tracks.filter((t) => t.source === "reupload").length,
       operation: result,
+      ...(youtubeBotCheck ? { youtubeBotCheck } : {}),
+      ...(operationMediaTools ? { mediaTools: operationMediaTools } : {}),
     };
-    setPhase("done", { plan: planCounts, result });
+    const operation = {
+      kind,
+      phase: "done",
+      plan: planCounts,
+      result,
+      // Código de operación: YOUTUBE_BOT_CHECK si explica alguna
+      // pista fallida; el parcial sigue en result/tracks y el
+      // errorCode del job lo decide el runner.
+      reasonCode: youtubeBotCheck?.reasonCode ?? null,
+      youtubeBotCheck,
+      mediaTools: operationMediaTools,
+    };
+    setPhase("done", {
+      plan: planCounts,
+      result,
+      reasonCode: operation.reasonCode,
+      youtubeBotCheck,
+      mediaTools: operationMediaTools,
+    });
     return {
       exitCode,
       tracks,
       summary,
       collection: collectionName ? collection : null,
-      operation: { kind, phase: "done", plan: planCounts, result },
+      operation,
     };
   };
 
@@ -344,10 +391,23 @@ export const executeOperation = async ({
     } catch {
       audioFiles = [];
     }
-    const qualities = qualityByFile(jobDir);
+    const qualityInfo = qualityByFile(jobDir);
+    const qualities = qualityInfo.map;
+    operationMediaTools =
+      qualityInfo.mediaTools ??
+      (qualityInfo.ffprobeAvailable === null
+        ? null
+        : {
+            ffprobeAvailable: qualityInfo.ffprobeAvailable,
+            degraded:
+              qualityInfo.ffprobeAvailable === false ? ["ffprobe"] : [],
+          });
     const lastRun = readJsonIfExists(path.join(jobDir, "last-run.json"));
-    const missingReasons = new Map(
-      (lastRun?.missingTracks ?? []).map((m) => [m.song_id, m.reason]),
+    if (!operationMediaTools && lastRun?.mediaTools) {
+      operationMediaTools = lastRun.mediaTools;
+    }
+    const missingBySongId = new Map(
+      (lastRun?.missingTracks ?? []).map((m) => [m.song_id, m]),
     );
     for (const id of downloadIds) {
       const track = bySongId.get(id);
@@ -362,14 +422,27 @@ export const executeOperation = async ({
         track.lyrics = Boolean(lyrics);
         track.plain = Boolean(plainLyrics) && !lyrics;
         track.lyricsState = lyrics ? "synced" : plainLyrics ? "plain" : "none";
-        track.quality = qualities.get(file) ?? null;
+        track.quality =
+          qualities.get(file) ??
+          (qualityInfo.ffprobeAvailable === false
+            ? {
+                codec: null,
+                bitrateKbps: null,
+                durationSec: null,
+                ffprobeAvailable: false,
+                reasonCode: "FFPROBE_UNAVAILABLE",
+              }
+            : null);
         track.reason = null;
         track.reasonCode = null;
+        track.retryAfterSec = null;
       } else {
         track.status = "failed";
         track.progress = null;
-        track.reason = missingReasons.get(id) ?? "sin archivo";
-        track.reasonCode = "TRACK_DOWNLOAD_FAILED";
+        const missing = missingBySongId.get(id);
+        track.reason = missing?.reason ?? "sin archivo";
+        track.reasonCode = missing?.reasonCode ?? "TRACK_DOWNLOAD_FAILED";
+        track.retryAfterSec = missing?.retryAfterSec ?? null;
         track.lyricsState = track.lyricsState === "unknown" ? "none" : track.lyricsState;
       }
       emit({ type: "track", track: { ...track } });
@@ -432,6 +505,7 @@ export const executeOperation = async ({
           track.lyricsState = result.plain ? "plain" : "synced";
           track.reason = null;
           track.reasonCode = null;
+          track.retryAfterSec = null;
         } else {
           track.status = "failed";
           track.reason = "Sin letra en los proveedores.";

@@ -458,6 +458,8 @@ export const buildCapabilities = ({
   minFreeDiskMb,
   authConfigured,
   multiplePrincipals,
+  mediaTools = null,
+  youtubeBotCheck = null,
 }) => ({
   apiVersion: API_VERSION,
   operations: [...OPERATIONS],
@@ -481,6 +483,42 @@ export const buildCapabilities = ({
     accessCodeRequired: Boolean(authConfigured),
     sseOperationEvents: true,
     reuseLocal: false,
+    // Bot-check tipado por pista/operación + circuito por proceso:
+    // el cliente puede esperar retryAfterSec sin parsear texto.
+    youtubeBotCheck: true,
+    trackReasonCodes: true,
+    mediaToolsStatus: true,
+  },
+  // Herramientas reales del servidor. Sin ffprobe la descarga
+  // sigue degradada (sin verificación ni calidad medida); sin
+  // ffmpeg la extracción falla. El cliente lo muestra tal cual.
+  tools: mediaTools
+    ? {
+        ffmpegAvailable: mediaTools.ffmpegAvailable ?? null,
+        ffprobeAvailable: mediaTools.ffprobeAvailable ?? null,
+        ffmpegVersion: mediaTools.ffmpeg?.version ?? null,
+        ffprobeVersion: mediaTools.ffprobe?.version ?? null,
+        degraded: mediaTools.degraded ?? [],
+        warnings: mediaTools.warnings ?? [],
+        installHint: mediaTools.installHint ?? null,
+      }
+    : null,
+  youtube: {
+    botCheck: youtubeBotCheck
+      ? {
+          reasonCode: "YOUTUBE_BOT_CHECK",
+          circuitOpen: Boolean(youtubeBotCheck.open),
+          cooldownMs: youtubeBotCheck.cooldownMs ?? null,
+          retryAfterSec: youtubeBotCheck.retryAfterSec ?? 0,
+          retryAt: youtubeBotCheck.retryAt ?? null,
+        }
+      : {
+          reasonCode: "YOUTUBE_BOT_CHECK",
+          circuitOpen: false,
+          cooldownMs: null,
+          retryAfterSec: 0,
+          retryAt: null,
+        },
   },
   limits: {
     maxPlaylistTracks,

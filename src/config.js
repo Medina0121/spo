@@ -87,6 +87,12 @@ const DEFAULTS = {
     // [#FIX2-RATELIMIT] Espera tras un rate-limit de YouTube antes de
     // reintentar el mismo vídeo (una sola vez por descarga).
     rate_limit_sleep_ms: 90_000,
+    // Bot-check de YouTube ("confirm you're not a bot"): circuito
+    // abierto este tiempo en el proceso/corrida. Sin más búsquedas,
+    // probe, clientes alternos ni pool ampliado mientras dure; las
+    // pistas quedan YOUTUBE_BOT_CHECK y se reintentan luego. No se
+    // usa cookies ni cuenta como rescate.
+    bot_check_cooldown_ms: 30 * 60_000,
     // [#FIX-CREDS] client_id/client_secret se mantienen por compatibilidad
     // pero HOY NO SE USAN: spotdl tiene un bug interno y los ignora al
     // llamar a `spotdl meta`. El proyecto no los pasa por argv (antes el
@@ -522,6 +528,7 @@ export class Config {
     rawNum("spotify.cookies_extract_timeout_ms", { min: 1 });
     rawNum("spotify.spotdl_token_retry_delay_ms", { min: 1 });
     rawNum("spotify.rate_limit_sleep_ms", { min: 0 });
+    rawNum("spotify.bot_check_cooldown_ms", { min: 1, max: 6 * 3600_000 });
     rawNum("spotify.cookies_cache_ttl_ms", { min: 0 });
     rawNum("spotify.known_failed_urls_ttl_ms", { min: 1 });
     rawNum("spotify.metadata_cache_ttl_ms", { min: 1 });
@@ -703,6 +710,13 @@ export class Config {
     const tokD = Number(this.#config.spotify.spotdl_token_retry_delay_ms);
     this.#config.spotify.spotdl_token_retry_delay_ms =
       Number.isFinite(tokD) && tokD > 0 ? tokD : 5000;
+    const botCooldown = Number(
+      this.#config.spotify.bot_check_cooldown_ms,
+    );
+    this.#config.spotify.bot_check_cooldown_ms =
+      Number.isFinite(botCooldown) && botCooldown > 0
+        ? Math.min(Math.floor(botCooldown), 6 * 3600_000)
+        : 30 * 60_000;
 
     const cb = this.#config.spotify.lyrics_circuit_breaker ?? {};
     this.#config.spotify.lyrics_circuit_breaker = {

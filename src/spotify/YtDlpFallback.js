@@ -14,6 +14,14 @@ import {
   createTrackOutcomeSession,
   isBotCheckError,
 } from "../utils/sourceReputation.js";
+import {
+  YOUTUBE_BOT_CHECK,
+  isYoutubeBotCheckFailure,
+  sharedYoutubeBotCheckCircuit,
+} from "../utils/youtubeBotCheck.js";
+import { FFPROBE_UNAVAILABLE } from "../utils/mediaTools.js";
+
+export { YOUTUBE_BOT_CHECK };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RETAG_SCRIPT = path.join(__dirname, "..", "utils", "retag.py");
@@ -872,6 +880,7 @@ export const downloadWithCandidateFallback = async (
       // parar, no un fallo de ese vídeo.
       if (
         err?.rateLimited ||
+        isYoutubeBotCheckFailure(err) ||
         err?.name === "AbortError" ||
         err?.code === "TRACK_SEARCH_TIMEOUT"
       )
@@ -1118,6 +1127,7 @@ export const verifyDownloadedAudio = (
     return {
       ok: true,
       skipped: true,
+      reasonCode: FFPROBE_UNAVAILABLE,
       reason: `ffprobe no se pudo ejecutar: ${err.message}`,
     };
   }
@@ -1126,7 +1136,8 @@ export const verifyDownloadedAudio = (
       return {
         ok: true,
         skipped: true,
-        reason: "ffprobe no disponible en el sistema",
+        reasonCode: FFPROBE_UNAVAILABLE,
+        reason: "ffprobe no disponible en el sistema (instala el paquete ffmpeg de Debian/Ubuntu y reinicia spo)",
       };
     }
     return { ok: false, reason: `ffprobe falló: ${probe.error.message}` };
@@ -1848,6 +1859,9 @@ export default class YtDlpFallback {
   // [#MEJORAS-26] Reputación local de canales (null = apagada:
   // comportamiento actual exacto, sin ajuste ni registro).
   #reputation;
+  // Circuito bot-check compartido por proceso (inyectable en tests):
+  // al abrirse, búsqueda/probe/descarga fallan sin tocar YouTube.
+  #botCheckCircuit;
   #reputationStats = {
     recordedSuccess: 0,
     recordedFailure: 0,
@@ -1864,12 +1878,49 @@ export default class YtDlpFallback {
     diskCache = null,
     pythonExecutable = null,
     reputation = null,
+    botCheckCircuit = sharedYoutubeBotCheckCircuit,
   }) {
     this.#config = config;
     this.#logger = logger;
     this.#diskCache = diskCache;
     this.#pythonExecutable = pythonExecutable;
     this.#reputation = reputation;
+    this.#botCheckCircuit = botCheckCircuit;
+    this.#botCheckCircuit.configure?.(
+      config.get("spotify.bot_check_cooldown_ms", 30 * 60_000),
+    );
+  }
+
+  // Estado del circuito para reporte/capabilities: sin secretos,
+  // solo código, TTL y cuándo reintentar.
+  botCheckStatus() {
+    return this.#botCheckCircuit.status();
+  }
+
+  botCheckReport() {
+    const status = this.#botCheckCircuit.status();
+    return status.triggers > 0 || status.open ? status : null;
+  }
+
+  // Abre el circuito ante un bot-check real y devuelve el error
+  // tipado que debe ver la pista/operación. Una sola vez por
+  // apertura se avisa en log; las pistas bloqueadas después ya
+  // traen el mensaje humano en su reason.
+  #openBotCheck(source, err = null) {
+    const wasOpen = this.#botCheckCircuit.isOpen();
+    const typed = this.#botCheckCircuit.open(source);
+    if (err?.tail) typed.tail = err.tail;
+    if (err?.stderr) typed.stderr = err.stderr;
+    if (!wasOpen) {
+      this.#logger.warn(
+        `  ⛔ YouTube bot-check (${source}): circuito abierto ${Math.ceil(typed.retryAfterSec / 60)} min. No se repiten búsquedas, probe, clientes alternos ni pool ampliado; reintenta las faltantes después.`,
+      );
+    }
+    return typed;
+  }
+
+  #assertBotCheckClosed(source) {
+    this.#botCheckCircuit.assertClosed(source);
   }
 
   // [#MEJORAS-26] Registro público para fases que descargan por URL
@@ -2479,6 +2530,7 @@ export default class YtDlpFallback {
       verification: {
         ok: verification.ok,
         skipped: verification.skipped ?? false,
+        reasonCode: verification.reasonCode ?? null,
         codec: verification.codec ?? null,
         bitrateKbps: verification.bitrateKbps ?? null,
         duration: verification.duration ?? null,
@@ -2488,6 +2540,9 @@ export default class YtDlpFallback {
   }
 
   async #run(input, destination, label, meta = {}, signal = null, { sabrPredicted = false } = {}) {
+    // Circuito abierto: ni un intento más contra YouTube en este
+    // proceso/corrida, tampoco con clientes alternos.
+    this.#assertBotCheckClosed("download");
     this.#logger.info(`  ↻ Fallback yt-dlp (${label}): ${input}`);
 
     const cfg = this.#config.get("spotify");
@@ -2530,6 +2585,18 @@ export default class YtDlpFallback {
         );
       } catch (err) {
         errors.push({ extractorArgs: attempts[i], error: err });
+        // Bot-check manda sobre SABR/rate-limit: abrir circuito y
+        // parar. Cambiar de cliente o de candidato es seguir
+        // pegándole al mismo muro de IP/sesión.
+        if (isBotCheckError(err)) {
+          const typed = this.#openBotCheck("download", err);
+          typed.input = input;
+          typed.attempts = errors.map((e) => ({
+            extractorArgs: e.extractorArgs,
+            message: e.error.message,
+          }));
+          throw typed;
+        }
         if (err.code === "PROCESS_TIMEOUT") {
           this.#logger.warn(
             `  ⏱ yt-dlp attempt ${i + 1}/${attempts.length} excedió el timeout configurado`,
@@ -2689,6 +2756,10 @@ export default class YtDlpFallback {
       }
     }
 
+    // Caché sí (no toca YouTube); red no si el circuito está
+    // abierto. Así una búsqueda Music bot-check no se repite como
+    // ytsearch ni al revés en la misma corrida/proceso.
+    this.#assertBotCheckClosed(source === "ytmusic" ? "ytmusic-search" : "ytsearch");
     const args = buildSearchArgs(query, count, {
       cookiesPath: this.#getCookiesPath(),
       forceIpv4: this.#config.get("spotify.force_ipv4", true),
@@ -2701,6 +2772,15 @@ export default class YtDlpFallback {
       const result = await proc.run({ timeoutMs: 60_000, signal });
       stdout = result.stdout;
     } catch (err) {
+      // Bot-check no es "Music caído" ni "0 candidatos": se tipa,
+      // abre el circuito y corta la pista. Seguir con la siguiente
+      // query era justo el martilleo que agravó el caso real.
+      if (isBotCheckError(err)) {
+        throw this.#openBotCheck(
+          source === "ytmusic" ? "ytmusic-search" : "ytsearch",
+          err,
+        );
+      }
       // [#FIX-YTDLP-ERR] yt-dlp escribe avisos (p. ej. "Deprecated Feature")
       // en stderr ANTES del error real; tomar la primera línea haría creer
       // que el aviso es la causa. Se filtran esas líneas y se muestra la
@@ -3011,7 +3091,10 @@ export default class YtDlpFallback {
           `https://www.youtube.com/watch?v=${candidate.id}`,
           signal,
           25_000,
-        ).catch(() => null);
+        ).catch((err) => {
+          if (isYoutubeBotCheckFailure(err)) throw err;
+          return null;
+        });
         if (probe && (probe.abr || probe.album || probe.description))
           this.#diskCache?.set(cacheKey, probe);
         return probe;
@@ -3204,6 +3287,12 @@ export default class YtDlpFallback {
     // en YouTube y el siguiente run merece datos frescos) y se falla
     // con el motivo real: sin candidatos o sin match aceptable (el
     // motivo es el del mejor candidato que quedó en el pool).
+    // Bot-check: la caché de búsqueda sigue válida (el candidato
+    // era correcto); borrarla obligaría a re-buscar al reintentar.
+    if (downloadFailure && isYoutubeBotCheckFailure(downloadFailure)) {
+      outcomeSession.flush();
+      throw downloadFailure;
+    }
     for (const q of queries) {
       this.#diskCache.delete(`search::${q.source}::8::${q.query}`);
     }
@@ -3248,6 +3337,7 @@ export default class YtDlpFallback {
   // metadata mínima para puntuarla antes de bajarla (la usa
   // urlFallbackPhase en el orchestrator). null si no se pudo leer.
   async probeUrl(youtubeUrl, signal = null, timeoutMs = 60_000) {
+    this.#assertBotCheckClosed("probe");
     const cookies = this.#getCookiesPath();
     const args = buildProbeArgs(youtubeUrl, {
       cookiesPath: cookies,
@@ -3268,6 +3358,7 @@ export default class YtDlpFallback {
       signal,
     });
     } catch (err) {
+      if (isBotCheckError(err)) throw this.#openBotCheck("probe", err);
       // [#SABR-ALTERNO] Probe que choca SABR: marcar, no explotar.
       const text = err?.tail || err?.stderr || err?.message || "";
       if (isSabrOnlyError(text))

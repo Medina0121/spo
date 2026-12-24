@@ -63,6 +63,10 @@ function normalizeTrack(track) {
     lyrics: Boolean(track.lyrics),
     file: track.file ?? null,
     reason: track.reason ? stripEmojis(track.reason) : null,
+    // Código estable del fallo (p. ej. YOUTUBE_BOT_CHECK) también
+    // en jobs clásicos: API y SSE no obligan a parsear el texto.
+    reasonCode: str(track.reasonCode),
+    retryAfterSec: num(track.retryAfterSec),
     // [#SPLAY-PROGRESO] Portada Spotify y % real cuando se conoce
     // (0 en espera, 100 lista, null indeterminado al descargar).
     // coverUrl solo https: nunca se refleja una URL rara del motor.
@@ -108,9 +112,13 @@ function normalizeTrack(track) {
           codec: str(track.quality.codec),
           bitrateKbps: num(track.quality.bitrateKbps),
           durationSec: num(track.quality.durationSec),
+          ffprobeAvailable:
+            typeof track.quality.ffprobeAvailable === "boolean"
+              ? track.quality.ffprobeAvailable
+              : null,
+          reasonCode: str(track.quality.reasonCode),
         }
       : null,
-    reasonCode: str(track.reasonCode),
   };
 }
 
@@ -124,6 +132,12 @@ function mergeTrack(prev, next) {
   }
   if (next.file == null && prev.file != null) merged.file = prev.file;
   if (next.reason == null && prev.reason != null) merged.reason = prev.reason;
+  // Resuelta ok/present: el fallo anterior ya no manda.
+  if (["ok", "present"].includes(merged.status)) {
+    merged.reason = null;
+    merged.reasonCode = null;
+    merged.retryAfterSec = null;
+  }
   if (next.lyrics === false && prev.lyrics === true) merged.lyrics = true;
   if (merged.coverUrl == null && prev.coverUrl != null) {
     merged.coverUrl = prev.coverUrl;
@@ -132,7 +146,13 @@ function mergeTrack(prev, next) {
   // fase que re-emite) no pisa una pista ya resuelta ok/failed.
   // API v2: un evento parcial del motor (sin songId/plan) no borra
   // la identidad ni el plan ya conocidos de la pista.
-  for (const key of ["songId", "album", "durationSec", "action", "diff", "localState", "lyricsState", "files", "lyricsFile", "plainLyricsFile", "quality", "reasonCode"]) {
+  for (const key of ["songId", "album", "durationSec", "action", "diff", "localState", "lyricsState", "files", "lyricsFile", "plainLyricsFile", "quality", "reasonCode", "retryAfterSec"]) {
+    if (
+      ["reasonCode", "retryAfterSec"].includes(key) &&
+      ["ok", "present"].includes(merged.status)
+    ) {
+      continue;
+    }
     if (merged[key] == null && prev[key] != null) merged[key] = prev[key];
   }
   if (next.plain === false && prev.plain === true && merged.files?.plainLyrics) {
@@ -143,7 +163,13 @@ function mergeTrack(prev, next) {
   if (prevTerminal && nextActive) {
     merged.status = prev.status;
     merged.progress = prev.progress ?? merged.progress;
-  } else if (merged.progress == null && merged.status !== "downloading") {
+  }
+  if (["ok", "present"].includes(merged.status)) {
+    merged.reason = null;
+    merged.reasonCode = null;
+    merged.retryAfterSec = null;
+  }
+  if (merged.progress == null && merged.status !== "downloading") {
     // null solo es indeterminado al descargar; en el resto se conserva
     // el último % conocido (p. ej. failed tras pending queda en 0).
     merged.progress = prev.progress ?? null;
