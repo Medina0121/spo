@@ -1,0 +1,178 @@
+import { describe, it, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import YtDlpFallback, {
+  buildProbeArgs,
+  buildSearchArgs,
+} from "../src/spotify/YtDlpFallback.js";
+import Process from "../src/utils/Process.js";
+import { Config } from "../src/config.js";
+import {
+  createYoutubePoTokenProvider,
+  normalizePoTokenConfig,
+  poTokenExtractorArgs,
+} from "../src/utils/youtubePoToken.js";
+import { createYoutubeBotCheckCircuit } from "../src/utils/youtubeBotCheck.js";
+import { buildCapabilities } from "../server/lib/apiV2.js";
+
+const logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
+const configStub = {
+  get: (key, fallback) =>
+    ({
+      "youtube.po_token": { provider: "auto", url: "http://127.0.0.1:4416" },
+      "spotify.force_ipv4": true,
+      "spotify.cookies_cache_ttl_ms": 0,
+      "spotify.yt_dlp_args": "",
+      spotify: { yt_dlp_args: "", force_ipv4: true, format: "opus" },
+    })[key] ?? fallback,
+};
+
+describe("youtube PO token local", () => {
+  let origRun = null;
+  afterEach(() => {
+    if (origRun) Process.prototype.run = origRun;
+    origRun = null;
+  });
+
+  it("solo acepta loopback y forma corta provider URL", () => {
+    assert.equal(normalizePoTokenConfig({ provider: "http://localhost:4416/" }).validUrl, true);
+    assert.equal(normalizePoTokenConfig({ url: "http://192.168.1.2:4416" }).validUrl, false);
+    assert.equal(normalizePoTokenConfig({ url: "https://127.0.0.1:4416" }).validUrl, false);
+    assert.deepEqual(poTokenExtractorArgs({ available: true, url: "http://127.0.0.1:4416" }), [
+      "--extractor-args",
+      "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
+    ]);
+  });
+
+  it("health /ping + plugin, caché y degradación sin plugin", async () => {
+    let fetches = 0;
+    const provider = createYoutubePoTokenProvider({
+      config: { provider: "auto", url: "http://127.0.0.1:4416", cache_ttl_ms: 30000 },
+      fetchFn: async (url) => {
+        fetches++;
+        assert.equal(url, "http://127.0.0.1:4416/ping");
+        return { ok: true, json: async () => ({ version: "2.0.2" }) };
+      },
+      pluginFn: async () => ({ available: true, version: "2.0.2", ytDlpVersion: "2026.12.12" }),
+    });
+    const first = await provider.status();
+    const second = await provider.status();
+    assert.equal(first.available, true);
+    assert.equal(second.available, true);
+    assert.equal(fetches, 1);
+    assert.match(first.extractorArgs[1], /youtubepot-bgutilhttp:base_url=/);
+
+    const noPlugin = createYoutubePoTokenProvider({
+      config: { provider: "auto" },
+      fetchFn: async () => ({ ok: true, json: async () => ({}) }),
+      pluginFn: async () => ({ available: false, reasonCode: "PO_TOKEN_PLUGIN_UNAVAILABLE" }),
+    });
+    const degraded = await noPlugin.status();
+    assert.equal(degraded.available, false);
+    assert.deepEqual(degraded.extractorArgs, []);
+  });
+
+  it("off no sondea", async () => {
+    let fetches = 0;
+    const provider = createYoutubePoTokenProvider({
+      config: { provider: "off" },
+      fetchFn: async () => { fetches++; throw new Error("no"); },
+      pluginFn: async () => ({ available: true }),
+    });
+    assert.equal((await provider.status()).reasonCode, "PO_TOKEN_DISABLED");
+    assert.equal(fetches, 0);
+  });
+
+  it("circuito se reinicia una vez al aparecer provider disponible", () => {
+    const circuit = createYoutubeBotCheckCircuit({ cooldownMs: 1800000 });
+    circuit.open("download", "unavailable:http://127.0.0.1:4416:x");
+    assert.equal(circuit.assertClosed("download", {
+      available: true,
+      stateKey: "available:http://127.0.0.1:4416:2.0.2",
+    }), null);
+    assert.equal(circuit.isOpen(), false);
+    circuit.open("download", "available:http://127.0.0.1:4416:2.0.2");
+    assert.throws(
+      () => circuit.assertClosed("download", {
+        available: true,
+        stateKey: "available:http://127.0.0.1:4416:2.0.2",
+      }),
+      /bot/,
+    );
+  });
+
+  it("args de búsqueda/probe llevan provider sin tocar clientes SABR", () => {
+    const po = poTokenExtractorArgs({ available: true, url: "http://127.0.0.1:4416" });
+    assert.ok(buildSearchArgs("x", 5, { poTokenArgs: po }).includes(po[1]));
+    assert.ok(buildProbeArgs("https://www.youtube.com/watch?v=x", { poTokenArgs: po }).includes(po[1]));
+  });
+
+  it("YtDlpFallback expone estado provider para búsqueda/probe/descarga", async () => {
+    const provider = createYoutubePoTokenProvider({
+      config: { provider: "auto" },
+      fetchFn: async () => ({ ok: true, json: async () => ({ version: "2.0.2" }) }),
+      pluginFn: async () => ({ available: true, version: "2.0.2" }),
+    });
+    const fb = new YtDlpFallback({
+      config: configStub,
+      logger,
+      diskCache: { get: () => undefined, set: () => {}, delete: () => {} },
+      pythonExecutable: "python3",
+      botCheckCircuit: createYoutubeBotCheckCircuit(),
+      poTokenProvider: provider,
+    });
+    const status = await fb.poTokenStatus();
+    assert.equal(status.available, true);
+    assert.ok(buildSearchArgs("x", 5, { poTokenArgs: status.extractorArgs }).includes(status.extractorArgs[1]));
+    assert.ok(buildProbeArgs("https://www.youtube.com/watch?v=x", { poTokenArgs: status.extractorArgs }).includes(status.extractorArgs[1]));
+  });
+
+  it("capabilities expone provider/plugin sin token", () => {
+    const caps = buildCapabilities({
+      maxPlaylistTracks: 300,
+      jobTimeoutMs: 1000,
+      maxJobMb: 1,
+      minFreeDiskMb: 1,
+      authConfigured: true,
+      multiplePrincipals: false,
+      youtubePoToken: {
+        provider: "auto", enabled: true, available: true,
+        providerHealthy: true, providerVersion: "2.0.2",
+        pluginAvailable: true, pluginVersion: "2.0.2",
+        ytDlpVersion: "2026.12.12", url: "http://127.0.0.1:4416",
+      },
+    });
+    assert.equal(caps.features.youtubePoTokenLocal, true);
+    assert.equal(caps.youtube.poToken.available, true);
+    assert.doesNotMatch(JSON.stringify(caps), /poTokenValue|token=/i);
+  });
+
+  it("config rechaza URL no loopback", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "spo-pot-config-"));
+    try {
+      const file = path.join(dir, "config.json");
+      fs.writeFileSync(file, JSON.stringify({
+        paths: { music: dir, log: path.join(dir, "logs") },
+        youtube: { po_token: { provider: "auto", url: "http://example.com:4416" } },
+      }));
+      assert.throws(() => new Config({ configPath: file, env: {} }), /loopback/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("instalador Debian fija versión, loopback, systemd y plugin mismo Python", () => {
+    const script = fs.readFileSync(
+      new URL("../scripts/install-po-token-debian.sh", import.meta.url),
+      "utf8",
+    );
+    assert.match(script, /VERSION="2\.0\.2"/);
+    assert.match(script, /--host 127\.0\.0\.1 --port/);
+    assert.match(script, /bgutil-ytdlp-pot-provider==\$VERSION/);
+    assert.match(script, /systemctl enable --now bgutil-pot-provider/);
+    assert.match(script, /ffmpeg/);
+    assert.doesNotMatch(script, /--cookies|cookies-from-browser/);
+  });
+});

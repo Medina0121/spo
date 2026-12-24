@@ -53,6 +53,7 @@ export const createYoutubeBotCheckCircuit = ({
   let source = null;
   let triggers = 0;
   let blocked = 0;
+  let openedWithProviderStateKey = null;
 
   const remainingMs = () => {
     if (openUntilMs === null) return 0;
@@ -61,6 +62,7 @@ export const createYoutubeBotCheckCircuit = ({
       openedAtMs = null;
       openUntilMs = null;
       source = null;
+      openedWithProviderStateKey = null;
       return 0;
     }
     return left;
@@ -76,6 +78,7 @@ export const createYoutubeBotCheckCircuit = ({
       retryAt: left > 0 ? new Date(openUntilMs).toISOString() : null,
       openedAt: openedAtMs ? new Date(openedAtMs).toISOString() : null,
       source,
+      providerStateKey: openedWithProviderStateKey,
       triggers,
       blocked,
     };
@@ -112,19 +115,35 @@ export const createYoutubeBotCheckCircuit = ({
     // Primer bot-check real: abre. Si ya estaba abierto (otra pista
     // en vuelo chocó con el mismo muro), NO extiende el TTL: sin
     // eso, una playlist grande empujaría el reintento para siempre.
-    open: (at = "youtube") => {
+    open: (at = "youtube", providerStateKey = null) => {
       triggers++;
       if (remainingMs() <= 0) {
         openedAtMs = now();
         openUntilMs = openedAtMs + ttlMs;
         source = at;
+        openedWithProviderStateKey = providerStateKey;
       }
       return makeError({ blocked: false, at });
     },
     // Antes de cualquier llamada yt-dlp a YouTube: si el circuito
     // está abierto, error tipado sin tocar la red.
-    assertClosed: (at = "youtube") => {
+    assertClosed: (at = "youtube", providerStatus = null) => {
       if (remainingMs() <= 0) return null;
+      // Proveedor PO recién instalado/reiniciado: la evidencia que
+      // abrió el circuito era sin token; con provider+plugin sanos
+      // se permite UN intento nuevo. Si vuelve bot-check, se abre
+      // otra vez ya con la nueva clave y no se resetea en bucle.
+      if (
+        providerStatus?.available === true &&
+        providerStatus.stateKey &&
+        providerStatus.stateKey !== openedWithProviderStateKey
+      ) {
+        openedAtMs = null;
+        openUntilMs = null;
+        source = null;
+        openedWithProviderStateKey = null;
+        return null;
+      }
       blocked++;
       throw makeError({ blocked: true, at });
     },
@@ -135,6 +154,7 @@ export const createYoutubeBotCheckCircuit = ({
       openedAtMs = null;
       openUntilMs = null;
       source = null;
+      openedWithProviderStateKey = null;
       triggers = 0;
       blocked = 0;
     },

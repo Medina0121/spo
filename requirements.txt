@@ -5,5 +5,5 @@
 # pins exactos se fijan con `pip freeze` en Fedora tras una instalación
 # que funcione (y se actualizan aquí).
 spotdl==4.6.0
-yt-dlp>=2024.8.0
+yt-dlp>=2025.05.22
 mutagen>=1.45

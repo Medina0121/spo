@@ -20,6 +20,7 @@ import {
   sharedYoutubeBotCheckCircuit,
 } from "../utils/youtubeBotCheck.js";
 import { FFPROBE_UNAVAILABLE } from "../utils/mediaTools.js";
+import { getSharedYoutubePoTokenProvider } from "../utils/youtubePoToken.js";
 
 export { YOUTUBE_BOT_CHECK };
 
@@ -1260,7 +1261,7 @@ export const buildYtMusicSearchUrl = (query) =>
 export const buildSearchArgs = (
   query,
   count,
-  { cookiesPath = null, forceIpv4 = true, source = "ytsearch" } = {},
+  { cookiesPath = null, forceIpv4 = true, source = "ytsearch", poTokenArgs = [] } = {},
 ) => {
   const isMusic = source === "ytmusic";
   const args = [
@@ -1277,12 +1278,13 @@ export const buildSearchArgs = (
     isMusic ? buildYtMusicSearchUrl(query) : `ytsearch${count}:${query}`,
   ];
   if (cookiesPath) args.push("--cookies", cookiesPath);
+  args.push(...poTokenArgs);
   return args;
 };
 
 export const buildProbeArgs = (
   youtubeUrl,
-  { cookiesPath = null, forceIpv4 = true } = {},
+  { cookiesPath = null, forceIpv4 = true, poTokenArgs = [] } = {},
 ) => {
   const args = [
     ...ipv4Args(forceIpv4),
@@ -1292,6 +1294,7 @@ export const buildProbeArgs = (
     "--no-warnings",
   ];
   if (cookiesPath) args.push("--cookies", cookiesPath);
+  args.push(...poTokenArgs);
   args.push(youtubeUrl);
   return args;
 };
@@ -1862,6 +1865,9 @@ export default class YtDlpFallback {
   // Circuito bot-check compartido por proceso (inyectable en tests):
   // al abrirse, búsqueda/probe/descarga fallan sin tocar YouTube.
   #botCheckCircuit;
+  #poTokenProvider;
+  #poTokenStatus = null;
+  #poTokenLoggedStateKey = null;
   #reputationStats = {
     recordedSuccess: 0,
     recordedFailure: 0,
@@ -1879,6 +1885,7 @@ export default class YtDlpFallback {
     pythonExecutable = null,
     reputation = null,
     botCheckCircuit = sharedYoutubeBotCheckCircuit,
+    poTokenProvider = null,
   }) {
     this.#config = config;
     this.#logger = logger;
@@ -1889,6 +1896,47 @@ export default class YtDlpFallback {
     this.#botCheckCircuit.configure?.(
       config.get("spotify.bot_check_cooldown_ms", 30 * 60_000),
     );
+    this.#poTokenProvider =
+      poTokenProvider ??
+      getSharedYoutubePoTokenProvider({
+        config: config.get("youtube.po_token", {}),
+        pythonExecutable,
+      });
+    this.#poTokenProvider.configure?.(
+      config.get("youtube.po_token", {}),
+      pythonExecutable,
+    );
+  }
+
+  async poTokenStatus(opts = {}) {
+    return this.#refreshPoToken("capabilities", { assertCircuit: false, ...opts });
+  }
+
+  async #refreshPoToken(source, { assertCircuit = true } = {}) {
+    try {
+      this.#poTokenProvider.configure?.(
+        this.#config.get("youtube.po_token", {}),
+        this.#python(),
+      );
+    } catch {
+      // Sin Python no hay yt-dlp; el error real saldrá al invocarlo.
+    }
+    const status = await this.#poTokenProvider.status();
+    this.#poTokenStatus = status;
+    if (status.stateKey !== this.#poTokenLoggedStateKey) {
+      this.#poTokenLoggedStateKey = status.stateKey;
+      if (status.available) {
+        this.#logger.info(
+          `  🔐 PO token local activo (${status.url}, provider ${status.providerVersion ?? "?"} / plugin ${status.pluginVersion ?? "?"}); spo no ve el token.`,
+        );
+      } else if (status.enabled) {
+        this.#logger.debug(
+          `  ℹ️ PO token local no disponible (${status.reasonCode}); se sigue sin él, sin cookies ni cuenta.`,
+        );
+      }
+    }
+    if (assertCircuit) this.#botCheckCircuit.assertClosed(source, status);
+    return status;
   }
 
   // Estado del circuito para reporte/capabilities: sin secretos,
@@ -1908,7 +1956,10 @@ export default class YtDlpFallback {
   // traen el mensaje humano en su reason.
   #openBotCheck(source, err = null) {
     const wasOpen = this.#botCheckCircuit.isOpen();
-    const typed = this.#botCheckCircuit.open(source);
+    const typed = this.#botCheckCircuit.open(
+      source,
+      this.#poTokenStatus?.stateKey ?? null,
+    );
     if (err?.tail) typed.tail = err.tail;
     if (err?.stderr) typed.stderr = err.stderr;
     if (!wasOpen) {
@@ -1919,8 +1970,8 @@ export default class YtDlpFallback {
     return typed;
   }
 
-  #assertBotCheckClosed(source) {
-    this.#botCheckCircuit.assertClosed(source);
+  async #assertBotCheckClosed(source) {
+    return this.#refreshPoToken(source);
   }
 
   // [#MEJORAS-26] Registro público para fases que descargan por URL
@@ -2187,7 +2238,7 @@ export default class YtDlpFallback {
     return this.#aria2Available;
   }
 
-  #buildArgs(input, destination, meta = {}, extractorArgs = null) {
+  #buildArgs(input, destination, meta = {}, extractorArgs = null, poTokenArgs = []) {
     const cfg = this.#config.get("spotify");
 
     // [#FIX-THUMB-DUP] Output template adaptativo. Problema anterior:
@@ -2366,6 +2417,12 @@ export default class YtDlpFallback {
     if (!userHasExtractorArgs && extractorArgs) {
       args.push("--extractor-args", extractorArgs);
     }
+    const userHasPoTokenArgs = extraTokens.some((t) =>
+      t.includes("youtubepot-bgutilhttp:"),
+    );
+    if (!userHasPoTokenArgs && poTokenArgs.length > 0) {
+      args.push(...poTokenArgs);
+    }
 
     args.push(input);
     return args;
@@ -2379,9 +2436,10 @@ export default class YtDlpFallback {
     extractorArgs,
     attempt,
     signal = null,
+    poTokenArgs = [],
   ) {
     const startMs = Date.now() - 1000;
-    const args = this.#buildArgs(input, destination, meta, extractorArgs);
+    const args = this.#buildArgs(input, destination, meta, extractorArgs, poTokenArgs);
     this.#logger.debug(
       `  ↻ yt-dlp attempt ${attempt}: ${extractorArgs || "(user args)"}`,
     );
@@ -2542,7 +2600,7 @@ export default class YtDlpFallback {
   async #run(input, destination, label, meta = {}, signal = null, { sabrPredicted = false } = {}) {
     // Circuito abierto: ni un intento más contra YouTube en este
     // proceso/corrida, tampoco con clientes alternos.
-    this.#assertBotCheckClosed("download");
+    const poTokenStatus = await this.#assertBotCheckClosed("download");
     this.#logger.info(`  ↻ Fallback yt-dlp (${label}): ${input}`);
 
     const cfg = this.#config.get("spotify");
@@ -2582,6 +2640,7 @@ export default class YtDlpFallback {
           attempts[i],
           i + 1,
           signal,
+          poTokenStatus.extractorArgs,
         );
       } catch (err) {
         errors.push({ extractorArgs: attempts[i], error: err });
@@ -2759,11 +2818,14 @@ export default class YtDlpFallback {
     // Caché sí (no toca YouTube); red no si el circuito está
     // abierto. Así una búsqueda Music bot-check no se repite como
     // ytsearch ni al revés en la misma corrida/proceso.
-    this.#assertBotCheckClosed(source === "ytmusic" ? "ytmusic-search" : "ytsearch");
+    const poTokenStatus = await this.#assertBotCheckClosed(
+      source === "ytmusic" ? "ytmusic-search" : "ytsearch",
+    );
     const args = buildSearchArgs(query, count, {
       cookiesPath: this.#getCookiesPath(),
       forceIpv4: this.#config.get("spotify.force_ipv4", true),
       source,
+      poTokenArgs: poTokenStatus.extractorArgs,
     });
 
     let stdout;
@@ -3337,11 +3399,12 @@ export default class YtDlpFallback {
   // metadata mínima para puntuarla antes de bajarla (la usa
   // urlFallbackPhase en el orchestrator). null si no se pudo leer.
   async probeUrl(youtubeUrl, signal = null, timeoutMs = 60_000) {
-    this.#assertBotCheckClosed("probe");
+    const poTokenStatus = await this.#assertBotCheckClosed("probe");
     const cookies = this.#getCookiesPath();
     const args = buildProbeArgs(youtubeUrl, {
       cookiesPath: cookies,
       forceIpv4: this.#config.get("spotify.force_ipv4", true),
+      poTokenArgs: poTokenStatus.extractorArgs,
     });
     // [#FIX-IPV4] Process.run estatico no existe (la API es de
     // instancia): probeUrl lanzaba TypeError siempre y el scoring

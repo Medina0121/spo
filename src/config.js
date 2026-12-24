@@ -126,6 +126,17 @@ const DEFAULTS = {
   // local; el runner del servidor lo fuerza a false en cada job
   // (nunca reutilizar entre jobs/usuarios ni registrar rutas de job).
   library: { reuse_local: true },
+  // PO token local (bgutil) para yt-dlp: auto detecta servidor
+  // loopback + plugin Python; off no sondea ni pasa extractor-args.
+  // La URL debe ser http loopback: el proveedor no tiene auth.
+  youtube: {
+    po_token: {
+      provider: "auto",
+      url: "http://127.0.0.1:4416",
+      health_timeout_ms: 750,
+      cache_ttl_ms: 30000,
+    },
+  },
   // [#MEJORAS-23] Vigía v1: playlists seguidas para reconciliar
   // con --watch sin pasar URLs (cron/systemd/Termux). Vacío =
   // solo URLs por CLI.
@@ -302,7 +313,7 @@ export class Config {
   }
 
   #validate() {
-    for (const key of ["spotify", "paths", "logging", "deezer", "server", "library", "watch", "source_reputation", "whisper", "silence", "spectrum"]) {
+    for (const key of ["spotify", "paths", "logging", "deezer", "server", "library", "youtube", "watch", "source_reputation", "whisper", "silence", "spectrum"]) {
       if (!this.#config[key]) {
         throw new AppError(`Falta la sección "${key}"`, "INVALID_CONFIG");
       }
@@ -407,6 +418,8 @@ export class Config {
     checkKeys(this.#rawUser.logging, Object.keys(DEFAULTS.logging), "logging.");
     checkKeys(this.#rawUser.server, Object.keys(DEFAULTS.server), "server.");
     checkKeys(this.#rawUser.library, Object.keys(DEFAULTS.library), "library.");
+    checkKeys(this.#rawUser.youtube, Object.keys(DEFAULTS.youtube), "youtube.");
+    checkKeys(this.#rawUser.youtube?.po_token, Object.keys(DEFAULTS.youtube.po_token), "youtube.po_token.");
     checkKeys(this.#rawUser.watch, Object.keys(DEFAULTS.watch), "watch.");
     checkKeys(
       this.#rawUser.source_reputation,
@@ -529,6 +542,22 @@ export class Config {
     rawNum("spotify.spotdl_token_retry_delay_ms", { min: 1 });
     rawNum("spotify.rate_limit_sleep_ms", { min: 0 });
     rawNum("spotify.bot_check_cooldown_ms", { min: 1, max: 6 * 3600_000 });
+    rawNum("youtube.po_token.health_timeout_ms", { min: 1, max: 10000 });
+    rawNum("youtube.po_token.cache_ttl_ms", { min: 0, max: 300000 });
+    {
+      const provider = this.#rawUser.youtube?.po_token?.provider;
+      const url = this.#rawUser.youtube?.po_token?.url;
+      if (provider !== undefined && typeof provider !== "string") errors.push("youtube.po_token.provider debe ser string (auto/off/http o URL loopback)");
+      if (typeof provider === "string" && !["auto", "off", "http"].includes(provider.trim().toLowerCase()) && !/^https?:\/\//i.test(provider.trim())) errors.push('youtube.po_token.provider debe ser "auto", "off", "http" o una URL loopback');
+      if (url !== undefined && typeof url !== "string") errors.push("youtube.po_token.url debe ser string");
+      const candidate = typeof url === "string" && url.trim() ? url.trim() : (typeof provider === "string" && /^https?:\/\//i.test(provider.trim()) ? provider.trim() : null);
+      if (candidate) {
+        try {
+          const parsed = new URL(candidate);
+          if (parsed.protocol !== "http:" || !["127.0.0.1", "localhost", "::1", "[::1]"].includes(parsed.hostname.toLowerCase()) || parsed.username || parsed.password) errors.push("youtube.po_token.url debe ser http loopback (127.0.0.1/localhost/::1), sin credenciales");
+        } catch { errors.push("youtube.po_token.url no es una URL válida"); }
+      }
+    }
     rawNum("spotify.cookies_cache_ttl_ms", { min: 0 });
     rawNum("spotify.known_failed_urls_ttl_ms", { min: 1 });
     rawNum("spotify.metadata_cache_ttl_ms", { min: 1 });

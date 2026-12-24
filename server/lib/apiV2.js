@@ -460,6 +460,7 @@ export const buildCapabilities = ({
   multiplePrincipals,
   mediaTools = null,
   youtubeBotCheck = null,
+  youtubePoToken = null,
 }) => ({
   apiVersion: API_VERSION,
   operations: [...OPERATIONS],
@@ -488,6 +489,7 @@ export const buildCapabilities = ({
     youtubeBotCheck: true,
     trackReasonCodes: true,
     mediaToolsStatus: true,
+    youtubePoTokenLocal: true,
   },
   // Herramientas reales del servidor. Sin ffprobe la descarga
   // sigue degradada (sin verificación ni calidad medida); sin
@@ -504,6 +506,21 @@ export const buildCapabilities = ({
       }
     : null,
   youtube: {
+    poToken: youtubePoToken
+      ? {
+          provider: youtubePoToken.provider ?? "auto",
+          enabled: Boolean(youtubePoToken.enabled),
+          available: Boolean(youtubePoToken.available),
+          providerHealthy: Boolean(youtubePoToken.providerHealthy),
+          providerVersion: youtubePoToken.providerVersion ?? null,
+          pluginAvailable: Boolean(youtubePoToken.pluginAvailable),
+          pluginVersion: youtubePoToken.pluginVersion ?? null,
+          ytDlpVersion: youtubePoToken.ytDlpVersion ?? null,
+          url: youtubePoToken.url ?? null,
+          reasonCode: youtubePoToken.reasonCode ?? null,
+          checkedAt: youtubePoToken.checkedAt ?? null,
+        }
+      : null,
     botCheck: youtubeBotCheck
       ? {
           reasonCode: "YOUTUBE_BOT_CHECK",
