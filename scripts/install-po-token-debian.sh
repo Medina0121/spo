@@ -53,6 +53,33 @@ if [ "$NODE_MAJOR" -lt 22 ]; then
 fi
 NODE_BIN="$(command -v node)"
 
+# BEGIN check_capabilities_po
+# Capabilities llega a un mktemp SIN extensión .json: require() lo
+# ejecutaría como JavaScript (SyntaxError sobre el JSON real). Leer el
+# archivo (o stdin con "-") y JSON.parse, nunca eval/require.
+check_capabilities_po() {
+  node -e '
+const fs = require("node:fs");
+const readInput = () => {
+  const target = process.argv[1];
+  return fs.readFileSync(!target || target === "-" ? 0 : target, "utf8");
+};
+try {
+  const caps = JSON.parse(readInput().replace(/^\uFEFF/, "").trim());
+  const po = caps?.youtube?.poToken;
+  if (!po?.available || po.providerHealthy === false || po.pluginAvailable === false) {
+    console.error(`capabilities: PO token no activo (${po?.reasonCode || "sin datos"})`);
+    process.exit(1);
+  }
+  console.log(`capabilities OK: PO token activo provider ${po.providerVersion} / plugin ${po.pluginVersion}, botCheck retryAfterSec=${caps.youtube?.botCheck?.retryAfterSec ?? "?"}`);
+} catch (error) {
+  console.error(`capabilities: no se pudo leer JSON (${error.message})`);
+  process.exit(1);
+}
+' "$@"
+}
+# END check_capabilities_po
+
 # Usuario dedicado sin shell: el provider no necesita tocar spo ni home.
 if ! id "$PROVIDER_USER" >/dev/null 2>&1; then
   useradd --system --home-dir "$INSTALL_DIR" --shell /usr/sbin/nologin "$PROVIDER_USER"
@@ -599,7 +626,7 @@ if [ "$SERVICE_EXISTS" = "1" ]; then
     done
     unset SPO_CODE
     if [ "$CAPS_OK" = "1" ]; then
-      if node -e 'const c=require(process.argv[1]); const p=c.youtube?.poToken; if(!p?.available){console.error(`capabilities: PO token no activo (${p?.reasonCode||"sin datos"})`);process.exit(1)} console.log(`capabilities OK: PO token activo provider ${p.providerVersion} / plugin ${p.pluginVersion}, botCheck retryAfterSec=${c.youtube?.botCheck?.retryAfterSec ?? "?"}`)' "$CAPS_FILE"; then
+      if check_capabilities_po "$CAPS_FILE"; then
         CAPS_PO_OK=1
       fi
     else

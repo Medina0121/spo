@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import YtDlpFallback, {
   buildProbeArgs,
   buildSearchArgs,
@@ -248,5 +249,59 @@ describe("youtube PO token local", () => {
     assert.ok(
       script.indexOf("Reinicio SIEMPRE") > script.indexOf("PLUGIN_ERROR="),
     );
+  });
+
+  it("instalador parsea capabilities JSON real sin extensión y por stdin", () => {
+    const script = fs.readFileSync(
+      new URL("../scripts/install-po-token-debian.sh", import.meta.url),
+      "utf8",
+    );
+    const fn = script.match(
+      /# BEGIN check_capabilities_po\n([\s\S]*?)\n# END check_capabilities_po/,
+    )?.[1];
+    assert.ok(fn, "falta check_capabilities_po en el instalador");
+    assert.doesNotMatch(fn, /require\(process\.argv|eval\(/);
+    // Recorte del JSON real del Debian (25 dic): PO activo, circuito cerrado.
+    const caps = JSON.stringify({
+      apiVersion: 2,
+      features: { youtubePoTokenLocal: true },
+      youtube: {
+        poToken: {
+          provider: "auto", enabled: true, available: true,
+          providerHealthy: true, providerVersion: "2.0.2",
+          pluginAvailable: true, pluginVersion: "2.0.2",
+          ytDlpVersion: "2026.12.12", url: "http://127.0.0.1:4416",
+          reasonCode: null,
+        },
+        botCheck: { circuitOpen: false, retryAfterSec: 0, retryAt: null },
+      },
+    });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "spo-caps-"));
+    try {
+      // mktemp sin .json: el bug era require() ejecutándolo como JS.
+      const file = path.join(dir, "tmp.AMjilfqRgb");
+      fs.writeFileSync(file, caps);
+      const fromFile = spawnSync(
+        "bash", ["-c", `${fn}\ncheck_capabilities_po "$1"`, "bash", file],
+        { encoding: "utf8" },
+      );
+      assert.equal(fromFile.status, 0, fromFile.stderr);
+      assert.match(fromFile.stdout, /capabilities OK: PO token activo provider 2\.0\.2 \/ plugin 2\.0\.2/);
+      const fromStdin = spawnSync(
+        "bash", ["-c", `${fn}\ncheck_capabilities_po -`],
+        { input: caps, encoding: "utf8" },
+      );
+      assert.equal(fromStdin.status, 0, fromStdin.stderr);
+      assert.match(fromStdin.stdout, /capabilities OK/);
+      const broken = spawnSync(
+        "bash", ["-c", `${fn}\ncheck_capabilities_po -`],
+        { input: "{no-json", encoding: "utf8" },
+      );
+      assert.equal(broken.status, 1);
+      assert.match(broken.stderr, /no se pudo leer JSON/);
+      assert.doesNotMatch(broken.stderr, /SyntaxError|at wrapSafe/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
