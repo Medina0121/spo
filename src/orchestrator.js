@@ -827,12 +827,12 @@ async function urlFallbackPhase(
   }
 
   logger.info(
-    `↻ Reintentando ${toRetry.length} URL(s) con yt-dlp (concurrencia 2)...`,
+    `↻ Reintentando ${toRetry.length} URL(s) con yt-dlp (concurrencia ${fallback.youtubeConcurrency?.() ?? 2})...`,
   );
-  emit({ type: "line", text: `↻ Reintentando ${toRetry.length} URL(s) con yt-dlp (concurrencia 2)...`, level: "info" });
+  emit({ type: "line", text: `↻ Reintentando ${toRetry.length} URL(s) con yt-dlp (concurrencia ${fallback.youtubeConcurrency?.() ?? 2})...`, level: "info" });
 
   const retryResults = await runInQueue(toRetry, {
-    concurrency: 2,
+    concurrency: fallback.youtubeConcurrency?.() ?? 2,
     signal,
     // [#FIX-QUEUE-TIMEOUT] Timeout explícito: 1 descarga yt-dlp son
     // hasta 3 intentos × 5 min. Antes usaba el default de 20 min
@@ -1051,7 +1051,8 @@ async function searchFallbackPhase(
   emit({ type: "line", text: `🔍 Buscando ${missingTracks.length} pista(s) faltante(s) en YouTube... (techo por pista: ${trackTimeoutLabel})`, level: "info" });
 
   const searchResults = await runInQueue(missingTracks, {
-    concurrency: 2,
+    // Con proxy WARP: de una en una (ver YtDlpFallback).
+    concurrency: fallback.youtubeConcurrency?.() ?? 2,
     signal,
     // [#FIX-QUEUE-TIMEOUT] Timeout explícito de 50 min en el CLI:
     // una búsqueda puede tardar hasta ~48 min (3 queries ×

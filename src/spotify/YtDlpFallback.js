@@ -761,6 +761,23 @@ export function selectBestCandidate(scored, meta) {
   return { ...best, authority: uploaderAuthority(best.candidate, meta) };
 }
 
+// [#WARP-EARLY-STOP] Candidato suficiente para no seguir gastando
+// queries (topic/audio/plain) contra una IP ya marcada: versión
+// limpia, duración casi exacta y score alto. La calidad real la
+// confirma el probe después; si sale pobre (<112 kbps) y no es
+// Topic/oficial, la búsqueda se reanuda (ver searchAndDownload).
+export const isSufficientSearchCandidate = (best, meta) => {
+  if (!best?.candidate || best.score < 160) return false;
+  const c = best.candidate;
+  if (!meta?.duration || !c.duration) return false;
+  if (Math.abs(c.duration - meta.duration) > 2) return false;
+  if (unexpectedFeatArtists(c, meta).length > 0) return false;
+  if (extraTitleWords(c, meta).length > 0) return false;
+  if (isMusicVideoCandidate(c, meta)) return false;
+  if (VERSION_TERMS_RE.test(c.title || "") && !VERSION_TERMS_RE.test(meta.title || "")) return false;
+  return true;
+};
+
 // [#VERSION-ORIGINAL] Desempate entre candidatos casi iguales: a
 // score parecido gana la fuente mas oficial (Topic/canal propio) y
 // luego la duracion mas exacta. Antes el orden de busqueda decidia
@@ -1522,6 +1539,8 @@ export const probeTopCandidates = async (
       }
       probes.set(entry.candidate.id, probe);
       onProbe?.(entry, probe);
+      // Serial (proxy): un probe bueno basta; no gastar más probes.
+      if (concurrency === 1 && probe && typeof probe.abr === "number" && probe.abr >= 112 && isSufficientSearchCandidate(entry, meta)) break;
     }
   };
   await Promise.all(
@@ -2033,6 +2052,13 @@ export default class YtDlpFallback {
   // solo código, TTL y cuándo reintentar.
   botCheckStatus() {
     return this.#botCheckCircuit.status();
+  }
+
+  // Con proxy local (WARP) la IP de salida es compartida y ya
+  // marcada: pistas YouTube de una en una. Así una pista probada
+  // se descarga antes de que el probe de otra abra el circuito.
+  youtubeConcurrency() {
+    return this.#config.get("youtube.proxy_url", "") ? 1 : 2;
   }
 
   botCheckReport() {
@@ -3169,6 +3195,7 @@ export default class YtDlpFallback {
       }
     }
     let skipSearchLoop = false;
+    let earlyStopped = false;
     if (pooled.size > 0) {
       const cachedScored = this.#annotate(
         [...pooled.values()].map((c) => ({ candidate: c, score: this.#scoreCandidate(c, effectiveMeta) })),
@@ -3177,16 +3204,19 @@ export default class YtDlpFallback {
       best = selectBestCandidate(cachedScored, effectiveMeta);
       const bestIsTopic = best?.authority === 2 && TOPIC_RE.test(best.candidate.uploader || "");
       const bestExactOfficial = best?.authority === 3 && !isMusicVideoCandidate(best.candidate, effectiveMeta) && effectiveMeta.duration && best.candidate.duration && Math.abs(best.candidate.duration - effectiveMeta.duration) <= 2;
-      if (best && !unexpectedFeatArtists(best.candidate, effectiveMeta).length && (bestIsTopic || bestExactOfficial)) {
+      if (best && !unexpectedFeatArtists(best.candidate, effectiveMeta).length && (bestIsTopic || bestExactOfficial || isSufficientSearchCandidate(best, effectiveMeta))) {
         skipSearchLoop = true;
+        earlyStopped = true;
         this.#logger.info(`  💾 Candidato conocido en caché (${best.candidate.title} — ${best.candidate.uploader || "?"}); se salta YouTube Music y se va a probe/descarga.`);
       } else {
         this.#logger.info(`  💾 ${pooled.size} candidato(s) conocidos en caché precargados antes de buscar.`);
       }
     }
     let musicBotFallbackBudget = null;
-
-    for (const { query, source } of skipSearchLoop ? [] : queries) {
+    let nextQueryIndex = 0;
+    const runSearchQueries = async () => {
+    for (; nextQueryIndex < queries.length; nextQueryIndex++) {
+      const { query, source } = queries[nextQueryIndex];
       throwIfCeilingExceeded();
       this.#logger.info(
         `  🔎 Buscando${source === "ytmusic" ? " en YouTube Music" : ""}: "${query}"`,
@@ -3194,7 +3224,8 @@ export default class YtDlpFallback {
       const cached = this.#cachedCandidates(query, 8, source);
       if (musicBotFallbackBudget !== null && musicBotFallbackBudget <= 0 && !cached) {
         this.#logger.warn(`     ⏭ Fallback ytsearch acotado agotado; no se siguen queries de red tras bot-check de Music.`);
-        break;
+        nextQueryIndex = queries.length;
+        return;
       }
       const searchState = {};
       const candidates = await this.#searchCandidates(query, 8, signal, source, searchState);
@@ -3281,7 +3312,15 @@ export default class YtDlpFallback {
       // version solo (Topic incluido).
       const bestHasUnexpected =
         unexpectedFeatArtists(best.candidate, effectiveMeta).length > 0;
-      if (!bestHasUnexpected && (bestIsTopic || bestExactOfficial)) break;
+      if (!bestHasUnexpected && (bestIsTopic || bestExactOfficial)) { nextQueryIndex++; return; }
+      if (isSufficientSearchCandidate(best, effectiveMeta)) {
+        earlyStopped = true;
+        nextQueryIndex++;
+        this.#logger.info(
+          `     ✔ Candidato suficiente (${best.candidate.title} — ${best.candidate.uploader || "?"}, score ${best.score.toFixed(0)}, duración exacta): no se gastan más queries; a probe/descarga.`,
+        );
+        return;
+      }
 
       // Mejor aceptable no oficial: seguir buscando el oficial en la
       // siguiente query antes de conformarse con este.
@@ -3289,6 +3328,8 @@ export default class YtDlpFallback {
         `     … mejor aceptable (${best.candidate.uploader}${isMusicVideoCandidate(best.candidate, effectiveMeta) ? ", video musical" : ""}), buscando audio del album/Topic en siguiente query.`,
       );
     }
+    };
+    if (!skipSearchLoop) await runSearchQueries();
 
     // [#FASE0-FALLBACK] Descargar el mejor del pool; si su descarga
     // falla (SABR, formato, audio invalido), probar siguientes
@@ -3304,7 +3345,7 @@ export default class YtDlpFallback {
     // mejores candidatos de version correcta y re-puntuar con la
     // calidad real antes de descargar. Fallo de probe = orden
     // actual, nunca rompe la descarga.
-    const probeOutcome = await probeTopCandidates(
+    let probeOutcome = await probeTopCandidates(
       finalScored,
       effectiveMeta,
       async (candidate) => {
@@ -3332,6 +3373,7 @@ export default class YtDlpFallback {
             `     🔬 Probe "${candidate.title}": ${probe?.sabrOnly ? "SABR sin formatos de audio (marcado, no bloquea)" : quality || "sin calidad medida (probe falló o sin formatos de audio)"} (score plano ${score.toFixed(0)})`,
           );
         },
+        concurrency: this.youtubeConcurrency(),
       },
     );
     if (!probeOutcome.skipped) {
@@ -3341,6 +3383,40 @@ export default class YtDlpFallback {
         this.#logger.info(
           `     🔬 Tras probe, mejor: "${top.candidate.title}" (score ${top.score.toFixed(0)}${formatCandidateQuality(top.candidate) ? `, ${formatCandidateQuality(top.candidate)}` : ""})`,
         );
+    }
+    // Puerta de calidad del early-stop: si el suficiente probó
+    // pobre y no es Topic/oficial exacto, reanudar queries restantes
+    // buscando mejor fuente antes de conformarse.
+    if (earlyStopped && nextQueryIndex < queries.length) {
+      const top = finalScored[0];
+      const topIsTopic = top && uploaderAuthority(top.candidate, effectiveMeta) === 2 && TOPIC_RE.test(top.candidate.uploader || "");
+      const abr = top?.candidate?.abr;
+      if (top && !topIsTopic && typeof abr === "number" && abr < 112) {
+        this.#logger.info(`     … calidad probada baja (${abr} kbps): se reanuda la búsqueda del Topic/oficial.`);
+        earlyStopped = false;
+        await runSearchQueries();
+        finalScored = this.#annotate(
+          [...pooled.values()].map((c) => ({ candidate: c, score: this.#scoreCandidate(c, effectiveMeta) })),
+          effectiveMeta,
+        );
+        probeOutcome = await probeTopCandidates(
+          finalScored,
+          effectiveMeta,
+          async (candidate) => {
+            const cacheKey = `probe::${candidate.id}`;
+            const hit = this.#diskCache?.get(cacheKey);
+            if (hit) return hit;
+            const probe = await this.probeUrl(`https://www.youtube.com/watch?v=${candidate.id}`, signal, 25_000).catch((err) => {
+              if (isYoutubeBotCheckFailure(err)) throw err;
+              return null;
+            });
+            if (probe && (probe.abr || probe.album || probe.description)) this.#diskCache?.set(cacheKey, probe);
+            return probe;
+          },
+          { concurrency: this.youtubeConcurrency() },
+        );
+        if (!probeOutcome.skipped) finalScored = probeOutcome.scored;
+      }
     }
     throwIfCeilingExceeded();
     let cacheInvalidated = false;
