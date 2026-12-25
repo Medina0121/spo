@@ -619,6 +619,13 @@ export function createRunner({
   // con JOB_CANCELLED al finalizar (el apagado del servidor sigue
   // mandando: `aborted` se comprueba antes).
   const cancelledIds = new Set();
+  const waitTimers = new Map();
+  const scheduleWait = (job) => {
+    clearTimeout(waitTimers.get(job.id));
+    const delay = Math.max(0, Date.parse(job.nextAttemptAt || "") - Date.now());
+    const timer = setTimeout(() => { waitTimers.delete(job.id); const cur=jobStore.get(job.id); if(cur && ["waiting_window","egress_limited"].includes(cur.status)){ jobStore.update(job.id,{status:"queued",nextAttemptAt:null}); if(!queue.includes(job.id)) queue.push(job.id); pump(); } }, Math.min(delay, 2_147_000_000));
+    timer.unref?.(); waitTimers.set(job.id,timer);
+  };
 
   function position(jobId) {
     if (currentId === jobId) return 1;
@@ -980,7 +987,7 @@ export function createRunner({
         okCount > 0
           ? "OPERATION_PARTIAL"
           : botCheck
-            ? "YOUTUBE_BOT_CHECK"
+            ? "YOUTUBE_EGRESS_LIMITED"
             : "OPERATION_FAILED";
       errorDetail = botCheck
         ? `${failedCount} pista(s) fallaron en la operación ${job.operation?.kind ?? ""}; ${botCheck.tracks} por bot-check de YouTube. ${botCheck.message}`.trim()
@@ -1009,19 +1016,25 @@ export function createRunner({
       }
       error = errorDetail;
     }
-    // [#MEJORAS-5] Línea propia del runner: también va al log del job.
+    const egressWait = v2Result?.operation?.youtubeBotCheck ?? summary?.youtubeBotCheck ?? null;
+    const nextAttemptAt = egressWait?.nextAttemptAt ?? egressWait?.retryAt ?? tracks.find(t=>t.nextAttemptAt)?.nextAttemptAt ?? null;
+    if (!aborted && !wasCancelled && !timedOut && nextAttemptAt && Date.parse(nextAttemptAt) > Date.now() && (job.attempt ?? 0) < 12 && status !== "done") {
+      status = "waiting_window"; error = null; errorCode = "YOUTUBE_EGRESS_LIMITED"; errorDetail = "YouTube está limitando las salidas disponibles; spo reintentará solo en la siguiente ventana.";
+    }
     if (error) {
       logger.error(error);
       jobStore.appendLine(id, `✖ ${error}`, "error");
     }
+    const waiting = status === "waiting_window";
     jobStore.update(id, {
       status,
-      finishedAt: new Date().toISOString(),
-      summary,
-      error,
-      errorCode,
-      errorDetail,
+      finishedAt: waiting ? null : new Date().toISOString(),
+      summary, error, errorCode, errorDetail,
+      nextAttemptAt: waiting ? nextAttemptAt : null,
+      egressId: egressWait?.egressId ?? tracks.find(t=>t.egressId)?.egressId ?? null,
+      attempt: (job.attempt ?? 0) + (waiting ? 1 : 0),
     });
+    if (waiting) scheduleWait(jobStore.get(id));
 
     // [#MEJORAS-19] Biblioteca local: solo cuando el job ya quedo
     // terminal y el servidor no se esta apagando. Un fallo de copia
@@ -1066,11 +1079,16 @@ export function createRunner({
     await logger.flush();
   }
 
+  for (const job of jobStore.list()) {
+    if (job.status === "queued" && !queue.includes(job.id)) queue.push(job.id);
+    if (["waiting_window","egress_limited"].includes(job.status)) scheduleWait(job);
+  }
+  queueMicrotask(pump);
   return {
     // Encola un job ya creado en el store. Devuelve su posición
     // (1 = se está procesando o es el siguiente).
     enqueue(jobId) {
-      queue.push(jobId);
+      if (!queue.includes(jobId) && currentId !== jobId) queue.push(jobId);
       const pos = position(jobId);
       pump();
       return pos;
@@ -1112,15 +1130,15 @@ export function createRunner({
     cancel(jobId) {
       const job = jobStore.get(jobId);
       if (!job || isTerminal(job.status)) return false;
-      if (jobId === currentId && job.status === "running") {
+      if (jobId === currentId && ["running","downloading"].includes(job.status)) {
         cancelledIds.add(jobId);
         currentController?.abort();
         killAllChildren("SIGTERM");
         return true;
       }
       const idx = queue.indexOf(jobId);
-      if (idx !== -1 && job.status === "queued") {
-        queue.splice(idx, 1);
+      if ((idx !== -1 && job.status === "queued") || ["waiting_window","egress_limited"].includes(job.status)) {
+        if(idx!==-1) queue.splice(idx, 1); clearTimeout(waitTimers.get(jobId)); waitTimers.delete(jobId);
         const jobDir = jobStore.dirFor(jobId);
         fs.mkdirSync(jobDir, { recursive: true });
         const { summary } =

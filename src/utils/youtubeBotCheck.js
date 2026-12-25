@@ -168,7 +168,7 @@ export const sharedYoutubeBotCheckCircuit =
   createYoutubeBotCheckCircuit();
 
 export const isYoutubeBotCheckFailure = (err) =>
-  err?.code === YOUTUBE_BOT_CHECK ||
-  err?.reasonCode === YOUTUBE_BOT_CHECK ||
+  err?.code === YOUTUBE_BOT_CHECK || err?.code === "YOUTUBE_EGRESS_LIMITED" ||
+  err?.reasonCode === YOUTUBE_BOT_CHECK || err?.reasonCode === "YOUTUBE_EGRESS_LIMITED" ||
   err?.botCheck === true ||
   isBotCheckError(err);

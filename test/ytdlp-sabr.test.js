@@ -129,7 +129,7 @@ describe("searchAndDownload con SABR-only", () => {
       );
       // 1 busqueda + 3 de ampliacion SABR; 3 clientes + 2 alternos.
       assert.equal(calls.search, 4);
-      assert.equal(calls.download, 5);
+      assert.equal(calls.download, 1);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -154,7 +154,7 @@ describe("searchAndDownload con SABR-only", () => {
           return true;
         },
       );
-      assert.equal(calls.download, 3);
+      assert.equal(calls.download, 1);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

@@ -472,7 +472,7 @@ describe("jobStore.prune", () => {
     }
   });
 
-  it("recupera jobs en curso tras reinicio como error", () => {
+  it("reencola jobs en curso tras reinicio (cola persistente)", () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "spo-prune-"));
     try {
       const store = createJobStore(dataDir);
@@ -480,8 +480,7 @@ describe("jobStore.prune", () => {
       store.update(job.id, { status: "running", startedAt: new Date().toISOString() });
       const store2 = createJobStore(dataDir);
       const reloaded = store2.get(job.id);
-      assert.equal(reloaded.status, "error");
-      assert.match(reloaded.error, /reinició/);
+      assert.equal(reloaded.status, "queued");
     } finally {
       fs.rmSync(dataDir, { recursive: true, force: true });
     }

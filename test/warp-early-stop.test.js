@@ -35,12 +35,12 @@ describe("early-stop WARP", () => {
     assert.equal(isSufficientSearchCandidate({ candidate: animals, score: 120 }, animalsMeta), false);
   });
 
-  it("con proxy la concurrencia YouTube es 1; sin proxy sigue 2", () => {
+  it("concurrencia YouTube siempre 1 (fase 1)", () => {
     const po = { configure() {}, status: async () => ({ available: false, enabled: false, stateKey: "off" }) };
     const withProxy = new YtDlpFallback({ config: configWith("socks5h://127.0.0.1:40000"), logger: silent, poTokenProvider: po });
     const direct = new YtDlpFallback({ config: configWith(""), logger: silent, poTokenProvider: po });
     assert.equal(withProxy.youtubeConcurrency(), 1);
-    assert.equal(direct.youtubeConcurrency(), 2);
+    assert.equal(direct.youtubeConcurrency(), 1);
   });
 
   it("probe serial para tras el primer bueno y no sondea el que daría bot-check", async () => {

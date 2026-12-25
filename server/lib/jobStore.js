@@ -66,7 +66,7 @@ function normalizeTrack(track) {
     // Código estable del fallo (p. ej. YOUTUBE_BOT_CHECK) también
     // en jobs clásicos: API y SSE no obligan a parsear el texto.
     reasonCode: str(track.reasonCode),
-    retryAfterSec: num(track.retryAfterSec),
+    retryAfterSec: num(track.retryAfterSec), ...(track.nextAttemptAt?{nextAttemptAt:str(track.nextAttemptAt)}:{}), ...(track.egressId?{egressId:str(track.egressId)}:{}),
     // [#SPLAY-PROGRESO] Portada Spotify y % real cuando se conoce
     // (0 en espera, 100 lista, null indeterminado al descargar).
     // coverUrl solo https: nunca se refleja una URL rara del motor.
@@ -136,7 +136,7 @@ function mergeTrack(prev, next) {
   if (["ok", "present"].includes(merged.status)) {
     merged.reason = null;
     merged.reasonCode = null;
-    merged.retryAfterSec = null;
+    merged.retryAfterSec = null; merged.nextAttemptAt=null; merged.egressId=null;
   }
   if (next.lyrics === false && prev.lyrics === true) merged.lyrics = true;
   if (merged.coverUrl == null && prev.coverUrl != null) {
@@ -146,9 +146,9 @@ function mergeTrack(prev, next) {
   // fase que re-emite) no pisa una pista ya resuelta ok/failed.
   // API v2: un evento parcial del motor (sin songId/plan) no borra
   // la identidad ni el plan ya conocidos de la pista.
-  for (const key of ["songId", "album", "durationSec", "action", "diff", "localState", "lyricsState", "files", "lyricsFile", "plainLyricsFile", "quality", "reasonCode", "retryAfterSec"]) {
+  for (const key of ["songId", "album", "durationSec", "action", "diff", "localState", "lyricsState", "files", "lyricsFile", "plainLyricsFile", "quality", "reasonCode", "retryAfterSec", "nextAttemptAt", "egressId"]) {
     if (
-      ["reasonCode", "retryAfterSec"].includes(key) &&
+      ["reasonCode", "retryAfterSec", "nextAttemptAt", "egressId"].includes(key) &&
       ["ok", "present"].includes(merged.status)
     ) {
       continue;
@@ -186,7 +186,7 @@ function clone(value) {
 // cliente no se guarda completo en ningún sitio.
 const cloneJob = (job) => {
   if (!job) return null;
-  const { _request, ...rest } = job;
+  const { _request, _resumeRequest, ...rest } = job;
   return clone(rest);
 };
 
@@ -251,13 +251,9 @@ export function createJobStore(dataDir) {
       if (job.apiVersion === undefined) job.apiVersion = 1;
       if (job.clientOperationId === undefined) job.clientOperationId = null;
       if (job.operation === undefined) job.operation = null;
-      if (job.status === "running" || job.status === "queued") {
-        job.status = "error";
-        job.finishedAt = new Date().toISOString();
-        job.error =
-          "El servidor se reinició antes de que el job terminara. Vuelve a crearlo.";
-        persist(job);
-      }
+      job.nextAttemptAt ??= null; job.egressId ??= null; job.attempt ??= 0;
+      if (["running","downloading"].includes(job.status)) { job.status="queued"; job.nextAttemptAt=null; persist(job); }
+      // queued/waiting_window/egress_limited sobreviven: runner los reanuda.
       jobs.set(job.id, job);
     } catch {
       /* state.json corrupto: el job se ignora y su carpeta se poda luego */
@@ -289,7 +285,7 @@ export function createJobStore(dataDir) {
         apiVersion: extras.apiVersion ?? 1,
         clientOperationId: extras.clientOperationId ?? null,
         operation: extras.operation ?? null,
-        status: "queued",
+        status: "queued", nextAttemptAt:null, egressId:null, attempt:0,
         createdAt: now,
         startedAt: null,
         finishedAt: null,
@@ -323,11 +319,11 @@ export function createJobStore(dataDir) {
     // runner usa peekRequest.
     attachRequest(id, request) {
       const job = jobs.get(id);
-      if (job) job._request = request;
+      if (job) { job._request = request; job._resumeRequest = request ? { kind:request.kind??null, known:(request.knownTracks??[]).map(t=>({songId:t.songId,state:t.state??null,lyricsState:t.lyricsState??null})), actions:(request.actions??[]).map(a=>({songId:a.songId,type:a.type})) } : null; persist(job); }
     },
 
     peekRequest(id) {
-      return jobs.get(id)?._request ?? null;
+      const r=jobs.get(id)?._request ?? jobs.get(id)?._resumeRequest ?? null; return r ? {...r, knownTracks:r.knownTracks??r.known??[]} : null;
     },
 
     list() {
@@ -349,7 +345,7 @@ export function createJobStore(dataDir) {
           error: job.error,
           errorCode: job.errorCode ?? null,
           errorDetail: job.errorDetail ?? null,
-          operation: job.operation ?? null,
+          operation: job.operation ?? null, nextAttemptAt: job.nextAttemptAt ?? null, egressId: job.egressId ?? null, attempt: job.attempt ?? 0,
         },
       };
       emit(id, statusEvent);
@@ -462,7 +458,7 @@ export function createJobStore(dataDir) {
           error: job.error,
           errorCode: job.errorCode ?? null,
           errorDetail: job.errorDetail ?? null,
-          operation: job.operation ?? null,
+          operation: job.operation ?? null, nextAttemptAt: job.nextAttemptAt ?? null, egressId: job.egressId ?? null,
         },
       });
     },
@@ -513,7 +509,7 @@ export function createJobStore(dataDir) {
     prune({ maxJobs = MAX_JOBS, maxAgeMs = MAX_JOB_AGE_MS } = {}) {
       const now = Date.now();
       const finished = [...jobs.values()]
-        .filter((j) => j.status !== "queued" && j.status !== "running")
+        .filter((j) => !["queued","running","downloading","waiting_window","egress_limited"].includes(j.status))
         .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1)); // más viejo primero
       const deleted = [];
       const remove = (job) => {
@@ -533,7 +529,7 @@ export function createJobStore(dataDir) {
       let excess = total - maxJobs;
       if (excess > 0) {
         const sorted = [...jobs.values()]
-          .filter((j) => j.status !== "queued" && j.status !== "running")
+          .filter((j) => !["queued","running","downloading","waiting_window","egress_limited"].includes(j.status))
           .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
         for (const job of sorted) {
           if (excess <= 0) break;

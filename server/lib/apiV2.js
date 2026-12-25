@@ -487,7 +487,7 @@ export const buildCapabilities = ({
     reuseLocal: false,
     // Bot-check tipado por pista/operación + circuito por proceso:
     // el cliente puede esperar retryAfterSec sin parsear texto.
-    youtubeBotCheck: true,
+    youtubeBotCheck: true, youtubeEgress: true, persistentQueue: true, waitingWindow: true,
     trackReasonCodes: true,
     mediaToolsStatus: true,
     youtubePoTokenLocal: true,
@@ -524,20 +524,14 @@ export const buildCapabilities = ({
         }
       : null,
     proxy: youtubeProxy ? { configured: Boolean(youtubeProxy.configured), available: youtubeProxy.available ?? null, scheme: youtubeProxy.scheme ?? null, host: youtubeProxy.host ?? null, port: youtubeProxy.port ?? null, reasonCode: youtubeProxy.reasonCode ?? null, checkedAt: youtubeProxy.checkedAt ?? null } : null,
-    botCheck: youtubeBotCheck
-      ? {
-          reasonCode: "YOUTUBE_BOT_CHECK",
-          circuitOpen: Boolean(youtubeBotCheck.open),
-          cooldownMs: youtubeBotCheck.cooldownMs ?? null,
-          retryAfterSec: youtubeBotCheck.retryAfterSec ?? 0,
-          retryAt: youtubeBotCheck.retryAt ?? null,
-        }
-      : {
-          reasonCode: "YOUTUBE_BOT_CHECK",
-          circuitOpen: false,
-          cooldownMs: null,
-          retryAfterSec: 0,
-          retryAt: null,
+    egresses: (youtubeBotCheck?.egresses?.length ? youtubeBotCheck.egresses : [{id:"direct",kind:"direct",state:youtubeBotCheck?.open?"limited":"ready",nextAttemptAt:youtubeBotCheck?.nextAttemptAt??youtubeBotCheck?.retryAt??null,proxyConfigured:Boolean(youtubeProxy?.configured)}]).map(e=>({id:e.id,kind:e.kind,state:e.state,nextAttemptAt:e.nextAttemptAt??null,poAvailable:e.poAvailable??youtubePoToken?.available??null,proxyConfigured:Boolean(e.proxyConfigured)})),
+    botCheck: {
+          reasonCode: "YOUTUBE_EGRESS_LIMITED", legacyReasonCode:"YOUTUBE_BOT_CHECK",
+          circuitOpen: Boolean(youtubeBotCheck?.open ?? youtubeBotCheck?.circuitOpen),
+          cooldownMs: youtubeBotCheck?.cooldownMs ?? null,
+          retryAfterSec: youtubeBotCheck?.retryAfterSec ?? 0,
+          retryAt: youtubeBotCheck?.retryAt ?? null,
+          nextAttemptAt: youtubeBotCheck?.nextAttemptAt ?? youtubeBotCheck?.retryAt ?? null,
         },
   },
   limits: {

@@ -187,7 +187,7 @@ describe("techo por pista en searchAndDownload", () => {
     // Techo 300 ms; cada intento de descarga duerme 120 ms × 3
     // extractor args = 360 ms en el primer candidato: al llegar el
     // segundo, el techo ya venció y no se prueba.
-    const calls = stubProcess(120);
+    const calls = stubProcess(350);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "spo-techo-"));
     try {
       const fb = makeFallback(300);
@@ -202,8 +202,8 @@ describe("techo por pista en searchAndDownload", () => {
           return true;
         },
       );
-      // 1 candidato × 3 extractor args; el 2º y 3º nunca se intentan.
-      assert.equal(calls.download, 3);
+      // 1 candidato × cliente default; el 2º y 3º nunca se intentan.
+      assert.equal(calls.download, 1);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -222,7 +222,7 @@ describe("techo por pista en searchAndDownload", () => {
         },
       );
       // 3 candidatos × 3 extractor args = 9 descargas.
-      assert.equal(calls.download, 9);
+      assert.equal(calls.download, 3);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -240,7 +240,7 @@ describe("techo por pista en searchAndDownload", () => {
           return true;
         },
       );
-      assert.equal(calls.download, 9);
+      assert.equal(calls.download, 3);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

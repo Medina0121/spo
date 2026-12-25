@@ -18,22 +18,19 @@ const po = [
 ];
 
 describe("PO GVS mweb primero", () => {
-  it("probe con PO usa mweb solo antes del plugin", () => {
+  it("probe explícito usa cliente default + PO", () => {
     const args = buildProbeArgs("https://www.youtube.com/watch?v=x", {
       poTokenArgs: po,
     });
-    assert.deepEqual(args.slice(-5), [
-      "--extractor-args",
-      PO_TOKEN_PLAYER_CLIENT_ARGS,
+    assert.deepEqual(args.slice(-3), [
       ...po,
       "https://www.youtube.com/watch?v=x",
     ]);
   });
 
-  it("descarga con PO empieza mweb y conserva fallback/SABR", () => {
+  it("descarga empieza cliente default; fallback diferido", () => {
     const attempts = buildDownloadExtractorAttempts({ poAvailable: true });
-    assert.equal(attempts[0], PO_TOKEN_PLAYER_CLIENT_ARGS);
-    assert.ok(attempts.length > 1);
+    assert.deepEqual(attempts, [null]);
     assert.deepEqual(
       buildDownloadExtractorAttempts({ poAvailable: true, sabrPredicted: true }),
       SABR_ALT_EXTRACTOR_ARGS,
@@ -42,10 +39,7 @@ describe("PO GVS mweb primero", () => {
       buildDownloadExtractorAttempts({ poAvailable: true, userHasExtractorArgs: true }),
       [null],
     );
-    assert.notEqual(
-      buildDownloadExtractorAttempts({ poAvailable: false })[0],
-      PO_TOKEN_PLAYER_CLIENT_ARGS,
-    );
+    assert.deepEqual(buildDownloadExtractorAttempts({ poAvailable: false }), [null]);
   });
 
   it("bot-check en probe se propaga, no se traga como sin calidad", async () => {

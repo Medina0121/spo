@@ -162,6 +162,7 @@ const { app, jobStore, runner } = createApp({
   coverTimeoutMs,
   poTokenConfig: repoConfig.youtube?.po_token ?? {},
   youtubeProxyUrl: repoConfig.youtube?.proxy_url ?? "",
+  youtubeEgressConfig: { statePath: repoConfig.youtube?.egress_state_path || `${repoConfig.paths?.log || "logs"}/youtube-egress.json`, cooldownMs: repoConfig.spotify?.bot_check_cooldown_ms, minIntervalMs: repoConfig.youtube?.egress_min_interval_ms, budgetPerHour: repoConfig.youtube?.egress_budget_per_hour },
   youtubeProxyHealthTimeoutMs: repoConfig.youtube?.proxy_health_timeout_ms ?? 750,
   pythonExecutable: repoConfig.spotify?.python_executable ?? null,
   ytDlpExecutable: repoConfig.spotify?.yt_dlp_executable ?? "",

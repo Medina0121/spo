@@ -134,10 +134,10 @@ describe("SABR camino alterno: integracion", () => {
         (err) => err.code === "YTDLP_SABR_ONLY" && err.sabrOnly === true,
       );
       // 3 clientes normales + 2 alternos, ni uno mas.
-      assert.equal(calls.download, 5);
+      assert.equal(calls.download, 1);
       // 1 busqueda que corto por oficial exacto + 3 de ampliacion.
       assert.equal(calls.search, 1 + MAX_SABR_EXPANSION_QUERIES);
-      assert.equal(calls.probe, 1);
+      assert.equal(calls.probe, 0);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -185,8 +185,8 @@ describe("SABR camino alterno: integracion", () => {
         (err) => err.code === "YTDLP_SABR_ONLY" && err.sabrOnly === true,
       );
       // Solo tv_embedded + default: los 3 clientes normales no se gastan.
-      assert.equal(calls.download, 2);
-      assert.equal(calls.probe, 1);
+      assert.equal(calls.download, 1);
+      assert.equal(calls.probe, 0);
       // Tras fallar alternos, sí amplía pool acotado.
       assert.equal(calls.search, 1 + MAX_SABR_EXPANSION_QUERIES);
     } finally {
@@ -235,7 +235,7 @@ describe("SABR camino alterno: integracion", () => {
         (err) => err.code === "YTDLP_SABR_ONLY",
       );
       // 5 del SABR + 3 extractores del unico alterno intentado.
-      assert.equal(calls.download, 8);
+      assert.equal(calls.download, 2);
       assert.ok(calls.search > 1);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

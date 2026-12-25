@@ -139,7 +139,7 @@ function jobSummaryView(job) {
     collection: job.collection ?? null,
     // [#MEJORAS-1] Campos nuevos, junto al `error` de siempre (que
     // S!Play ya lee y no se quita).
-    errorCode: job.errorCode ?? null,
+    errorCode: job.errorCode ?? null, nextAttemptAt: job.nextAttemptAt ?? null, egressId: job.egressId ?? null, attempt: job.attempt ?? 0,
     errorDetail: job.errorDetail ?? null,
   };
 }
@@ -150,7 +150,7 @@ function jobDetailView(job, jobTimeoutMs = DEFAULT_JOB_TIMEOUT_MS) {
   // el conteo de metadata (que conoce el total antes de que empiecen
   // las descargas); `done` son las pistas en estado terminal. En un
   // job que no está corriendo la ETA no tiene sentido: null.
-  const running = job.status === "running";
+  const running = ["running","downloading"].includes(job.status);
   const total = Math.max(
     (job.tracks ?? []).length,
     job.metadataProgress?.count ?? 0,
@@ -169,7 +169,7 @@ function jobDetailView(job, jobTimeoutMs = DEFAULT_JOB_TIMEOUT_MS) {
     summary: job.summary ?? null,
     error: job.error ?? null,
     // [#MEJORAS-1] Causa estructurada + último progreso de metadata.
-    errorCode: job.errorCode ?? null,
+    errorCode: job.errorCode ?? null, nextAttemptAt: job.nextAttemptAt ?? null, egressId: job.egressId ?? null, attempt: job.attempt ?? 0,
     errorDetail: job.errorDetail ?? null,
     metadataProgress: job.metadataProgress ?? null,
     // [#SPLAY-PROGRESO] { name, folder, kind } | null (track suelto).
@@ -354,7 +354,7 @@ export function createJobsRouter({
             j.url === canonical &&
             j.operation?.kind === operation.kind &&
             sameOperationPayload(j) &&
-            (j.status === "queued" || j.status === "running") &&
+            ["queued","running","downloading","waiting_window","egress_limited"].includes(j.status) &&
             (j.ownerPrincipal ?? LOCAL_PRINCIPAL) === principal,
         );
       if (active) {
@@ -619,7 +619,7 @@ export function createJobsRouter({
       summary: job.summary ?? null,
       tracks: job.tracks ?? [],
       error: job.error ?? null,
-      errorCode: job.errorCode ?? null,
+      errorCode: job.errorCode ?? null, nextAttemptAt: job.nextAttemptAt ?? null, egressId: job.egressId ?? null, attempt: job.attempt ?? 0,
       errorDetail: job.errorDetail ?? null,
       metadataProgress: job.metadataProgress ?? null,
       collection: job.collection ?? null,

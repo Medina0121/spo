@@ -262,12 +262,12 @@ export const executeOperation = async ({
   const finish = (exitCode) => {
     const result = summarizeOperation(tracks);
     const botTracks = tracks.filter(
-      (t) => t.reasonCode === "YOUTUBE_BOT_CHECK",
+      (t) => ["YOUTUBE_BOT_CHECK","YOUTUBE_EGRESS_LIMITED"].includes(t.reasonCode),
     );
     const youtubeBotCheck =
       botTracks.length > 0
         ? {
-            reasonCode: "YOUTUBE_BOT_CHECK",
+            reasonCode: "YOUTUBE_EGRESS_LIMITED", legacyReasonCode:"YOUTUBE_BOT_CHECK", nextAttemptAt: botTracks[0]?.nextAttemptAt ?? null, egressId: botTracks[0]?.egressId ?? null,
             tracks: botTracks.length,
             retryAfterSec: Math.max(
               0,

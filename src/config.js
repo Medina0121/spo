@@ -141,6 +141,9 @@ const DEFAULTS = {
     // Vacío = directo. Loopback con puerto obligatorio.
     proxy_url: "",
     proxy_health_timeout_ms: 750,
+    egress_min_interval_ms: 20000,
+    egress_budget_per_hour: 60,
+    egress_state_path: "",
     po_token: {
       provider: "auto",
       url: "http://127.0.0.1:4416",

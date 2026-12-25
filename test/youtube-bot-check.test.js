@@ -149,8 +149,8 @@ describe("YtDlpFallback bot-check", () => {
       await assert.rejects(
         fb.searchAndDownload("Fidel Rueda - Aunque Te Duela", dir, meta),
         (err) =>
-          err.code === YOUTUBE_BOT_CHECK &&
-          err.reasonCode === YOUTUBE_BOT_CHECK &&
+          err.code === "YOUTUBE_EGRESS_LIMITED" &&
+          err.reasonCode === "YOUTUBE_EGRESS_LIMITED" &&
           err.retryAfterSec > 0,
       );
       assert.equal(calls, 2); // Music + 1 ytsearch; el segundo bot-check abre circuito
@@ -159,7 +159,7 @@ describe("YtDlpFallback bot-check", () => {
           ...meta,
           title: "Otra",
         }),
-        (err) => err.code === YOUTUBE_BOT_CHECK && err.circuitBlocked,
+        (err) => err.code === "YOUTUBE_EGRESS_LIMITED",
       );
       assert.equal(calls, 2);
       assert.equal(fb.botCheckReport().source, "ytsearch");
@@ -249,12 +249,12 @@ describe("YtDlpFallback bot-check", () => {
       });
       await assert.rejects(
         fb.searchAndDownload("Fidel Rueda - Aunque Te Duela", dir, meta),
-        (err) => err.code === YOUTUBE_BOT_CHECK,
+        (err) => err.code === "YOUTUBE_EGRESS_LIMITED",
       );
-      assert.deepEqual(calls, { search: 1, probe: 1, download: 1 });
+      assert.deepEqual(calls, { search: 1, probe: 0, download: 1 });
       await assert.rejects(
         fb.download("https://www.youtube.com/watch?v=WC-BhOknFEQ", dir),
-        (err) => err.code === YOUTUBE_BOT_CHECK && err.circuitBlocked,
+        (err) => err.code === "YOUTUBE_EGRESS_LIMITED",
       );
       assert.equal(calls.download, 1);
     } finally {
@@ -366,7 +366,7 @@ describe("operación y reporte con bot-check", () => {
       assert.equal(failed.status, "failed");
       assert.equal(failed.reasonCode, YOUTUBE_BOT_CHECK);
       assert.equal(failed.retryAfterSec, 1800);
-      assert.equal(result.operation.reasonCode, YOUTUBE_BOT_CHECK);
+      assert.equal(result.operation.reasonCode, "YOUTUBE_EGRESS_LIMITED");
       assert.equal(result.operation.youtubeBotCheck.tracks, 1);
       assert.equal(result.summary.youtubeBotCheck.retryAfterSec, 1800);
       const ok = result.tracks.find((t) => t.title === "Uno");
@@ -539,7 +539,7 @@ describe("ffmpeg/ffprobe y capabilities", () => {
       assert.equal(res.status, 200);
       assert.equal(body.tools.ffmpegAvailable, true);
       assert.equal(body.tools.ffprobeAvailable, false);
-      assert.equal(body.youtube.botCheck.reasonCode, YOUTUBE_BOT_CHECK);
+      assert.equal(body.youtube.botCheck.reasonCode, "YOUTUBE_EGRESS_LIMITED"); assert.ok(body.youtube.egresses.length>=1);
     } finally {
       await new Promise((resolve) => {
         server.closeAllConnections?.();

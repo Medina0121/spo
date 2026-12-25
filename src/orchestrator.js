@@ -840,87 +840,14 @@ async function urlFallbackPhase(
     timeoutMs: 20 * 60_000,
     task: async (entry, signal) => {
         const { url } = typeof entry === "string" ? { url: entry } : entry;
-        // [#FASE2-A3] Scoring previo: antes se descargaba la URL a
-        // ciegas. Ahora se sondea (yt-dlp --dump-json) y el candidato
-        // se puntúa contra TODAS las pistas de la playlist —
-        // allFailedUrls son solo strings sin asociación a track —; si
-        // no coincide con ninguna, se rechaza sin descargar (reason
-        // "no-match": va a stillFailedUrls y a auto-blacklist con TTL
-        // 30 días, como cualquier fallo de esta fase). Si el sondeo
-        // falla (red/yt-dlp), fail-open: se descarga como antes.
-        let probed = null;
+        // Fase 0: sin probe previo en ruta normal. La URL ya viene
+        // asociada por spotdl; descargar directo y verificar archivo.
         try {
-          probed = await fallback.probeUrl(url, signal);
-        } catch (err) {
-          // Bot-check en probe NO es fail-open: descargar sería
-          // pegarle otra vez al muro. Queda para reintentar luego,
-          // sin blacklist (la URL no es irreparable).
-          if (isYoutubeBotCheckFailure(err)) {
-            return {
-              url,
-              ok: false,
-              error: err.message,
-              reason: null,
-              reasonCode: YOUTUBE_BOT_CHECK,
-              retryAfterSec: err.retryAfterSec ?? null,
-            };
-          }
-          logger.debug(
-            `  ℹ️ No se pudo sondear ${url} (${err.message}); se descarga como antes`,
-          );
-        }
-        // [#MEJORAS-26/#SABR-ALTERNO] SABR predicho en probe NO se
-        // descarta: SABR depende de cliente/red y el rescate con
-        // tv_embedded/default está probado (PR #16). Se intenta
-        // solo con clientes alternos; reputación registra el
-        // resultado real (éxito si rescata, SABR si también fallan).
-        if (probed) {
-          const matchesAny = allTracks.some((t) => {
-            const meta = {
-              artist: t.artist,
-              artists: t.artists,
-              title: t.name,
-              duration: t.duration,
-            };
-            const s = scoreCandidate(probed, meta);
-            return candidateRejectionReason(probed, meta, s) === null;
-          });
-          if (!matchesAny) {
-            return {
-              url,
-              ok: false,
-              error: `URL rechazada por scoring previo: "${probed.title}" no coincide con ninguna pista de la playlist`,
-              reason: "no-match",
-            };
-          }
-        }
-        try {
-          const result = await fallback.download(url, destination, signal, {
-            sabrPredicted: probed?.sabrOnly === true,
-          });
-          if (probed) {
-            const kbps = result?.verification?.bitrateKbps;
-            fallback.recordSourceOutcome?.(probed, "success", {
-              poorQuality: typeof kbps === "number" && kbps < 128,
-            });
-          }
-          return { url, ok: true, file: result.file };
+          const result = await fallback.download(url, destination, signal, {});
+          return { url, ok: true, file: result.file, egressId: result.egressId ?? null };
         } catch (err) {
           const botCheck = isYoutubeBotCheckFailure(err);
-          const reason = botCheck
-            ? null
-            : classifyYtDlpFailure(err.tail || err.message || "");
-          // [#MEJORAS-26] recordSourceFailure clasifica: bot-check,
-          // rate-limit y abort no castigan al canal.
-          if (probed) fallback.recordSourceFailure?.(probed, err);
-          return {
-            url,
-            ok: false,
-            error: err.message,
-            reason,
-            reasonCode: botCheck ? YOUTUBE_BOT_CHECK : null,
-            retryAfterSec: err.retryAfterSec ?? null,
-          };
+          return { url, ok:false, error:err.message, reason:botCheck?null:classifyYtDlpFailure(err.tail||err.message||""), reasonCode:botCheck?"YOUTUBE_EGRESS_LIMITED":null, legacyReasonCode:botCheck?YOUTUBE_BOT_CHECK:null, retryAfterSec:err.retryAfterSec??null, nextAttemptAt:err.nextAttemptAt??err.retryAt??null, egressId:err.egressId??null };
         }
     },
   });
@@ -1116,7 +1043,7 @@ async function searchFallbackPhase(
           track,
           error: err.message,
           reasonCode: isYoutubeBotCheckFailure(err)
-            ? YOUTUBE_BOT_CHECK
+            ? "YOUTUBE_EGRESS_LIMITED"
             : (err?.reasonCode ?? err?.code ?? null),
           retryAfterSec: err?.retryAfterSec ?? null,
         };
@@ -1207,7 +1134,7 @@ async function searchFallbackPhase(
         r.status === "rejected" ? trackTimeoutReason(reason, name) : reason;
       const reasonCode =
         r.value?.reasonCode ??
-        (isYoutubeBotCheckFailure(r.reason) ? YOUTUBE_BOT_CHECK : null);
+        (isYoutubeBotCheckFailure(r.reason) ? "YOUTUBE_EGRESS_LIMITED" : null);
       const retryAfterSec =
         r.value?.retryAfterSec ?? r.reason?.retryAfterSec ?? null;
       notFoundReasons.set(name, displayReason || "sin match aceptable");
@@ -2818,7 +2745,7 @@ function finalize(ctx, outcome) {
   const youtubeBotCheck =
     botCheckTracks.length > 0 || botCheckStatus?.open
       ? {
-          reasonCode: YOUTUBE_BOT_CHECK,
+          reasonCode: "YOUTUBE_EGRESS_LIMITED", legacyReasonCode: YOUTUBE_BOT_CHECK,
           tracks: botCheckTracks.length,
           retryAfterSec:
             botCheckStatus?.retryAfterSec ??
@@ -2830,7 +2757,7 @@ function finalize(ctx, outcome) {
                     ?.retryAfterSec ?? 0,
               ),
             ),
-          retryAt: botCheckStatus?.retryAt ?? null,
+          retryAt: botCheckStatus?.retryAt ?? null, nextAttemptAt: botCheckStatus?.nextAttemptAt ?? botCheckStatus?.retryAt ?? null, egresses: botCheckStatus?.egresses ?? [],
           circuitOpen: Boolean(botCheckStatus?.open),
           cooldownMs: botCheckStatus?.cooldownMs ?? null,
           message: botCheckMessage({
@@ -2985,7 +2912,7 @@ function finalize(ctx, outcome) {
     : exitCode === 2
       ? "PLAYLIST_EMPTY"
       : youtubeBotCheck && totalFail > 0
-        ? YOUTUBE_BOT_CHECK
+        ? "YOUTUBE_EGRESS_LIMITED"
         : null;
   const errorDetail = metadataFailedEverywhere
     ? (metadataError?.detail ?? "No se pudo leer la metadata de ninguna entrada.")

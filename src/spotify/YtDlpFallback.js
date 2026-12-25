@@ -22,6 +22,8 @@ import {
 import { FFPROBE_UNAVAILABLE } from "../utils/mediaTools.js";
 import { getSharedYoutubePoTokenProvider } from "../utils/youtubePoToken.js";
 import { assertYoutubeProxyAvailable, youtubeProxyArgs } from "../utils/youtubeProxy.js";
+import { createYoutubeEgressManager, sharedYoutubeEgressManager, YOUTUBE_EGRESS_LIMITED } from "../utils/youtubeEgress.js";
+export { YOUTUBE_EGRESS_LIMITED };
 
 export { YOUTUBE_BOT_CHECK };
 
@@ -345,15 +347,15 @@ const EXTRACTOR_ARGS_SEQUENCE = [
 // de IP/sesión y cambiar de cliente sería seguir pegándole.
 export const PO_TOKEN_PLAYER_CLIENT_ARGS = "youtube:player_client=mweb";
 export const buildDownloadExtractorAttempts = ({
-  poAvailable = false,
   userHasExtractorArgs = false,
   sabrPredicted = false,
 } = {}) => {
   if (userHasExtractorArgs) return [null];
   if (sabrPredicted) return [...SABR_ALT_EXTRACTOR_ARGS];
-  return poAvailable
-    ? [PO_TOKEN_PLAYER_CLIENT_ARGS, ...EXTRACTOR_ARGS_SEQUENCE]
-    : [...EXTRACTOR_ARGS_SEQUENCE];
+  // Fase 0: cliente default de yt-dlp primero (null = sin fijar
+  // player_client). mweb+PO queda como fallback DIFERIDO a otra
+  // ventana, no como ráfaga de clientes en el mismo intento.
+  return [null];
 };
 
 // [#SABR-ALTERNO] Clientes SOLO para videos que ya chocaron SABR, uno
@@ -1341,9 +1343,7 @@ export const buildProbeArgs = (
     "--no-warnings",
   ];
   if (cookiesPath) args.push("--cookies", cookiesPath);
-  const clientArgs =
-    extractorArgs ??
-    (poTokenArgs.length > 0 ? PO_TOKEN_PLAYER_CLIENT_ARGS : null);
+  const clientArgs = extractorArgs ?? null;
   if (clientArgs) args.push("--extractor-args", clientArgs);
   args.push(...youtubeProxyArgs(proxyUrl));
   args.push(...poTokenArgs);
@@ -1973,6 +1973,8 @@ export default class YtDlpFallback {
   #poTokenProvider;
   #poTokenStatus = null;
   #poTokenLoggedStateKey = null;
+  #egressManager;
+  #activeEgress = null;
   #reputationStats = {
     recordedSuccess: 0,
     recordedFailure: 0,
@@ -1991,6 +1993,7 @@ export default class YtDlpFallback {
     reputation = null,
     botCheckCircuit = sharedYoutubeBotCheckCircuit,
     poTokenProvider = null,
+    egressManager = null,
   }) {
     this.#config = config;
     this.#logger = logger;
@@ -2013,13 +2016,43 @@ export default class YtDlpFallback {
       pythonExecutable,
       config.get("spotify.yt_dlp_executable", ""),
     );
+    this.#egressManager = egressManager ?? ((botCheckCircuit || poTokenProvider) ? createYoutubeEgressManager() : sharedYoutubeEgressManager);
+    this.#configureEgress();
+  }
+  #configureEgress() {
+    const logDir = this.#config.get("paths.log", "");
+    this.#egressManager.configure?.({
+      proxyUrl: this.#proxyUrl(),
+      statePath: this.#config.get("youtube.egress_state_path", "") || (logDir ? `${String(logDir).replace(/\/$/,"")}/youtube-egress.json` : ""),
+      cooldownMs: this.#config.get("spotify.bot_check_cooldown_ms", 30*60_000),
+      minIntervalMs: this.#config.get("youtube.egress_min_interval_ms", 0),
+      budgetPerHour: this.#config.get("youtube.egress_budget_per_hour", 60),
+    });
+  }
+  #proxyUrl() { return this.#activeEgress?.proxyUrl ?? this.#config.get("youtube.proxy_url", ""); }
+  async #acquireEgress(signal = null) {
+    this.#configureEgress();
+    // Reusar la identidad de esta pista si sigue lista; si se limitó,
+    // acquire elige la otra salida o lanza waiting_window tipado.
+    const current = this.#activeEgress && this.#egressManager.list().find(e=>e.id===this.#activeEgress.id);
+    if (current?.state === "ready") return this.#activeEgress;
+    for (let i=0;i<2;i++) {
+      const egress = this.#egressManager.acquire();
+      if (egress.proxyUrl) {
+        try { await assertYoutubeProxyAvailable(egress.proxyUrl, { timeoutMs: this.#config.get("youtube.proxy_health_timeout_ms",750) }); }
+        catch (err) { this.#egressManager.recordLimited(egress.id); if (i===0) continue; throw err; }
+      }
+      this.#activeEgress = egress;
+      if (egress.waitMs > 0) await sleepWithSignal(egress.waitMs, signal);
+      return egress;
+    }
   }
 
   async poTokenStatus(opts = {}) {
     return this.#refreshPoToken("capabilities", { assertCircuit: false, ...opts });
   }
 
-  async #refreshPoToken(source, { assertCircuit = true } = {}) {
+  async #refreshPoToken(source, { assertCircuit = true, signal = null } = {}) {
     try {
       this.#poTokenProvider.configure?.(
         this.#config.get("youtube.po_token", {}),
@@ -2029,7 +2062,8 @@ export default class YtDlpFallback {
     } catch {
       // Sin Python no hay yt-dlp; el error real saldrá al invocarlo.
     }
-    await assertYoutubeProxyAvailable(this.#config.get("youtube.proxy_url", ""), { timeoutMs: this.#config.get("youtube.proxy_health_timeout_ms", 750) });
+    if (assertCircuit) await this.#acquireEgress(signal); else this.#configureEgress();
+    if (this.#activeEgress?.proxyUrl) await assertYoutubeProxyAvailable(this.#activeEgress.proxyUrl, { timeoutMs: this.#config.get("youtube.proxy_health_timeout_ms", 750) });
     const status = await this.#poTokenProvider.status();
     this.#poTokenStatus = status;
     if (status.stateKey !== this.#poTokenLoggedStateKey) {
@@ -2044,25 +2078,26 @@ export default class YtDlpFallback {
         );
       }
     }
-    if (assertCircuit) this.#botCheckCircuit.assertClosed(source, status);
-    return status;
+    return { ...status, egressId: this.#activeEgress?.id ?? null, egresses: this.#egressManager.list({ poAvailable: status.available }) };
   }
 
   // Estado del circuito para reporte/capabilities: sin secretos,
   // solo código, TTL y cuándo reintentar.
   botCheckStatus() {
-    return this.#botCheckCircuit.status();
+    this.#configureEgress();
+    return this.#egressManager.status({ poAvailable: this.#poTokenStatus?.available ?? null });
   }
+  egressStatus() { return this.botCheckStatus(); }
 
   // Con proxy local (WARP) la IP de salida es compartida y ya
   // marcada: pistas YouTube de una en una. Así una pista probada
   // se descarga antes de que el probe de otra abra el circuito.
   youtubeConcurrency() {
-    return this.#config.get("youtube.proxy_url", "") ? 1 : 2;
+    return 1;
   }
 
   botCheckReport() {
-    const status = this.#botCheckCircuit.status();
+    const status = this.botCheckStatus();
     return status.triggers > 0 || status.open ? status : null;
   }
 
@@ -2071,23 +2106,26 @@ export default class YtDlpFallback {
   // apertura se avisa en log; las pistas bloqueadas después ya
   // traen el mensaje humano en su reason.
   #openBotCheck(source, err = null) {
-    const wasOpen = this.#botCheckCircuit.isOpen();
-    const typed = this.#botCheckCircuit.open(
-      source,
-      this.#poTokenStatus?.stateKey ?? null,
-    );
+    const egressId = this.#activeEgress?.id ?? "direct";
+    const limited = this.#egressManager.recordLimited(egressId, source);
+    const status = this.botCheckStatus();
+    const typed = new AppError("YouTube está limitando esta salida; spo esperará la siguiente ventana sin seguir pegándole.", YOUTUBE_EGRESS_LIMITED);
+    typed.reasonCode = YOUTUBE_EGRESS_LIMITED; typed.legacyReasonCode = YOUTUBE_BOT_CHECK; typed.botCheck = true;
+    typed.egressId = egressId; typed.egresses = status.egresses; typed.circuitOpen = status.open;
+    typed.nextAttemptAt = status.nextAttemptAt; typed.retryAt = status.retryAt; typed.retryAfterSec = status.retryAfterSec;
+    const wasOpen = !status.open;
     if (err?.tail) typed.tail = err.tail;
     if (err?.stderr) typed.stderr = err.stderr;
     if (!wasOpen) {
       this.#logger.warn(
-        `  ⛔ YouTube bot-check (${source}): circuito abierto ${Math.ceil(typed.retryAfterSec / 60)} min. No se repiten búsquedas, probe, clientes alternos ni pool ampliado; reintenta las faltantes después.`,
+        `  ⛔ YouTube bot-check (${source}): salida ${egressId} limitada${typed.nextAttemptAt ? `; próximo intento ${typed.nextAttemptAt}` : "; otra salida sigue disponible"}.`,
       );
     }
     return typed;
   }
 
-  async #assertBotCheckClosed(source) {
-    return this.#refreshPoToken(source);
+  async #assertBotCheckClosed(source, signal = null) {
+    return this.#refreshPoToken(source, { signal });
   }
 
   // [#MEJORAS-26] Registro público para fases que descargan por URL
@@ -2493,7 +2531,7 @@ export default class YtDlpFallback {
     );
     const hasAria2 = usesAria2 ? this.#hasAria2() : true;
 
-    const proxyUrl = this.#config.get("youtube.proxy_url", "");
+    const proxyUrl = this.#proxyUrl();
     const filteredTokens = [];
     let browserCookiesDetected = false;
 
@@ -2575,7 +2613,7 @@ export default class YtDlpFallback {
     const startMs = Date.now() - 1000;
     const args = this.#buildArgs(input, destination, meta, extractorArgs, poTokenArgs);
     this.#logger.info(
-      `  ↻ yt-dlp intento ${attempt}: cliente ${extractorArgs || "(args del usuario)"}${poTokenArgs.length > 0 ? " + PO GVS (plugin local)" : ""}`,
+      `  ↻ yt-dlp intento ${attempt}: cliente ${extractorArgs || "default"} · salida ${this.#activeEgress?.id ?? "direct"}${poTokenArgs.length > 0 ? " · PO por la misma salida (proxy explícito si aplica)" : ""}`,
     );
 
     const proc = this.#ytDlpProcess(args, { cwd: destination });
@@ -2584,6 +2622,7 @@ export default class YtDlpFallback {
     let lastDest = null;
     let sawDownloadActivity = false;
     let sawEmptyQuery = false;
+    let poTokenGenerated = false;
     const RE_DEST =
       /\[(?:ExtractAudio|download|Merger)\]\s+Destination:\s+(.+?)\s*$/;
     const RE_DOWNLOADING_ITEM = /\[download\] Downloading item \d+ of \d+/i;
@@ -2600,6 +2639,7 @@ export default class YtDlpFallback {
       }
       if (RE_DOWNLOADING_ITEM.test(line)) sawDownloadActivity = true;
       if (RE_EMPTY_PLAYLIST.test(line)) sawEmptyQuery = true;
+      if (/Generating a .*PO Token/i.test(line)) poTokenGenerated = true;
       this.#logger.debug(`[yt-dlp] ${line}`);
     });
 
@@ -2607,7 +2647,10 @@ export default class YtDlpFallback {
     const timeoutMs = this.#config.get("spotify.ytdlp_timeout_ms", 5 * 60_000);
     // [#FIX-ABORT] La señal viene de DownloadQueue: si el timeout de
     // la tarea gana, el hijo muere en vez de seguir en background.
-    const result = await proc.run({ timeoutMs, signal });
+    let result;
+    try { result = await proc.run({ timeoutMs, signal }); }
+    catch (err) { err.poTokenGenerated = poTokenGenerated; err.egressId = this.#activeEgress?.id ?? null; throw err; }
+    this.#logger.info(`  🔐 PO token generado en esta salida: ${poTokenGenerated ? "sí" : "no confirmado"} · salida ${this.#activeEgress?.id ?? "direct"}.`);
 
     // [#FIX-RACE] Resolución robusta del path de salida:
     //   1) Si RE_DEST capturó un path, intentar resolverlo tal cual
@@ -2726,13 +2769,15 @@ export default class YtDlpFallback {
         duration: verification.duration ?? null,
       },
       ...result,
+      egressId: this.#activeEgress?.id ?? null,
+      poTokenGenerated,
     };
   }
 
   async #run(input, destination, label, meta = {}, signal = null, { sabrPredicted = false } = {}) {
     // Circuito abierto: ni un intento más contra YouTube en este
     // proceso/corrida, tampoco con clientes alternos.
-    const poTokenStatus = await this.#assertBotCheckClosed("download");
+    const poTokenStatus = await this.#assertBotCheckClosed("download", signal);
     this.#logger.info(`  ↻ Fallback yt-dlp (${label}): ${input}`);
 
     const cfg = this.#config.get("spotify");
@@ -2751,7 +2796,7 @@ export default class YtDlpFallback {
       userHasExtractorArgs,
       sabrPredicted,
     });
-    let sabrAltAdded = sabrPredicted && !userHasExtractorArgs;
+    let sabrAltAdded = true; // fallback de cliente diferido a otra ventana
     if (sabrPredicted && !userHasExtractorArgs) {
       this.#logger.warn(
         `  🛟 SABR predicho en probe: probando solo clientes alternos acotados (${SABR_ALT_EXTRACTOR_ARGS.join(" | ")}) para este video.`,
@@ -2764,7 +2809,7 @@ export default class YtDlpFallback {
     let abortedByRateLimit = false;
     for (let i = 0; i < attempts.length; i++) {
       try {
-        return await this.#runOnce(
+        const downloaded = await this.#runOnce(
           input,
           destination,
           label,
@@ -2774,6 +2819,8 @@ export default class YtDlpFallback {
           signal,
           poTokenStatus.extractorArgs,
         );
+        this.#egressManager.recordSuccess(this.#activeEgress?.id);
+        return downloaded;
       } catch (err) {
         errors.push({ extractorArgs: attempts[i], error: err });
         // Bot-check manda sobre SABR/rate-limit: abrir circuito y
@@ -2791,20 +2838,6 @@ export default class YtDlpFallback {
         if (err.code === "PROCESS_TIMEOUT") {
           this.#logger.warn(
             `  ⏱ yt-dlp attempt ${i + 1}/${attempts.length} excedió el timeout configurado`,
-          );
-        }
-        // [#SABR-ALTERNO] Choco SABR: agregar UNA vez los clientes
-        // alternos acotados (tv_embedded solo, default solo). No es
-        // reintentar el mismo metodo: es otro cliente, sin cuenta.
-        if (
-          !userHasExtractorArgs &&
-          !sabrAltAdded &&
-          isSabrOnlyError(err.tail || err.stderr || err.message || "")
-        ) {
-          sabrAltAdded = true;
-          attempts.push(...SABR_ALT_EXTRACTOR_ARGS);
-          this.#logger.warn(
-            `  🛟 SABR detectado: probando clientes alternos acotados (${SABR_ALT_EXTRACTOR_ARGS.join(" | ")}) para este video.`,
           );
         }
         if (err.noRetryExtractors) {
@@ -2957,7 +2990,7 @@ export default class YtDlpFallback {
     // abierto. Así una búsqueda Music bot-check no se repite como
     // ytsearch ni al revés en la misma corrida/proceso.
     const poTokenStatus = await this.#assertBotCheckClosed(
-      source === "ytmusic" ? "ytmusic-search" : "ytsearch",
+      source === "ytmusic" ? "ytmusic-search" : "ytsearch", signal,
     );
     this.#logger.info(
       `  ↪ Ruta ${source === "ytmusic" ? "YouTube Music (yt-dlp)" : "ytsearch (yt-dlp)"}; PO token ${poTokenStatus.available ? `activo provider ${poTokenStatus.providerVersion ?? "?"} / plugin ${poTokenStatus.pluginVersion ?? "?"}` : `inactivo (${poTokenStatus.reasonCode})`}.`,
@@ -2967,7 +3000,7 @@ export default class YtDlpFallback {
       forceIpv4: this.#config.get("spotify.force_ipv4", true),
       source,
       poTokenArgs: poTokenStatus.extractorArgs,
-      proxyUrl: this.#config.get("youtube.proxy_url", ""),
+      proxyUrl: this.#proxyUrl(),
     });
 
     let stdout;
@@ -3207,7 +3240,7 @@ export default class YtDlpFallback {
       if (best && !unexpectedFeatArtists(best.candidate, effectiveMeta).length && (bestIsTopic || bestExactOfficial || isSufficientSearchCandidate(best, effectiveMeta))) {
         skipSearchLoop = true;
         earlyStopped = true;
-        this.#logger.info(`  💾 Candidato conocido en caché (${best.candidate.title} — ${best.candidate.uploader || "?"}); se salta YouTube Music y se va a probe/descarga.`);
+        this.#logger.info(`  💾 Candidato conocido en caché (${best.candidate.title} — ${best.candidate.uploader || "?"}); se salta YouTube Music y se va a descarga directa.`);
       } else {
         this.#logger.info(`  💾 ${pooled.size} candidato(s) conocidos en caché precargados antes de buscar.`);
       }
@@ -3317,7 +3350,7 @@ export default class YtDlpFallback {
         earlyStopped = true;
         nextQueryIndex++;
         this.#logger.info(
-          `     ✔ Candidato suficiente (${best.candidate.title} — ${best.candidate.uploader || "?"}, score ${best.score.toFixed(0)}, duración exacta): no se gastan más queries; a probe/descarga.`,
+          `     ✔ Candidato suficiente (${best.candidate.title} — ${best.candidate.uploader || "?"}, score ${best.score.toFixed(0)}, duración exacta): no se gastan más queries; a descarga directa.`,
         );
         return;
       }
@@ -3345,79 +3378,9 @@ export default class YtDlpFallback {
     // mejores candidatos de version correcta y re-puntuar con la
     // calidad real antes de descargar. Fallo de probe = orden
     // actual, nunca rompe la descarga.
-    let probeOutcome = await probeTopCandidates(
-      finalScored,
-      effectiveMeta,
-      async (candidate) => {
-        const cacheKey = `probe::${candidate.id}`;
-        const hit = this.#diskCache?.get(cacheKey);
-        if (hit) return hit;
-        const probe = await this.probeUrl(
-          `https://www.youtube.com/watch?v=${candidate.id}`,
-          signal,
-          25_000,
-        ).catch((err) => {
-          if (isYoutubeBotCheckFailure(err)) throw err;
-          return null;
-        });
-        if (probe && (probe.abr || probe.album || probe.description))
-          this.#diskCache?.set(cacheKey, probe);
-        return probe;
-      },
-      {
-        onProbe: ({ candidate, score }, probe) => {
-          const quality = probe
-            ? formatCandidateQuality(probe)
-            : null;
-          this.#logger.info(
-            `     🔬 Probe "${candidate.title}": ${probe?.sabrOnly ? "SABR sin formatos de audio (marcado, no bloquea)" : quality || "sin calidad medida (probe falló o sin formatos de audio)"} (score plano ${score.toFixed(0)})`,
-          );
-        },
-        concurrency: this.youtubeConcurrency(),
-      },
-    );
-    if (!probeOutcome.skipped) {
-      finalScored = probeOutcome.scored;
-      const top = finalScored[0];
-      if (top)
-        this.#logger.info(
-          `     🔬 Tras probe, mejor: "${top.candidate.title}" (score ${top.score.toFixed(0)}${formatCandidateQuality(top.candidate) ? `, ${formatCandidateQuality(top.candidate)}` : ""})`,
-        );
-    }
-    // Puerta de calidad del early-stop: si el suficiente probó
-    // pobre y no es Topic/oficial exacto, reanudar queries restantes
-    // buscando mejor fuente antes de conformarse.
-    if (earlyStopped && nextQueryIndex < queries.length) {
-      const top = finalScored[0];
-      const topIsTopic = top && uploaderAuthority(top.candidate, effectiveMeta) === 2 && TOPIC_RE.test(top.candidate.uploader || "");
-      const abr = top?.candidate?.abr;
-      if (top && !topIsTopic && typeof abr === "number" && abr < 112) {
-        this.#logger.info(`     … calidad probada baja (${abr} kbps): se reanuda la búsqueda del Topic/oficial.`);
-        earlyStopped = false;
-        await runSearchQueries();
-        finalScored = this.#annotate(
-          [...pooled.values()].map((c) => ({ candidate: c, score: this.#scoreCandidate(c, effectiveMeta) })),
-          effectiveMeta,
-        );
-        probeOutcome = await probeTopCandidates(
-          finalScored,
-          effectiveMeta,
-          async (candidate) => {
-            const cacheKey = `probe::${candidate.id}`;
-            const hit = this.#diskCache?.get(cacheKey);
-            if (hit) return hit;
-            const probe = await this.probeUrl(`https://www.youtube.com/watch?v=${candidate.id}`, signal, 25_000).catch((err) => {
-              if (isYoutubeBotCheckFailure(err)) throw err;
-              return null;
-            });
-            if (probe && (probe.abr || probe.album || probe.description)) this.#diskCache?.set(cacheKey, probe);
-            return probe;
-          },
-          { concurrency: this.youtubeConcurrency() },
-        );
-        if (!probeOutcome.skipped) finalScored = probeOutcome.scored;
-      }
-    }
+    // Fase 0: sin probe previo. El candidato suficiente se descarga
+    // directo; ffprobe verifica el archivo ya bajado, sin gastar
+    // otra extracción contra YouTube antes de descargar.
     throwIfCeilingExceeded();
     let cacheInvalidated = false;
     const outcome = await downloadWithCandidateFallback(
@@ -3637,16 +3600,16 @@ export default class YtDlpFallback {
   // metadata mínima para puntuarla antes de bajarla (la usa
   // urlFallbackPhase en el orchestrator). null si no se pudo leer.
   async probeUrl(youtubeUrl, signal = null, timeoutMs = 60_000) {
-    const poTokenStatus = await this.#assertBotCheckClosed("probe");
+    const poTokenStatus = await this.#assertBotCheckClosed("probe", signal);
     const cookies = this.#getCookiesPath();
     const args = buildProbeArgs(youtubeUrl, {
       cookiesPath: cookies,
       forceIpv4: this.#config.get("spotify.force_ipv4", true),
       poTokenArgs: poTokenStatus.extractorArgs,
-      proxyUrl: this.#config.get("youtube.proxy_url", ""),
+      proxyUrl: this.#proxyUrl(),
     });
     this.#logger.info(
-      `  🔬 Probe yt-dlp: cliente ${poTokenStatus.available ? "mweb + PO GVS (plugin local)" : "default sin PO"}.`,
+      `  🔬 Probe yt-dlp explícito: cliente default, salida ${this.#activeEgress?.id ?? "direct"}.`,
     );
     // [#FIX-IPV4] Process.run estatico no existe (la API es de
     // instancia): probeUrl lanzaba TypeError siempre y el scoring
