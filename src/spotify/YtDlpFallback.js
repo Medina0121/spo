@@ -333,6 +333,28 @@ const EXTRACTOR_ARGS_SEQUENCE = [
   "youtube:player_client=web,ios,mweb",
 ];
 
+// [#PO-MWEB] La guía vigente de yt-dlp recomienda el plugin PO para
+// el cliente mweb y tokens GVS (Google Video Server); mweb no pide
+// token Player. Mezclar mweb detrás de web_safari/ios/tv hacía que
+// otro cliente chocara bot-check antes de usar la ruta PO, y el
+// probe sin player_client usaba defaults sin esa ruta. Con PO
+// activo, probe y primer intento de descarga van mweb solo; si
+// falla por SABR/formato se sigue la secuencia anterior y los
+// alternos SABR. Si mweb da bot-check, manda el circuito: es muro
+// de IP/sesión y cambiar de cliente sería seguir pegándole.
+export const PO_TOKEN_PLAYER_CLIENT_ARGS = "youtube:player_client=mweb";
+export const buildDownloadExtractorAttempts = ({
+  poAvailable = false,
+  userHasExtractorArgs = false,
+  sabrPredicted = false,
+} = {}) => {
+  if (userHasExtractorArgs) return [null];
+  if (sabrPredicted) return [...SABR_ALT_EXTRACTOR_ARGS];
+  return poAvailable
+    ? [PO_TOKEN_PLAYER_CLIENT_ARGS, ...EXTRACTOR_ARGS_SEQUENCE]
+    : [...EXTRACTOR_ARGS_SEQUENCE];
+};
+
 // [#SABR-ALTERNO] Clientes SOLO para videos que ya chocaron SABR, uno
 // por intento y acotados. Verificado en vivo 2026-12-13 con yt-dlp
 // 2026.12.12 sobre 8P9Hc85CpMU y WC-BhOknFEQ (SABR en Termux): desde
@@ -1290,7 +1312,7 @@ export const buildSearchArgs = (
 
 export const buildProbeArgs = (
   youtubeUrl,
-  { cookiesPath = null, forceIpv4 = true, poTokenArgs = [] } = {},
+  { cookiesPath = null, forceIpv4 = true, poTokenArgs = [], extractorArgs = null } = {},
 ) => {
   const args = [
     ...ipv4Args(forceIpv4),
@@ -1300,6 +1322,10 @@ export const buildProbeArgs = (
     "--no-warnings",
   ];
   if (cookiesPath) args.push("--cookies", cookiesPath);
+  const clientArgs =
+    extractorArgs ??
+    (poTokenArgs.length > 0 ? PO_TOKEN_PLAYER_CLIENT_ARGS : null);
+  if (clientArgs) args.push("--extractor-args", clientArgs);
   args.push(...poTokenArgs);
   args.push(youtubeUrl);
   return args;
@@ -1409,6 +1435,42 @@ export const mergeProbeIntoCandidate = (candidate, probe) => {
   };
 };
 
+// [#TOPIC-EXACTO] Caso Las Manos Quietas (2026-12-25): Spotify
+// Carlos Pérez, álbum Soltero, 223 s; YouTube trajo Topic de otro
+// nombre con título/versión exactos y 223 s. Topic + exactitud no
+// basta para relajar artista: puede ser otra grabación. Solo se
+// sondea ese casi-match y se acepta si la metadata del probe
+// confirma artista esperado, o álbum esperado con descripción de
+// sello ("Provided to YouTube by")/artista. Sin confirmación sigue
+// "el artista no coincide", explicado y sin descargar otra versión.
+export const isTopicExactCandidate = (candidate, meta) =>
+  TOPIC_RE.test(candidate?.uploader || "") &&
+  normalizeForMatch(candidate?.title || "") ===
+    normalizeForMatch(meta?.title || "") &&
+  Boolean(meta?.duration && candidate?.duration) &&
+  Math.abs(candidate.duration - meta.duration) <= 2 &&
+  extraTitleWords(candidate, meta).length === 0 &&
+  unexpectedFeatArtists(candidate, meta).length === 0;
+export const topicExactArtistEvidence = (candidate, meta) => {
+  if (!isTopicExactCandidate(candidate, meta)) return false;
+  if (candidate.artistMismatchVerified === true) return true;
+  const artists = expectedArtistNames(meta || {});
+  const candArtist = normalizeForMatch(candidate.artist || "");
+  if (candArtist && artists.some((a) => candArtist.includes(a))) return true;
+  const wantAlbum = normalizeForMatch(meta?.album || "");
+  const candAlbum = normalizeForMatch(candidate.album || "");
+  const description = normalizeForMatch(candidate.description || "");
+  const albumOk =
+    wantAlbum &&
+    (candAlbum === wantAlbum || description.includes(wantAlbum));
+  const artistInDescription = artists.some((a) => description.includes(a));
+  return Boolean(
+    albumOk &&
+      (artistInDescription ||
+        /provided to youtube by/i.test(candidate.description || "")),
+  );
+};
+
 // [#PROBE-CALIDAD] Re-puntua con calidad medida. Solo se sondean
 // versiones correctas (aceptables, sin invitado extra, sin version
 // alterna): un duo con mejor abr sigue perdiendo por el -180.
@@ -1419,18 +1481,23 @@ export const probeTopCandidates = async (
   probeOne,
   { limit = MAX_PROBE_CANDIDATES, concurrency = 2, onProbe = null } = {},
 ) => {
-  const targets = (scored || [])
-    .filter(
-      ({ candidate, score }) =>
-        isAcceptableCandidate(candidate, meta, score) &&
-        extraTitleWords(candidate, meta).length === 0 &&
-        unexpectedFeatArtists(candidate, meta).length === 0 &&
-        !(
-          VERSION_TERMS_RE.test(candidate.title || "") &&
-          !VERSION_TERMS_RE.test(meta?.title || "")
-        ),
-    )
-    .slice(0, limit);
+  const eligible = (scored || []).filter(
+    ({ candidate, score }) =>
+      (isAcceptableCandidate(candidate, meta, score) ||
+        isTopicExactCandidate(candidate, meta)) &&
+      extraTitleWords(candidate, meta).length === 0 &&
+      unexpectedFeatArtists(candidate, meta).length === 0 &&
+      !(
+        VERSION_TERMS_RE.test(candidate.title || "") &&
+        !VERSION_TERMS_RE.test(meta?.title || "")
+      ),
+  );
+  // El casi-match Topic exacto va primero: sin probe no puede
+  // aceptarse, y no debe quedar fuera por el tope de calidad.
+  const targets = [
+    ...eligible.filter(({ candidate }) => isTopicExactCandidate(candidate, meta)),
+    ...eligible.filter(({ candidate }) => !isTopicExactCandidate(candidate, meta)),
+  ].slice(0, limit);
   // [#SABR-ALTERNO] Antes con 1 solo objetivo se saltaba el probe;
   // ahora se sondea igual: detectar SABR antes de descargar evita
   // quemar la descarga y permite ampliar pool.
@@ -1444,7 +1511,10 @@ export const probeTopCandidates = async (
       let probe = null;
       try {
         probe = await probeOne(entry.candidate);
-      } catch {
+      } catch (err) {
+        // Bot-check de probe no es "sin calidad": abrir circuito y
+        // parar la pista, sin elegir/descargar después.
+        if (isYoutubeBotCheckFailure(err)) throw err;
         probe = null;
       }
       probes.set(entry.candidate.id, probe);
@@ -1467,6 +1537,8 @@ export const probeTopCandidates = async (
       const probe = probes.get(candidate.id);
       if (!probe) return entry;
       const merged = mergeProbeIntoCandidate(candidate, probe);
+      if (topicExactArtistEvidence(merged, meta))
+        merged.artistMismatchVerified = true;
       const qualityDelta =
         candidateQualityScore(merged) - candidateQualityScore(candidate);
       const newScore = score + qualityDelta;
@@ -1752,7 +1824,12 @@ export function candidateRejectionReason(candidate, meta, score) {
         );
       });
     }
-    if (!artistOk && !wordOk) return "el artista no coincide";
+    if (
+      !artistOk &&
+      !wordOk &&
+      !topicExactArtistEvidence(candidate, meta)
+    )
+      return "el artista no coincide";
   }
   // 3) Cobertura mínima del título: al menos la mitad de las palabras
   // significativas del target deben estar en el candidato.
@@ -2333,8 +2410,14 @@ export default class YtDlpFallback {
       // [#FIX-IPV4] Antes hardcodeado; ahora configurable con
       // spotify.force_ipv4 (default true). Ver ipv4Args().
       ...ipv4Args(cfg.force_ipv4 ?? true),
-      "--user-agent",
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+      // Con mweb+PO no imponer UA de escritorio: contradice el
+      // cliente móvil cuya sesión GVS atestigua el plugin.
+      ...(extractorArgs === PO_TOKEN_PLAYER_CLIENT_ARGS
+        ? []
+        : [
+            "--user-agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+          ]),
       "-o",
       output,
     ];
@@ -2459,8 +2542,8 @@ export default class YtDlpFallback {
   ) {
     const startMs = Date.now() - 1000;
     const args = this.#buildArgs(input, destination, meta, extractorArgs, poTokenArgs);
-    this.#logger.debug(
-      `  ↻ yt-dlp attempt ${attempt}: ${extractorArgs || "(user args)"}`,
+    this.#logger.info(
+      `  ↻ yt-dlp intento ${attempt}: cliente ${extractorArgs || "(args del usuario)"}${poTokenArgs.length > 0 ? " + PO GVS (plugin local)" : ""}`,
     );
 
     const proc = this.#ytDlpProcess(args, { cwd: destination });
@@ -2631,11 +2714,11 @@ export default class YtDlpFallback {
     // los clientes alternos acotados, sin gastar los normales que
     // el probe ya vio sin formatos. Sin predicción, secuencia
     // normal y alternos solo si un intento choca SABR (PR #16).
-    const attempts = userHasExtractorArgs
-      ? [null]
-      : sabrPredicted
-        ? [...SABR_ALT_EXTRACTOR_ARGS]
-        : [...EXTRACTOR_ARGS_SEQUENCE];
+    const attempts = buildDownloadExtractorAttempts({
+      poAvailable: poTokenStatus.available,
+      userHasExtractorArgs,
+      sabrPredicted,
+    });
     let sabrAltAdded = sabrPredicted && !userHasExtractorArgs;
     if (sabrPredicted && !userHasExtractorArgs) {
       this.#logger.warn(
@@ -3478,6 +3561,9 @@ export default class YtDlpFallback {
       forceIpv4: this.#config.get("spotify.force_ipv4", true),
       poTokenArgs: poTokenStatus.extractorArgs,
     });
+    this.#logger.info(
+      `  🔬 Probe yt-dlp: cliente ${poTokenStatus.available ? "mweb + PO GVS (plugin local)" : "default sin PO"}.`,
+    );
     // [#FIX-IPV4] Process.run estatico no existe (la API es de
     // instancia): probeUrl lanzaba TypeError siempre y el scoring
     // previo de urlFallbackPhase nunca sondeaba nada (fail-open
