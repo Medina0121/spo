@@ -7,6 +7,7 @@ import AppError from "./errors/AppError.js";
 import { deepMerge } from "./utils/deepMerge.js";
 import { tokenizeArgs } from "./utils/args.js";
 import { detectSystemMusicDir } from "./utils/musicDir.js";
+import { parseYoutubeProxyUrl } from "./utils/youtubeProxy.js";
 import "dotenv/config";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -29,6 +30,9 @@ const YT_DLP_FORBIDDEN_FLAGS = Object.freeze([
   "--plugin-dirs",
   "--postprocessor-args",
   "--downloader-args",
+  // El proxy de YouTube se configura en youtube.proxy_url; un
+  // --proxy suelto en yt_dlp_args pisaría esa salida sin validar.
+  "--proxy",
 ]);
 
 const DEFAULTS = {
@@ -133,6 +137,10 @@ const DEFAULTS = {
   // loopback + plugin Python; off no sondea ni pasa extractor-args.
   // La URL debe ser http loopback: el proveedor no tiene auth.
   youtube: {
+    // Proxy local opcional SOLO para yt-dlp (WARP modo proxy).
+    // Vacío = directo. Loopback con puerto obligatorio.
+    proxy_url: "",
+    proxy_health_timeout_ms: 750,
     po_token: {
       provider: "auto",
       url: "http://127.0.0.1:4416",
@@ -545,6 +553,11 @@ export class Config {
     rawNum("spotify.spotdl_token_retry_delay_ms", { min: 1 });
     rawNum("spotify.rate_limit_sleep_ms", { min: 0 });
     rawNum("spotify.bot_check_cooldown_ms", { min: 1, max: 6 * 3600_000 });
+    rawNum("youtube.proxy_health_timeout_ms", { min: 1, max: 10000 });
+    if (this.#rawUser.youtube?.proxy_url !== undefined) {
+      const v = this.#rawUser.youtube.proxy_url;
+      if (typeof v !== "string" || (v.trim() && parseYoutubeProxyUrl(v)?.invalid)) errors.push("youtube.proxy_url debe ser vacío o http/https/socks5/socks5h loopback con puerto, sin credenciales ni ruta");
+    }
     rawNum("youtube.po_token.health_timeout_ms", { min: 1, max: 10000 });
     rawNum("youtube.po_token.cache_ttl_ms", { min: 0, max: 300000 });
     {

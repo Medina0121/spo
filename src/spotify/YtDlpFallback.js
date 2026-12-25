@@ -21,6 +21,7 @@ import {
 } from "../utils/youtubeBotCheck.js";
 import { FFPROBE_UNAVAILABLE } from "../utils/mediaTools.js";
 import { getSharedYoutubePoTokenProvider } from "../utils/youtubePoToken.js";
+import { assertYoutubeProxyAvailable, youtubeProxyArgs } from "../utils/youtubeProxy.js";
 
 export { YOUTUBE_BOT_CHECK };
 
@@ -1289,7 +1290,7 @@ export const buildYtMusicSearchUrl = (query) =>
 export const buildSearchArgs = (
   query,
   count,
-  { cookiesPath = null, forceIpv4 = true, source = "ytsearch", poTokenArgs = [] } = {},
+  { cookiesPath = null, forceIpv4 = true, source = "ytsearch", poTokenArgs = [], proxyUrl = "" } = {},
 ) => {
   const isMusic = source === "ytmusic";
   const args = [
@@ -1306,13 +1307,14 @@ export const buildSearchArgs = (
     isMusic ? buildYtMusicSearchUrl(query) : `ytsearch${count}:${query}`,
   ];
   if (cookiesPath) args.push("--cookies", cookiesPath);
+  args.push(...youtubeProxyArgs(proxyUrl));
   args.push(...poTokenArgs);
   return args;
 };
 
 export const buildProbeArgs = (
   youtubeUrl,
-  { cookiesPath = null, forceIpv4 = true, poTokenArgs = [], extractorArgs = null } = {},
+  { cookiesPath = null, forceIpv4 = true, poTokenArgs = [], extractorArgs = null, proxyUrl = "" } = {},
 ) => {
   const args = [
     ...ipv4Args(forceIpv4),
@@ -1326,6 +1328,7 @@ export const buildProbeArgs = (
     extractorArgs ??
     (poTokenArgs.length > 0 ? PO_TOKEN_PLAYER_CLIENT_ARGS : null);
   if (clientArgs) args.push("--extractor-args", clientArgs);
+  args.push(...youtubeProxyArgs(proxyUrl));
   args.push(...poTokenArgs);
   args.push(youtubeUrl);
   return args;
@@ -2007,6 +2010,7 @@ export default class YtDlpFallback {
     } catch {
       // Sin Python no hay yt-dlp; el error real saldrá al invocarlo.
     }
+    await assertYoutubeProxyAvailable(this.#config.get("youtube.proxy_url", ""), { timeoutMs: this.#config.get("youtube.proxy_health_timeout_ms", 750) });
     const status = await this.#poTokenProvider.status();
     this.#poTokenStatus = status;
     if (status.stateKey !== this.#poTokenLoggedStateKey) {
@@ -2463,6 +2467,7 @@ export default class YtDlpFallback {
     );
     const hasAria2 = usesAria2 ? this.#hasAria2() : true;
 
+    const proxyUrl = this.#config.get("youtube.proxy_url", "");
     const filteredTokens = [];
     let browserCookiesDetected = false;
 
@@ -2479,7 +2484,7 @@ export default class YtDlpFallback {
         continue;
       }
 
-      if (!hasAria2) {
+      if (!hasAria2 || proxyUrl) {
         if (t === "--external-downloader" || t === "--downloader") {
           i++;
           continue;
@@ -2503,6 +2508,7 @@ export default class YtDlpFallback {
       filteredTokens.push(t);
     }
     args.push(...filteredTokens);
+    args.push(...youtubeProxyArgs(proxyUrl));
 
     if (browserCookiesDetected) {
       const cookiesPath = this.#getCookiesPath();
@@ -2935,6 +2941,7 @@ export default class YtDlpFallback {
       forceIpv4: this.#config.get("spotify.force_ipv4", true),
       source,
       poTokenArgs: poTokenStatus.extractorArgs,
+      proxyUrl: this.#config.get("youtube.proxy_url", ""),
     });
 
     let stdout;
@@ -3560,6 +3567,7 @@ export default class YtDlpFallback {
       cookiesPath: cookies,
       forceIpv4: this.#config.get("spotify.force_ipv4", true),
       poTokenArgs: poTokenStatus.extractorArgs,
+      proxyUrl: this.#config.get("youtube.proxy_url", ""),
     });
     this.#logger.info(
       `  🔬 Probe yt-dlp: cliente ${poTokenStatus.available ? "mweb + PO GVS (plugin local)" : "default sin PO"}.`,

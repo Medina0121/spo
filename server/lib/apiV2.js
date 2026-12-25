@@ -461,6 +461,7 @@ export const buildCapabilities = ({
   mediaTools = null,
   youtubeBotCheck = null,
   youtubePoToken = null,
+  youtubeProxy = null,
 }) => ({
   apiVersion: API_VERSION,
   operations: [...OPERATIONS],
@@ -490,6 +491,7 @@ export const buildCapabilities = ({
     trackReasonCodes: true,
     mediaToolsStatus: true,
     youtubePoTokenLocal: true,
+    youtubeLocalProxy: true,
   },
   // Herramientas reales del servidor. Sin ffprobe la descarga
   // sigue degradada (sin verificación ni calidad medida); sin
@@ -521,6 +523,7 @@ export const buildCapabilities = ({
           checkedAt: youtubePoToken.checkedAt ?? null,
         }
       : null,
+    proxy: youtubeProxy ? { configured: Boolean(youtubeProxy.configured), available: youtubeProxy.available ?? null, scheme: youtubeProxy.scheme ?? null, host: youtubeProxy.host ?? null, port: youtubeProxy.port ?? null, reasonCode: youtubeProxy.reasonCode ?? null, checkedAt: youtubeProxy.checkedAt ?? null } : null,
     botCheck: youtubeBotCheck
       ? {
           reasonCode: "YOUTUBE_BOT_CHECK",

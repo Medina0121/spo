@@ -106,6 +106,8 @@
     "log": "~/Music/Spotify/logs"
   },
   "youtube": {
+    "proxy_url": "",
+    "proxy_health_timeout_ms": 750,
     "po_token": {
       "provider": "auto",
       "url": "http://127.0.0.1:4416",

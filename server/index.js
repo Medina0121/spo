@@ -161,6 +161,8 @@ const { app, jobStore, runner } = createApp({
   requireAccessCode,
   coverTimeoutMs,
   poTokenConfig: repoConfig.youtube?.po_token ?? {},
+  youtubeProxyUrl: repoConfig.youtube?.proxy_url ?? "",
+  youtubeProxyHealthTimeoutMs: repoConfig.youtube?.proxy_health_timeout_ms ?? 750,
   pythonExecutable: repoConfig.spotify?.python_executable ?? null,
   ytDlpExecutable: repoConfig.spotify?.yt_dlp_executable ?? "",
 });

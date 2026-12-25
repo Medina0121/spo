@@ -1,6 +1,7 @@
 // src/spotify/SpotifyDownloader.js
 import path from "node:path";
 import AppError from "../errors/AppError.js";
+import { assertYoutubeProxyAvailable, youtubeProxyArgs } from "../utils/youtubeProxy.js";
 
 const RE_YTDLP_ERROR =
   /AudioProviderError:\s*YT-DLP download error\s*-\s*(https?:\/\/\S+)/i;
@@ -45,7 +46,8 @@ export default class SpotifyDownloader {
 
     if (cfg.bitrate) args.push("--bitrate", cfg.bitrate);
     if (cfg.cookie_file) args.push("--cookie-file", cfg.cookie_file);
-    if (cfg.yt_dlp_args) args.push("--yt-dlp-args", cfg.yt_dlp_args);
+    const ytArgs = [cfg.yt_dlp_args, ...youtubeProxyArgs(this.config.get("youtube.proxy_url", ""))].filter(Boolean).join(" ");
+    if (ytArgs) args.push("--yt-dlp-args", ytArgs);
 
     for (const p of cfg.audio_providers ?? []) args.push("--audio", p);
 
@@ -55,6 +57,7 @@ export default class SpotifyDownloader {
   // [#FIX-TOKEN] Envuelve un intento. Devuelve { tokenFail } en el stats
   // para que el retry externo decida si reintentar.
   async #attemptOnce(url, destination, signal = null) {
+    await assertYoutubeProxyAvailable(this.config.get("youtube.proxy_url", ""), { timeoutMs: this.config.get("youtube.proxy_health_timeout_ms", 750) });
     const args = this.#buildArgs(url, destination);
     const stats = {
       downloaded: [],

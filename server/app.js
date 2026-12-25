@@ -41,6 +41,7 @@ import { createCastRouter, DEFAULT_COVER_TIMEOUT_MS } from "./routes/cast.js";
 import { getMediaTools } from "../src/utils/mediaTools.js";
 import { sharedYoutubeBotCheckCircuit } from "../src/utils/youtubeBotCheck.js";
 import { getSharedYoutubePoTokenProvider } from "../src/utils/youtubePoToken.js";
+import { youtubeProxyStatus } from "../src/utils/youtubeProxy.js";
 import { resolvePythonExecutable } from "../src/utils/python.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -113,7 +114,7 @@ export const parseAccessCodes = ({ accessCode, accessCodes, env = process.env } 
   return [...new Set(raw.map((c) => String(c ?? "").trim()).filter(Boolean))];
 };
 
-export const createApp = ({ dataDir, engine, musicDir, accessCode, accessCodes, operationDeps, metadataFetchFn, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, maxJobMb = DEFAULT_MAX_JOB_MB, minFreeDiskMb = DEFAULT_MIN_FREE_DISK_MB, maxTrackSearchMs = DEFAULT_MAX_TRACK_SEARCH_MS, deezerEnrichTimeoutMs = DEFAULT_DEEZER_ENRICH_TIMEOUT_MS, statfsFn, trustProxy = DEFAULT_TRUST_PROXY, authMaxAttempts = DEFAULT_AUTH_MAX_ATTEMPTS, authBlockMs = DEFAULT_AUTH_BLOCK_MS, requireAccessCode = false, coverTimeoutMs = DEFAULT_COVER_TIMEOUT_MS, coverSpawnFn, mediaToolsFn = null, botCheckStatusFn = null, poTokenStatusFn = null, poTokenConfig = {}, pythonExecutable = null, ytDlpExecutable = "" } = {}) => {
+export const createApp = ({ dataDir, engine, musicDir, accessCode, accessCodes, operationDeps, metadataFetchFn, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, maxJobMb = DEFAULT_MAX_JOB_MB, minFreeDiskMb = DEFAULT_MIN_FREE_DISK_MB, maxTrackSearchMs = DEFAULT_MAX_TRACK_SEARCH_MS, deezerEnrichTimeoutMs = DEFAULT_DEEZER_ENRICH_TIMEOUT_MS, statfsFn, trustProxy = DEFAULT_TRUST_PROXY, authMaxAttempts = DEFAULT_AUTH_MAX_ATTEMPTS, authBlockMs = DEFAULT_AUTH_BLOCK_MS, requireAccessCode = false, coverTimeoutMs = DEFAULT_COVER_TIMEOUT_MS, coverSpawnFn, mediaToolsFn = null, botCheckStatusFn = null, poTokenStatusFn = null, poTokenConfig = {}, youtubeProxyUrl = "", youtubeProxyHealthTimeoutMs = 750, pythonExecutable = null, ytDlpExecutable = "" } = {}) => {
   const expectedCodes = parseAccessCodes({ accessCode, accessCodes });
   const expectedCode = expectedCodes[0] ?? "";
   // [#MEJORAS-12] Despliegue marcado como expuesto sin código: no
@@ -222,6 +223,7 @@ export const createApp = ({ dataDir, engine, musicDir, accessCode, accessCodes, 
           ? botCheckStatusFn()
           : sharedYoutubeBotCheckCircuit.status(),
         youtubePoToken,
+        youtubeProxy: await youtubeProxyStatus(youtubeProxyUrl, { timeoutMs: youtubeProxyHealthTimeoutMs }),
       }),
     );
   });
