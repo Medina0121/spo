@@ -149,6 +149,9 @@ const DEFAULTS = {
       url: "http://127.0.0.1:4416",
       health_timeout_ms: 750,
       cache_ttl_ms: 30000,
+      // auto = cliente default de yt-dlp (puede no pedir PO);
+      // mweb = ruta que sí pide PO GVS, solo si se elige aquí.
+      player_client: "auto",
     },
   },
   // [#MEJORAS-23] Vigía v1: playlists seguidas para reconciliar
@@ -569,6 +572,8 @@ export class Config {
       if (provider !== undefined && typeof provider !== "string") errors.push("youtube.po_token.provider debe ser string (auto/off/http o URL loopback)");
       if (typeof provider === "string" && !["auto", "off", "http"].includes(provider.trim().toLowerCase()) && !/^https?:\/\//i.test(provider.trim())) errors.push('youtube.po_token.provider debe ser "auto", "off", "http" o una URL loopback');
       if (url !== undefined && typeof url !== "string") errors.push("youtube.po_token.url debe ser string");
+      const pc = this.#rawUser.youtube?.po_token?.player_client;
+      if (pc !== undefined && !["auto", "default", "mweb"].includes(String(pc).trim().toLowerCase())) errors.push('youtube.po_token.player_client debe ser "auto", "default" o "mweb"');
       const candidate = typeof url === "string" && url.trim() ? url.trim() : (typeof provider === "string" && /^https?:\/\//i.test(provider.trim()) ? provider.trim() : null);
       if (candidate) {
         try {

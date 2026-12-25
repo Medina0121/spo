@@ -20,7 +20,7 @@ import {
   sharedYoutubeBotCheckCircuit,
 } from "../utils/youtubeBotCheck.js";
 import { FFPROBE_UNAVAILABLE } from "../utils/mediaTools.js";
-import { getSharedYoutubePoTokenProvider } from "../utils/youtubePoToken.js";
+import { getSharedYoutubePoTokenProvider, detectJsRuntime } from "../utils/youtubePoToken.js";
 import { assertYoutubeProxyAvailable, youtubeProxyArgs } from "../utils/youtubeProxy.js";
 import { createYoutubeEgressManager, sharedYoutubeEgressManager, YOUTUBE_EGRESS_LIMITED } from "../utils/youtubeEgress.js";
 export { YOUTUBE_EGRESS_LIMITED };
@@ -349,12 +349,17 @@ export const PO_TOKEN_PLAYER_CLIENT_ARGS = "youtube:player_client=mweb";
 export const buildDownloadExtractorAttempts = ({
   userHasExtractorArgs = false,
   sabrPredicted = false,
+  poAvailable = false,
+  poPlayerClient = "auto",
 } = {}) => {
   if (userHasExtractorArgs) return [null];
   if (sabrPredicted) return [...SABR_ALT_EXTRACTOR_ARGS];
-  // Fase 0: cliente default de yt-dlp primero (null = sin fijar
-  // player_client). mweb+PO queda como fallback DIFERIDO a otra
-  // ventana, no como ráfaga de clientes en el mismo intento.
+  // Fase 0: cliente default primero; puede NO pedir PO token, así
+  // que provider sano no equivale a token generado. mweb+PO solo
+  // si se elige en youtube.po_token.player_client="mweb".
+  if (poAvailable && String(poPlayerClient).toLowerCase() === "mweb") {
+    return [PO_TOKEN_PLAYER_CLIENT_ARGS];
+  }
   return [null];
 };
 
@@ -1973,6 +1978,7 @@ export default class YtDlpFallback {
   #poTokenProvider;
   #poTokenStatus = null;
   #poTokenLoggedStateKey = null;
+  #poDiagnostics = { lastAttemptAt: null, lastGeneratedAt: null, lastEgressId: null, lastClient: null, lastGenerated: null };
   #egressManager;
   #activeEgress = null;
   #reputationStats = {
@@ -2119,7 +2125,9 @@ export default class YtDlpFallback {
         );
       }
     }
-    return { ...status, egressId: this.#activeEgress?.id ?? null, egresses: this.#egressManager.list({ poAvailable: status.available }) };
+    let jsRuntime = null;
+    try { jsRuntime = detectJsRuntime({ pythonExecutable: this.#pythonExecutable || "python3" }); } catch {}
+    return { ...status, generationConfirmed: Boolean(this.#poDiagnostics.lastGeneratedAt), poDiagnostics: { ...this.#poDiagnostics }, jsRuntime, egressId: this.#activeEgress?.id ?? null, egresses: this.#egressManager.list({ poAvailable: status.available }) };
   }
 
   // Estado del circuito para reporte/capabilities: sin secretos,
@@ -2691,7 +2699,13 @@ export default class YtDlpFallback {
     // la tarea gana, el hijo muere en vez de seguir en background.
     let result;
     try { result = await proc.run({ timeoutMs, signal }); }
-    catch (err) { err.poTokenGenerated = poTokenGenerated; err.egressId = this.#activeEgress?.id ?? null; throw err; }
+    catch (err) {
+      err.poTokenGenerated = poTokenGenerated; err.egressId = this.#activeEgress?.id ?? null;
+      this.#poDiagnostics = { lastAttemptAt: new Date().toISOString(), lastGeneratedAt: poTokenGenerated ? new Date().toISOString() : this.#poDiagnostics.lastGeneratedAt, lastEgressId: err.egressId, lastClient: extractorArgs || "default", lastGenerated: poTokenGenerated };
+      if (poTokenArgs.length > 0) this.#logger.info(`  🔐 PO token generado en esta salida: ${poTokenGenerated ? "sí" : "no confirmado (cliente default puede no pedirlo; provider sano no prueba token usado)"} · salida ${err.egressId ?? "direct"}.`);
+      throw err;
+    }
+    this.#poDiagnostics = { lastAttemptAt: new Date().toISOString(), lastGeneratedAt: poTokenGenerated ? new Date().toISOString() : this.#poDiagnostics.lastGeneratedAt, lastEgressId: this.#activeEgress?.id ?? null, lastClient: extractorArgs || "default", lastGenerated: poTokenGenerated };
     this.#logger.info(`  🔐 PO token generado en esta salida: ${poTokenGenerated ? "sí" : "no confirmado"} · salida ${this.#activeEgress?.id ?? "direct"}.`);
 
     // [#FIX-RACE] Resolución robusta del path de salida:
@@ -2835,6 +2849,7 @@ export default class YtDlpFallback {
     // normal y alternos solo si un intento choca SABR (PR #16).
     const attempts = buildDownloadExtractorAttempts({
       poAvailable: poTokenStatus.available,
+      poPlayerClient: poTokenStatus.playerClient ?? this.#config.get("youtube.po_token.player_client", "auto"),
       userHasExtractorArgs,
       sabrPredicted,
     });

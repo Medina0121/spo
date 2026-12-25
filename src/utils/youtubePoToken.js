@@ -61,6 +61,9 @@ export const normalizePoTokenConfig = (raw = {}) => {
       Number.isFinite(timeoutRaw) && timeoutRaw > 0
         ? Math.min(Math.floor(timeoutRaw), 10_000)
         : 750,
+    playerClient: ["auto", "default", "mweb"].includes(String(input.player_client ?? "auto").trim().toLowerCase())
+      ? String(input.player_client ?? "auto").trim().toLowerCase()
+      : "auto",
     cacheTtlMs:
       Number.isFinite(cacheRaw) && cacheRaw >= 0
         ? Math.min(Math.floor(cacheRaw), 300_000)
@@ -250,6 +253,10 @@ export const createYoutubePoTokenProvider = ({
           : !cfg.validUrl
             ? "PO_TOKEN_URL_NOT_LOOPBACK"
             : reasonCode ?? plugin?.reasonCode ?? "PO_TOKEN_PROVIDER_UNAVAILABLE",
+      playerClient: cfg.playerClient,
+      // Provider sano + plugin presente NO prueba que yt-dlp haya
+      // pedido token: el cliente default puede no necesitarlo.
+      generationConfirmed: false,
       extractorArgs: available ? poTokenExtractorArgs({ available: true, url: cfg.url }) : [],
       checkedAt: new Date(now()).toISOString(),
     };
@@ -339,4 +346,42 @@ export const getSharedYoutubePoTokenProvider = (opts = {}) => {
     shared.configure(opts.config ?? {}, opts.pythonExecutable ?? null, opts.ytDlpExecutable ?? null);
   }
   return shared;
+};
+
+// Deno/EJS: desde yt-dlp 2025.11 el soporte YouTube completo pide
+// runtime JS externo + EJS; sin él faltan formatos y el fallo se
+// disfraza. Solo detección segura (versiones), sin ejecutar descargas.
+let jsRuntimeCache = null;
+export const detectJsRuntime = ({ spawnSyncFn = spawnSync, pythonExecutable = "python3", now = () => Date.now(), forceRefresh = false } = {}) => {
+  if (!forceRefresh && jsRuntimeCache && now() - jsRuntimeCache.atMs < 300_000) return jsRuntimeCache.value;
+  const probe = (cmd, args) => {
+    try {
+      const r = spawnSyncFn(cmd, args, { encoding: "utf8", timeout: 10_000 });
+      return r?.status === 0 ? String(r.stdout || "").trim().split("\n")[0] || null : null;
+    } catch { return null; }
+  };
+  const deno = probe("deno", ["--version"]);
+  const node = probe("node", ["--version"]);
+  let ejsVersion = null;
+  try {
+    const r = spawnSyncFn(String(pythonExecutable || "python3"), ["-c", "import importlib.metadata as m; print(m.version('yt-dlp-ejs'))"], { encoding: "utf8", timeout: 10_000 });
+    if (r?.status === 0) ejsVersion = String(r.stdout || "").trim() || null;
+  } catch {}
+  const value = {
+    denoAvailable: Boolean(deno),
+    denoVersion: deno ? (deno.match(/deno\s+(\S+)/i)?.[1] ?? deno) : null,
+    nodeAvailable: Boolean(node),
+    nodeVersion: node,
+    ejsAvailable: Boolean(ejsVersion),
+    ejsVersion,
+    // yt-dlp usa Deno por defecto; Node exige --js-runtimes node.
+    preferred: deno ? "deno" : node ? "node" : null,
+    warning: !deno && !node
+      ? "sin runtime JS (Deno/Node): yt-dlp puede perder formatos YouTube"
+      : !ejsVersion
+        ? "EJS (yt-dlp-ejs) no detectado en el Python de yt-dlp"
+        : null,
+  };
+  jsRuntimeCache = { atMs: now(), value };
+  return value;
 };

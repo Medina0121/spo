@@ -115,7 +115,8 @@
       "provider": "auto",
       "url": "http://127.0.0.1:4416",
       "health_timeout_ms": 750,
-      "cache_ttl_ms": 30000
+      "cache_ttl_ms": 30000,
+      "player_client": "auto"
     }
   }
 }

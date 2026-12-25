@@ -521,8 +521,12 @@ export const buildCapabilities = ({
           url: youtubePoToken.url ?? null,
           reasonCode: youtubePoToken.reasonCode ?? null,
           checkedAt: youtubePoToken.checkedAt ?? null,
+          playerClient: youtubePoToken.playerClient ?? "auto",
+          generationConfirmed: Boolean(youtubePoToken.generationConfirmed),
+          poDiagnostics: youtubePoToken.poDiagnostics ?? null,
         }
       : null,
+    jsRuntime: youtubePoToken?.jsRuntime ?? null,
     proxy: youtubeProxy ? { configured: Boolean(youtubeProxy.configured), available: youtubeProxy.available ?? null, scheme: youtubeProxy.scheme ?? null, host: youtubeProxy.host ?? null, port: youtubeProxy.port ?? null, reasonCode: youtubeProxy.reasonCode ?? null, checkedAt: youtubeProxy.checkedAt ?? null } : null,
     egresses: (youtubeBotCheck?.egresses?.length ? youtubeBotCheck.egresses : [{id:"direct",kind:"direct",state:youtubeBotCheck?.open?"limited":"ready",nextAttemptAt:youtubeBotCheck?.nextAttemptAt??youtubeBotCheck?.retryAt??null,proxyConfigured:Boolean(youtubeProxy?.configured)}]).map(e=>({id:e.id,kind:e.kind,state:e.state,nextAttemptAt:e.nextAttemptAt??null,poAvailable:e.poAvailable??youtubePoToken?.available??null,proxyConfigured:Boolean(e.proxyConfigured)})),
     botCheck: {
