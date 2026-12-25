@@ -57,7 +57,7 @@ export const createYoutubeEgressManager = ({ statePath = "", proxyUrl = "", cool
       const err = new AppError("YouTube está limitando las salidas disponibles; spo esperará la siguiente ventana sin seguir pegándole.", YOUTUBE_EGRESS_LIMITED);
       err.reasonCode = YOUTUBE_EGRESS_LIMITED; err.legacyReasonCode = "YOUTUBE_BOT_CHECK"; err.botCheck = true; err.circuitOpen = true;
       err.nextAttemptAt = nextAttemptAt; err.retryAt = nextAttemptAt; err.retryAfterSec = nextAttemptAt ? Math.max(1, Math.ceil((Date.parse(nextAttemptAt)-t)/1000)) : 1800;
-      err.egressId = snaps[0]?.id ?? null; err.egresses = snaps; throw err;
+      err.egressId = snaps.filter(s=>s.nextAttemptAt).sort((a,b)=>a.nextAttemptAt.localeCompare(b.nextAttemptAt))[0]?.id ?? snaps[0]?.id ?? null; err.egresses = snaps; throw err;
     }
     const { d, s } = candidates[0];
     const waitMs = Math.max(0, (s.lastAttemptAt + minIntervalMs) - t);
@@ -74,7 +74,7 @@ export const createYoutubeEgressManager = ({ statePath = "", proxyUrl = "", cool
     return snapshot(definitions.find(d=>d.id===id) ?? {id,kind:id,proxyUrl:""});
   };
   const status = (opts) => { const egresses=list(opts); const ready=egresses.some(e=>e.state==="ready"); const next=egresses.map(e=>e.nextAttemptAt).filter(Boolean).sort()[0]??null;
-    return { reasonCode: YOUTUBE_EGRESS_LIMITED, legacyReasonCode:"YOUTUBE_BOT_CHECK", open:!ready, circuitOpen:!ready, retryAt:ready?null:next, nextAttemptAt:ready?null:next, retryAfterSec:!ready&&next?Math.max(1,Math.ceil((Date.parse(next)-now())/1000)):0, cooldownMs, egresses, triggers:egresses.reduce((n,e)=>n+e.failures,0), blocked:0, source:Object.values(state.egresses).find(x=>x.lastSource)?.lastSource??null }; };
+    return { reasonCode: YOUTUBE_EGRESS_LIMITED, legacyReasonCode:"YOUTUBE_BOT_CHECK", egressId: egresses.filter(e=>e.nextAttemptAt).sort((a,b)=>a.nextAttemptAt.localeCompare(b.nextAttemptAt))[0]?.id ?? null, open:!ready, circuitOpen:!ready, retryAt:ready?null:next, nextAttemptAt:ready?null:next, retryAfterSec:!ready&&next?Math.max(1,Math.ceil((Date.parse(next)-now())/1000)):0, cooldownMs, egresses, triggers:egresses.reduce((n,e)=>n+e.failures,0), blocked:0, source:Object.values(state.egresses).find(x=>x.lastSource)?.lastSource??null }; };
   configure();
   return { configure, list, acquire, recordSuccess, recordLimited, status, definitions: () => [...definitions] };
 };

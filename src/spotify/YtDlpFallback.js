@@ -2022,7 +2022,11 @@ export default class YtDlpFallback {
   #configureEgress() {
     const logDir = this.#config.get("paths.log", "");
     this.#egressManager.configure?.({
-      proxyUrl: this.#proxyUrl(),
+      // Pool desde config, nunca desde la salida activa: direct
+      // trae proxyUrl "" y reconfigurar con eso borraba WARP del
+      // pool (evidencia 2026-12-25: direct bot-check y Animals
+      // "todas limitadas" sin intentar WARP sana).
+      proxyUrl: this.#config.get("youtube.proxy_url", ""),
       statePath: this.#config.get("youtube.egress_state_path", "") || (logDir ? `${String(logDir).replace(/\/$/,"")}/youtube-egress.json` : ""),
       cooldownMs: this.#config.get("spotify.bot_check_cooldown_ms", 30*60_000),
       minIntervalMs: this.#config.get("youtube.egress_min_interval_ms", 0),
@@ -2045,6 +2049,43 @@ export default class YtDlpFallback {
       this.#activeEgress = egress;
       if (egress.waitMs > 0) await sleepWithSignal(egress.waitMs, signal);
       return egress;
+    }
+  }
+
+  // Una salida limitada no condena la pista ni el job: si otra
+  // salida del pool está sana (p. ej. WARP tras bot-check direct),
+  // se reintenta la misma pista por ella en el mismo job, una vez
+  // por salida. Solo sin ninguna sana se propaga el error tipado
+  // con nextAttemptAt/egressId para waiting_window.
+  async #withEgressRetry(task, label) {
+    const tried = new Set();
+    for (;;) {
+      try {
+        return await task();
+      } catch (err) {
+        const limited =
+          err?.code === YOUTUBE_EGRESS_LIMITED ||
+          err?.reasonCode === YOUTUBE_EGRESS_LIMITED ||
+          isYoutubeBotCheckFailure(err);
+        if (!limited) throw err;
+        tried.add(err.egressId ?? this.#activeEgress?.id ?? "direct");
+        this.#configureEgress();
+        const ready = this.#egressManager
+          .list()
+          .filter((e) => e.state === "ready" && !tried.has(e.id));
+        if (ready.length === 0 || tried.size >= this.#egressManager.list().length) {
+          const status = this.botCheckStatus();
+          err.nextAttemptAt ??= status.nextAttemptAt;
+          err.retryAt ??= err.nextAttemptAt;
+          err.retryAfterSec ||= status.retryAfterSec;
+          err.egressId ??= status.egressId;
+          err.egresses ??= status.egresses;
+          throw err;
+        }
+        this.#logger.warn(
+          `  ↻ Salida ${[...tried].at(-1)} limitada; reintentando ${label} por ${ready[0].id} en el mismo job.`,
+        );
+      }
     }
   }
 
@@ -2112,7 +2153,8 @@ export default class YtDlpFallback {
     const typed = new AppError("YouTube está limitando esta salida; spo esperará la siguiente ventana sin seguir pegándole.", YOUTUBE_EGRESS_LIMITED);
     typed.reasonCode = YOUTUBE_EGRESS_LIMITED; typed.legacyReasonCode = YOUTUBE_BOT_CHECK; typed.botCheck = true;
     typed.egressId = egressId; typed.egresses = status.egresses; typed.circuitOpen = status.open;
-    typed.nextAttemptAt = status.nextAttemptAt; typed.retryAt = status.retryAt; typed.retryAfterSec = status.retryAfterSec;
+    typed.nextAttemptAt = status.nextAttemptAt ?? limited?.nextAttemptAt ?? null; typed.retryAt = typed.nextAttemptAt;
+    typed.retryAfterSec = status.retryAfterSec || (typed.nextAttemptAt ? Math.max(1, Math.ceil((Date.parse(typed.nextAttemptAt) - Date.now()) / 1000)) : 0);
     const wasOpen = !status.open;
     if (err?.tail) typed.tail = err.tail;
     if (err?.stderr) typed.stderr = err.stderr;
@@ -2956,7 +2998,10 @@ export default class YtDlpFallback {
   }
 
   async download(youtubeUrl, destination, signal = null, { sabrPredicted = false } = {}) {
-    return this.#run(youtubeUrl, destination, "url", {}, signal, { sabrPredicted });
+    return this.#withEgressRetry(
+      () => this.#run(youtubeUrl, destination, "url", {}, signal, { sabrPredicted }),
+      "descarga por URL",
+    );
   }
 
   /**
@@ -3095,6 +3140,13 @@ export default class YtDlpFallback {
   }
 
   async searchAndDownload(trackName, destination, meta = {}, signal = null) {
+    return this.#withEgressRetry(
+      () => this.#searchAndDownloadOnce(trackName, destination, meta, signal),
+      `búsqueda/descarga de "${trackName}"`,
+    );
+  }
+
+  async #searchAndDownloadOnce(trackName, destination, meta = {}, signal = null) {
     const { artist, title, clean } = splitArtistTitle(trackName);
     const effectiveMeta = {
       artist: meta.artist || artist,
@@ -3600,6 +3652,13 @@ export default class YtDlpFallback {
   // metadata mínima para puntuarla antes de bajarla (la usa
   // urlFallbackPhase en el orchestrator). null si no se pudo leer.
   async probeUrl(youtubeUrl, signal = null, timeoutMs = 60_000) {
+    return this.#withEgressRetry(
+      () => this.#probeUrlOnce(youtubeUrl, signal, timeoutMs),
+      "probe",
+    );
+  }
+
+  async #probeUrlOnce(youtubeUrl, signal = null, timeoutMs = 60_000) {
     const poTokenStatus = await this.#assertBotCheckClosed("probe", signal);
     const cookies = this.#getCookiesPath();
     const args = buildProbeArgs(youtubeUrl, {

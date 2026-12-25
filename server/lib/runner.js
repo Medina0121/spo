@@ -319,6 +319,8 @@ export function buildJobReport(jobDir, progressTracks = []) {
       retryAfterSec: file
         ? null
         : (missing?.retryAfterSec ?? prev?.retryAfterSec ?? null),
+      nextAttemptAt: file ? null : (missing?.nextAttemptAt ?? prev?.nextAttemptAt ?? null),
+      egressId: file ? null : (missing?.egressId ?? prev?.egressId ?? null),
       // [#SPLAY-PROGRESO] Portada del progreso en vivo; el reporte en
       // disco no la guarda. % final: 100 si hay archivo, null si no.
       coverUrl: prev?.coverUrl ?? t.coverUrl ?? null,
@@ -340,6 +342,8 @@ export function buildJobReport(jobDir, progressTracks = []) {
       reason: t.reason ?? null,
       reasonCode: t.reasonCode ?? null,
       retryAfterSec: t.retryAfterSec ?? null,
+      nextAttemptAt: t.nextAttemptAt ?? null,
+      egressId: t.egressId ?? null,
       coverUrl: t.coverUrl ?? null,
       progress: t.progress ?? null,
     });
@@ -1017,8 +1021,31 @@ export function createRunner({
       error = errorDetail;
     }
     const egressWait = v2Result?.operation?.youtubeBotCheck ?? summary?.youtubeBotCheck ?? null;
-    const nextAttemptAt = egressWait?.nextAttemptAt ?? egressWait?.retryAt ?? tracks.find(t=>t.nextAttemptAt)?.nextAttemptAt ?? null;
-    if (!aborted && !wasCancelled && !timedOut && nextAttemptAt && Date.parse(nextAttemptAt) > Date.now() && (job.attempt ?? 0) < 12 && status !== "done") {
+    const egressCodes = ["YOUTUBE_EGRESS_LIMITED", "YOUTUBE_BOT_CHECK"];
+    const egressLimited =
+      egressCodes.includes(egressWait?.reasonCode) ||
+      egressCodes.includes(thrown?.code) ||
+      egressCodes.includes(thrown?.reasonCode) ||
+      tracks.some((t) => egressCodes.includes(t.reasonCode));
+    const waitTrack = tracks
+      .filter((t) => t.nextAttemptAt)
+      .sort((a, b) => a.nextAttemptAt.localeCompare(b.nextAttemptAt))[0] ?? null;
+    const retryAfterSec =
+      egressWait?.retryAfterSec ?? thrown?.retryAfterSec ?? waitTrack?.retryAfterSec ?? null;
+    let nextAttemptAt =
+      egressWait?.nextAttemptAt ?? egressWait?.retryAt ??
+      thrown?.nextAttemptAt ?? thrown?.retryAt ??
+      waitTrack?.nextAttemptAt ?? null;
+    if (egressLimited && !nextAttemptAt && retryAfterSec > 0) {
+      nextAttemptAt = new Date(Date.now() + retryAfterSec * 1000).toISOString();
+    }
+    // Solo-egress-limited (o parcial explicado por egress) espera y
+    // reanuda solo: nunca failed, sin tope de intentos que lo mate
+    // en silencio. Cancelar un waiting_window sigue disponible.
+    if (!aborted && !wasCancelled && !timedOut && !tooLarge && !diskFail && egressLimited && nextAttemptAt && status !== "done") {
+      if (Date.parse(nextAttemptAt) <= Date.now()) {
+        nextAttemptAt = new Date(Date.now() + 1000).toISOString();
+      }
       status = "waiting_window"; error = null; errorCode = "YOUTUBE_EGRESS_LIMITED"; errorDetail = "YouTube está limitando las salidas disponibles; spo reintentará solo en la siguiente ventana.";
     }
     if (error) {
@@ -1031,7 +1058,7 @@ export function createRunner({
       finishedAt: waiting ? null : new Date().toISOString(),
       summary, error, errorCode, errorDetail,
       nextAttemptAt: waiting ? nextAttemptAt : null,
-      egressId: egressWait?.egressId ?? tracks.find(t=>t.egressId)?.egressId ?? null,
+      egressId: egressWait?.egressId ?? waitTrack?.egressId ?? thrown?.egressId ?? tracks.find(t=>t.egressId)?.egressId ?? null,
       attempt: (job.attempt ?? 0) + (waiting ? 1 : 0),
     });
     if (waiting) scheduleWait(jobStore.get(id));

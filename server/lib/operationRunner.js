@@ -71,6 +71,8 @@ const plannedTrack = (meta, planEntry) => ({
   reason: null,
   reasonCode: null,
   retryAfterSec: null,
+  nextAttemptAt: null,
+  egressId: null,
   progress: planEntry.action === "none" ? 100 : 0,
 });
 
@@ -251,6 +253,8 @@ export const executeOperation = async ({
       reason: "La pista ya no está en la colección.",
       reasonCode: "TRACK_NOT_IN_COLLECTION",
       retryAfterSec: null,
+      nextAttemptAt: null,
+      egressId: null,
       progress: null,
     };
     tracks.push(track);
@@ -259,21 +263,29 @@ export const executeOperation = async ({
   for (const track of tracks) emit({ type: "track", track: { ...track } });
 
   let operationMediaTools = null;
+  let engineBotCheck = null;
   const finish = (exitCode) => {
     const result = summarizeOperation(tracks);
     const botTracks = tracks.filter(
       (t) => ["YOUTUBE_BOT_CHECK","YOUTUBE_EGRESS_LIMITED"].includes(t.reasonCode),
     );
+    const earliestWait = botTracks
+      .filter((t) => t.nextAttemptAt)
+      .sort((a, b) => a.nextAttemptAt.localeCompare(b.nextAttemptAt))[0] ?? null;
     const youtubeBotCheck =
-      botTracks.length > 0
+      botTracks.length > 0 || engineBotCheck
         ? {
-            reasonCode: "YOUTUBE_EGRESS_LIMITED", legacyReasonCode:"YOUTUBE_BOT_CHECK", nextAttemptAt: botTracks[0]?.nextAttemptAt ?? null, egressId: botTracks[0]?.egressId ?? null,
-            tracks: botTracks.length,
-            retryAfterSec: Math.max(
+            reasonCode: "YOUTUBE_EGRESS_LIMITED", legacyReasonCode:"YOUTUBE_BOT_CHECK",
+            nextAttemptAt: earliestWait?.nextAttemptAt ?? engineBotCheck?.nextAttemptAt ?? engineBotCheck?.retryAt ?? null,
+            egressId: earliestWait?.egressId ?? botTracks[0]?.egressId ?? engineBotCheck?.egressId ?? null,
+            egresses: engineBotCheck?.egresses ?? [],
+            tracks: botTracks.length || engineBotCheck?.tracks || 0,
+            retryAfterSec:
+              Math.max(0, ...botTracks.map((t) => t.retryAfterSec ?? 0)) ||
+              engineBotCheck?.retryAfterSec ||
               0,
-              ...botTracks.map((t) => t.retryAfterSec ?? 0),
-            ),
             message:
+              engineBotCheck?.message ??
               botTracks.find((t) => t.reason)?.reason ??
               "YouTube pidió confirmar que no eres un bot. Espera un rato y reintenta solo las pistas faltantes.",
           }
@@ -403,6 +415,8 @@ export const executeOperation = async ({
               qualityInfo.ffprobeAvailable === false ? ["ffprobe"] : [],
           });
     const lastRun = readJsonIfExists(path.join(jobDir, "last-run.json"));
+    engineBotCheck =
+      result?.summary?.youtubeBotCheck ?? lastRun?.youtubeBotCheck ?? null;
     if (!operationMediaTools && lastRun?.mediaTools) {
       operationMediaTools = lastRun.mediaTools;
     }
@@ -436,6 +450,8 @@ export const executeOperation = async ({
         track.reason = null;
         track.reasonCode = null;
         track.retryAfterSec = null;
+        track.nextAttemptAt = null;
+        track.egressId = null;
       } else {
         track.status = "failed";
         track.progress = null;
@@ -443,6 +459,8 @@ export const executeOperation = async ({
         track.reason = missing?.reason ?? "sin archivo";
         track.reasonCode = missing?.reasonCode ?? "TRACK_DOWNLOAD_FAILED";
         track.retryAfterSec = missing?.retryAfterSec ?? null;
+        track.nextAttemptAt = missing?.nextAttemptAt ?? null;
+        track.egressId = missing?.egressId ?? null;
         track.lyricsState = track.lyricsState === "unknown" ? "none" : track.lyricsState;
       }
       emit({ type: "track", track: { ...track } });

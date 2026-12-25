@@ -145,14 +145,14 @@ export function artistsOf(track) {
 // antes cada fase armaba el objeto a mano (4 sitios con fallbacks
 // distintos). La fuente real la registra el emit wrapper de run()
 // (trackSources); aquí solo se construye el evento.
-export const trackEvent = ({ title, artists, status, source = "unknown", lyrics = false, file = null, reason = null, reasonCode = null, retryAfterSec = null, coverUrl = null, progress = null }) => {
+export const trackEvent = ({ title, artists, status, source = "unknown", lyrics = false, file = null, reason = null, reasonCode = null, retryAfterSec = null, nextAttemptAt = null, egressId = null, coverUrl = null, progress = null }) => {
   return {
     type: "track",
     // [#SPLAY-PROGRESO] coverUrl (portada Spotify) y progress (% real
     // cuando se conoce: 0 en espera, 100 lista; null = indeterminado,
     // p. ej. descargando: yt-dlp corre con --no-progress y su stdout
     // se captura, no se streamea, asi que no hay % honesto por pista).
-    track: { title, artists, status, source, lyrics, file, reason, reasonCode, retryAfterSec, coverUrl, progress },
+    track: { title, artists, status, source, lyrics, file, reason, reasonCode, retryAfterSec, nextAttemptAt, egressId, coverUrl, progress },
   };
 };
 
@@ -827,12 +827,12 @@ async function urlFallbackPhase(
   }
 
   logger.info(
-    `↻ Reintentando ${toRetry.length} URL(s) con yt-dlp (concurrencia ${fallback.youtubeConcurrency?.() ?? 2})...`,
+    `↻ Reintentando ${toRetry.length} URL(s) con yt-dlp (concurrencia ${fallback.youtubeConcurrency?.() ?? 1})...`,
   );
-  emit({ type: "line", text: `↻ Reintentando ${toRetry.length} URL(s) con yt-dlp (concurrencia ${fallback.youtubeConcurrency?.() ?? 2})...`, level: "info" });
+  emit({ type: "line", text: `↻ Reintentando ${toRetry.length} URL(s) con yt-dlp (concurrencia ${fallback.youtubeConcurrency?.() ?? 1})...`, level: "info" });
 
   const retryResults = await runInQueue(toRetry, {
-    concurrency: fallback.youtubeConcurrency?.() ?? 2,
+    concurrency: fallback.youtubeConcurrency?.() ?? 1,
     signal,
     // [#FIX-QUEUE-TIMEOUT] Timeout explícito: 1 descarga yt-dlp son
     // hasta 3 intentos × 5 min. Antes usaba el default de 20 min
@@ -973,13 +973,13 @@ async function searchFallbackPhase(
         ? `${Math.round(trackTimeoutMs / 1000)} s`
         : `${trackTimeoutMs} ms`;
   logger.info(
-    `🔍 Buscando ${missingTracks.length} pista(s) faltante(s) en YouTube... (techo por pista: ${trackTimeoutLabel})`,
+    `🔍 Buscando ${missingTracks.length} pista(s) faltante(s) en YouTube... (concurrencia ${fallback.youtubeConcurrency?.() ?? 1}, techo por pista: ${trackTimeoutLabel})`,
   );
-  emit({ type: "line", text: `🔍 Buscando ${missingTracks.length} pista(s) faltante(s) en YouTube... (techo por pista: ${trackTimeoutLabel})`, level: "info" });
+  emit({ type: "line", text: `🔍 Buscando ${missingTracks.length} pista(s) faltante(s) en YouTube... (concurrencia ${fallback.youtubeConcurrency?.() ?? 1}, techo por pista: ${trackTimeoutLabel})`, level: "info" });
 
   const searchResults = await runInQueue(missingTracks, {
     // Con proxy WARP: de una en una (ver YtDlpFallback).
-    concurrency: fallback.youtubeConcurrency?.() ?? 2,
+    concurrency: fallback.youtubeConcurrency?.() ?? 1,
     signal,
     // [#FIX-QUEUE-TIMEOUT] Timeout explícito de 50 min en el CLI:
     // una búsqueda puede tardar hasta ~48 min (3 queries ×
@@ -1046,6 +1046,8 @@ async function searchFallbackPhase(
             ? "YOUTUBE_EGRESS_LIMITED"
             : (err?.reasonCode ?? err?.code ?? null),
           retryAfterSec: err?.retryAfterSec ?? null,
+          nextAttemptAt: err?.nextAttemptAt ?? err?.retryAt ?? null,
+          egressId: err?.egressId ?? null,
         };
       }
     },
@@ -1137,9 +1139,12 @@ async function searchFallbackPhase(
         (isYoutubeBotCheckFailure(r.reason) ? "YOUTUBE_EGRESS_LIMITED" : null);
       const retryAfterSec =
         r.value?.retryAfterSec ?? r.reason?.retryAfterSec ?? null;
+      const nextAttemptAt =
+        r.value?.nextAttemptAt ?? r.reason?.nextAttemptAt ?? r.reason?.retryAt ?? null;
+      const egressId = r.value?.egressId ?? r.reason?.egressId ?? null;
       notFoundReasons.set(name, displayReason || "sin match aceptable");
       if (reasonCode) {
-        notFoundReasonCodes.set(name, { reasonCode, retryAfterSec });
+        notFoundReasonCodes.set(name, { reasonCode, retryAfterSec, nextAttemptAt, egressId });
       }
       emit(trackEvent({
         title: ft?.name ?? name,
@@ -1150,6 +1155,8 @@ async function searchFallbackPhase(
         reason: displayReason || "sin match aceptable",
         reasonCode,
         retryAfterSec,
+        nextAttemptAt,
+        egressId,
         coverUrl: ft?.cover_url ?? null,
         progress: null,
       }));
@@ -2239,15 +2246,16 @@ async function buildPipeline(
   // threads y yt-dlp usa sus propios fragmentos (-N 4 en yt_dlp_args).
   // Se loguea el número real para no creer que "concurrency: 4" son
   // 4 descargas. Ver README, sección "Concurrencia real".
+  const youtubeConcurrency = fallback.youtubeConcurrency?.() ?? 1;
   logger.info(
-    `Concurrencia efectiva: ${concurrency} tareas × ${config.get("spotify.threads", 4)} threads spotdl (las fases yt-dlp usan colas de 2).`,
+    `Concurrencia efectiva: ${concurrency} tarea(s) de metadata/spotdl × ${config.get("spotify.threads", 4)} threads spotdl; YouTube (yt-dlp) de a ${youtubeConcurrency} (una salida por vez).`,
   );
   // [#NEW-SPOTDL-SKIP] Leemos el flag una vez para reusarlo en el resumen
   // y el reporte final (evita lecturas repetidas del config).
   const useSpotdlDownload = config.get("spotify.use_spotdl_download", false);
 
   logger.info(`Directorio de música: ${destination}`);
-  logger.info(`Concurrencia: ${concurrency}`);
+  logger.info(`Concurrencia: ${concurrency} (metadata/spotdl); YouTube: ${youtubeConcurrency}`);
   if (!useSpotdlDownload) {
     logger.info(
       `⏭ spotdl download: DESHABILITADO (spotify.use_spotdl_download=false). ` +
@@ -2622,6 +2630,10 @@ async function executePhases(ctx) {
         retryAfterSec:
           notFoundReasonCodes.get(trackDisplayName(t))?.retryAfterSec ??
           null,
+        nextAttemptAt:
+          notFoundReasonCodes.get(trackDisplayName(t))?.nextAttemptAt ?? null,
+        egressId:
+          notFoundReasonCodes.get(trackDisplayName(t))?.egressId ?? null,
       })),
     });
   } catch (err) {
@@ -2736,33 +2748,39 @@ function finalize(ctx, outcome) {
   // Bot-check de la corrida: conteo por pista final sin archivo +
   // estado del circuito. Va en summary SSE, last-run.json y como
   // errorCode de la operación cuando explica el fallo.
-  const botCheckTracks = finalMissingTracks.filter(
-    (t) =>
-      notFoundReasonCodes.get(trackDisplayName(t))?.reasonCode ===
-      YOUTUBE_BOT_CHECK,
+  const botCheckTracks = finalMissingTracks.filter((t) =>
+    ["YOUTUBE_EGRESS_LIMITED", YOUTUBE_BOT_CHECK].includes(
+      notFoundReasonCodes.get(trackDisplayName(t))?.reasonCode,
+    ),
   );
+  const trackWait = botCheckTracks
+    .map((t) => notFoundReasonCodes.get(trackDisplayName(t)))
+    .filter((w) => w?.nextAttemptAt)
+    .sort((a, b) => a.nextAttemptAt.localeCompare(b.nextAttemptAt))[0] ?? null;
   const botCheckStatus = ctx.fallback?.botCheckStatus?.() ?? null;
+  const botRetryAfterSec =
+    botCheckStatus?.retryAfterSec ||
+    (trackWait?.nextAttemptAt
+      ? Math.max(1, Math.ceil((Date.parse(trackWait.nextAttemptAt) - Date.now()) / 1000))
+      : Math.max(
+          0,
+          ...botCheckTracks.map(
+            (t) => notFoundReasonCodes.get(trackDisplayName(t))?.retryAfterSec ?? 0,
+          ),
+        ));
   const youtubeBotCheck =
     botCheckTracks.length > 0 || botCheckStatus?.open
       ? {
           reasonCode: "YOUTUBE_EGRESS_LIMITED", legacyReasonCode: YOUTUBE_BOT_CHECK,
           tracks: botCheckTracks.length,
-          retryAfterSec:
-            botCheckStatus?.retryAfterSec ??
-            Math.max(
-              0,
-              ...botCheckTracks.map(
-                (t) =>
-                  notFoundReasonCodes.get(trackDisplayName(t))
-                    ?.retryAfterSec ?? 0,
-              ),
-            ),
-          retryAt: botCheckStatus?.retryAt ?? null, nextAttemptAt: botCheckStatus?.nextAttemptAt ?? botCheckStatus?.retryAt ?? null, egresses: botCheckStatus?.egresses ?? [],
+          retryAfterSec: botRetryAfterSec,
+          retryAt: botCheckStatus?.retryAt ?? trackWait?.nextAttemptAt ?? null,
+          nextAttemptAt: botCheckStatus?.nextAttemptAt ?? botCheckStatus?.retryAt ?? trackWait?.nextAttemptAt ?? null,
+          egressId: botCheckStatus?.egressId ?? trackWait?.egressId ?? null,
+          egresses: botCheckStatus?.egresses ?? [],
           circuitOpen: Boolean(botCheckStatus?.open),
           cooldownMs: botCheckStatus?.cooldownMs ?? null,
-          message: botCheckMessage({
-            retryAfterSec: botCheckStatus?.retryAfterSec ?? null,
-          }),
+          message: botCheckMessage({ retryAfterSec: botRetryAfterSec || null }),
         }
       : null;
 
@@ -2784,6 +2802,8 @@ function finalize(ctx, outcome) {
         : (notFoundReasons.get(trackDisplayName(t)) ?? null),
       reasonCode: failure?.reasonCode ?? null,
       retryAfterSec: failure?.retryAfterSec ?? null,
+      nextAttemptAt: failure?.nextAttemptAt ?? null,
+      egressId: failure?.egressId ?? null,
       lyrics: file ? Boolean(lyricsSnapshot.snapshot[file]) : false,
       file,
       coverUrl: t.cover_url ?? null,
@@ -3031,6 +3051,10 @@ function finalize(ctx, outcome) {
         notFoundReasonCodes.get(trackDisplayName(t))?.reasonCode ?? null,
       retryAfterSec:
         notFoundReasonCodes.get(trackDisplayName(t))?.retryAfterSec ?? null,
+      nextAttemptAt:
+        notFoundReasonCodes.get(trackDisplayName(t))?.nextAttemptAt ?? null,
+      egressId:
+        notFoundReasonCodes.get(trackDisplayName(t))?.egressId ?? null,
     })),
     youtubeBotCheck,
     mediaTools: ctx.mediaTools ?? null,
@@ -3077,6 +3101,10 @@ function finalize(ctx, outcome) {
         retryAfterSec:
           notFoundReasonCodes.get(trackDisplayName(t))?.retryAfterSec ??
           null,
+        nextAttemptAt:
+          notFoundReasonCodes.get(trackDisplayName(t))?.nextAttemptAt ?? null,
+        egressId:
+          notFoundReasonCodes.get(trackDisplayName(t))?.egressId ?? null,
       })),
     },
   };
