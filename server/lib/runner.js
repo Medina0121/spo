@@ -53,6 +53,13 @@ import { killAllChildren } from "../../src/utils/Process.js";
 import { isTerminal } from "./jobStore.js";
 import { checkProxyHealth } from "../../src/utils/proxyHealth.js";
 import { normalizeMetadataError } from "../../src/spotify/metadataErrors.js";
+import { executeOperation } from "./operationRunner.js";
+import { summarizeOperation } from "./apiV2.js";
+import SpotifyMetadata from "../../src/spotify/SpotifyMetadata.js";
+import LyricsFetcher from "../../src/utils/LyricsFetcher.js";
+import PersistentCache from "../../src/utils/PersistentCache.js";
+import ProcessFactory from "../../src/utils/ProcessFactory.js";
+import { resolvePythonExecutable } from "../../src/utils/python.js";
 import logger from "../../src/logger.js";
 import {
   DEFAULT_DEEZER_ENRICH_TIMEOUT_MS,
@@ -140,7 +147,7 @@ export function copyFinishedTracksToLocalLibrary({ jobDir, tracks, localLibraryD
     if (track?.status !== "ok" || !track.file) continue;
     const rel = String(track.file);
     if (path.isAbsolute(rel) || rel.split(path.sep).includes("..")) continue;
-    const siblings = [rel, rel.replace(/\.[^.]+$/, ".lrc")];
+    const siblings = [rel, rel.replace(/\.[^.]+$/, ".lrc"), rel.replace(/\.[^.]+$/, ".lyrics.txt")];
     for (const [i, sibling] of siblings.entries()) {
       const src = path.join(jobDir, sibling);
       if (!fs.existsSync(src)) {
@@ -231,7 +238,7 @@ const resolveLyricsMissingByReason = (report) => {
 function normalizeSummary(summary) {
   const s = summary ?? {};
   const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
-  return {
+  const normalized = {
     total: num(s.total),
     ok: num(s.ok),
     failed: num(s.failed),
@@ -242,7 +249,53 @@ function normalizeSummary(summary) {
     official: num(s.official),
     reuploads: num(s.reuploads),
   };
+  // Aditivos: solo aparecen si el motor los reportó, para no
+  // cambiar la forma clásica en corridas sin bot-check.
+  if (s.youtubeBotCheck) normalized.youtubeBotCheck = s.youtubeBotCheck;
+  if (s.mediaTools) normalized.mediaTools = s.mediaTools;
+  // [#RESCATE-SOUNDCLOUD] Conteo de rescatadas por SoundCloud.
+  // Solo si el motor lo reportó (0 cuenta, null/ausente no): con
+  // `?? null` del llamador, Number(null) es 0 y un chequeo numérico
+  // solo lo añadiría siempre, cambiando la forma clásica.
+  if (s.soundcloudRescued != null)
+    normalized.soundcloudRescued = num(s.soundcloudRescued);
+  // [#RESCATE-DEEZER] Conteo de rescatadas por Deezer (mismo
+  // patrón: solo si el motor lo reportó, 0 cuenta).
+  if (s.deezerRescued != null)
+    normalized.deezerRescued = num(s.deezerRescued);
+  // [#ORQUESTADOR-PARALELO] Decisiones del orquestador y pendientes
+  // reintentables (mismo patrón: solo si el motor lo reportó).
+  if (s.orchestrator != null) normalized.orchestrator = s.orchestrator;
+  if (s.youtubeRetryable != null)
+    normalized.youtubeRetryable = num(s.youtubeRetryable);
+  return normalized;
 }
+
+// [#ORQUESTADOR-PARALELO] Decisión waiting_window (DESIGN §2.5):
+// solo si alguna pista pendiente tiene youtubeRetryable === true Y
+// el egress está limitado (su reasonCode). Si ninguna pista trae el
+// campo (jobs viejos / camino legacy), se conserva la conducta
+// actual: cualquier código de egress en el summary, el error o
+// alguna pista. Exportada para tests.
+export const shouldWaitForEgress = ({ tracks = [], egressWait = null, thrown = null } = {}) => {
+  const egressCodes = ["YOUTUBE_EGRESS_LIMITED", "YOUTUBE_BOT_CHECK"];
+  const egressLimitedByState =
+    egressCodes.includes(egressWait?.reasonCode) ||
+    egressCodes.includes(thrown?.code) ||
+    egressCodes.includes(thrown?.reasonCode);
+  const hasRetryableInfo = tracks.some(
+    (t) => t.youtubeRetryable === true || t.youtubeRetryable === false,
+  );
+  if (hasRetryableInfo) {
+    return tracks.some(
+      (t) => t.youtubeRetryable === true && egressCodes.includes(t.reasonCode),
+    );
+  }
+  return (
+    egressLimitedByState ||
+    tracks.some((t) => egressCodes.includes(t.reasonCode))
+  );
+};
 
 // Reconstruye { tracks, summary } desde el last-run.json del job.
 // `progressTracks` aporta la fuente (official/reupload) que el reporte
@@ -261,6 +314,12 @@ export function buildJobReport(jobDir, progressTracks = []) {
     audioFiles = [];
   }
   const lyricsByFile = report?.lyricsByFile ?? {};
+  const missingByName = new Map(
+    (report?.missingTracks ?? []).map((m) => [
+      trackKey(m.name, m.artists ?? []),
+      m,
+    ]),
+  );
 
   const metaTracks = [];
   const seen = new Set();
@@ -283,6 +342,7 @@ export function buildJobReport(jobDir, progressTracks = []) {
     const file =
       audioFiles.find((f) => trackMatchesFile(t, f)) ?? null;
     const prev = progressByKey.get(trackKey(t.name, t.artists));
+    const missing = missingByName.get(trackKey(t.name, t.artists));
     tracks.push({
       title: t.name,
       artists: t.artists,
@@ -290,8 +350,23 @@ export function buildJobReport(jobDir, progressTracks = []) {
       source: prev?.source ?? "unknown",
       lyrics: file ? Boolean(lyricsByFile[file]) : false,
       file,
-      // Si el progreso ya explicó el fallo, se conserva esa razón.
-      reason: file ? null : (prev?.reason ?? "sin archivo"),
+      // last-run.json manda (trae reasonCode); progreso de respaldo.
+      reason: file
+        ? null
+        : (missing?.reason ?? prev?.reason ?? "sin archivo"),
+      reasonCode: file
+        ? null
+        : (missing?.reasonCode ?? prev?.reasonCode ?? null),
+      retryAfterSec: file
+        ? null
+        : (missing?.retryAfterSec ?? prev?.retryAfterSec ?? null),
+      nextAttemptAt: file ? null : (missing?.nextAttemptAt ?? prev?.nextAttemptAt ?? null),
+      egressId: file ? null : (missing?.egressId ?? prev?.egressId ?? null),
+      // [#ORQUESTADOR-PARALELO] Reintentable en la siguiente ventana
+      // de YouTube (last-run.json manda; progreso de respaldo).
+      youtubeRetryable: file
+        ? null
+        : (missing?.youtubeRetryable ?? prev?.youtubeRetryable ?? null),
       // [#SPLAY-PROGRESO] Portada del progreso en vivo; el reporte en
       // disco no la guarda. % final: 100 si hay archivo, null si no.
       coverUrl: prev?.coverUrl ?? t.coverUrl ?? null,
@@ -311,6 +386,11 @@ export function buildJobReport(jobDir, progressTracks = []) {
       lyrics: Boolean(t.lyrics),
       file: t.file ?? null,
       reason: t.reason ?? null,
+      reasonCode: t.reasonCode ?? null,
+      retryAfterSec: t.retryAfterSec ?? null,
+      nextAttemptAt: t.nextAttemptAt ?? null,
+      egressId: t.egressId ?? null,
+      youtubeRetryable: t.youtubeRetryable ?? null,
       coverUrl: t.coverUrl ?? null,
       progress: t.progress ?? null,
     });
@@ -326,6 +406,17 @@ export function buildJobReport(jobDir, progressTracks = []) {
     lyricsMissingByReason: resolveLyricsMissingByReason(report),
     official: tracks.filter((t) => t.source === "official").length,
     reuploads: tracks.filter((t) => t.source === "reupload").length,
+    youtubeBotCheck:
+      report?.youtubeBotCheck ?? report?.summary?.youtubeBotCheck ?? null,
+    mediaTools: report?.mediaTools ?? report?.summary?.mediaTools ?? null,
+    // [#RESCATE-SOUNDCLOUD] Conteo del motor (last-run.json).
+    soundcloudRescued: report?.summary?.soundcloudRescued ?? null,
+    // [#RESCATE-DEEZER] Conteo del motor (last-run.json).
+    deezerRescued: report?.summary?.deezerRescued ?? null,
+    // [#ORQUESTADOR-PARALELO] Decisiones y pendientes reintentables
+    // del motor (last-run.json).
+    orchestrator: report?.summary?.orchestrator ?? null,
+    youtubeRetryable: report?.summary?.youtubeRetryable ?? null,
   });
 
   // [#SPLAY-PROGRESO] Colección desde el reporte (respaldo si el
@@ -385,7 +476,7 @@ const metadataProgressText = (progress) => {
 // emite una línea en la terminal; si no responde o no hay proxy
 // configurado, el job sigue sin proxy y también se avisa. Sin UI de
 // proxy: el visitante no configura nada.
-export async function realEngine({ url, jobDir, onProgress, signal, _run, sharedCacheDir = null, maxTrackSearchMs = DEFAULT_MAX_TRACK_SEARCH_MS, deezerEnrichTimeoutMs = DEFAULT_DEEZER_ENRICH_TIMEOUT_MS } = {}) {
+export async function realEngine({ url, jobDir, onProgress, signal, _run, sharedCacheDir = null, maxTrackSearchMs = DEFAULT_MAX_TRACK_SEARCH_MS, deezerEnrichTimeoutMs = DEFAULT_DEEZER_ENRICH_TIMEOUT_MS, onlySongIds = null, refreshMetadata = false, lyricsEnabled = true } = {}) {
   // [#MEJORAS-7] La caché del motor vive en la carpeta compartida,
   // no en la del job: sin esto cada job estrenaba cachés vacíos.
   const cacheDir = sharedCacheDir ?? resolveSharedCacheDir();
@@ -402,6 +493,9 @@ export async function realEngine({ url, jobDir, onProgress, signal, _run, shared
   const jobConfig = deepMerge(repoConfig, {
     paths: { music: jobDir, log: jobDir, cache: cacheDir },
     spotify: {
+      // API v2 options.lyrics=false: sin proveedores no se busca
+      // letra en la descarga (el cliente ya la tiene o no la quiere).
+      ...(lyricsEnabled === false ? { lyrics_providers: [] } : {}),
       proxy: buildJobProxyConfig({
         repoConfig,
         proxyUrl: proxy?.url,
@@ -454,8 +548,94 @@ export async function realEngine({ url, jobDir, onProgress, signal, _run, shared
 
   const run = _run ?? (await import("../../src/orchestrator.js")).run;
   const config = new Config({ configPath: jobConfigPath, env });
-  return run([url], { config, onProgress, signal });
+  // API v2: onlySongIds acota el pipeline al subconjunto planeado
+  // (refresh/repair) y refreshMetadata fuerza metadata fresca.
+  return run([url], {
+    config,
+    onProgress,
+    signal,
+    refreshMetadata,
+    onlySongIds: onlySongIds ? new Set(onlySongIds) : null,
+  });
 }
+
+// API v2: metadata fresca sin pasar por el pipeline de descarga.
+// Misma SpotifyMetadata y misma caché compartida que el motor, con
+// forceRefresh: check/refresh/repair nunca deciden con metadata
+// vieja. El fallback spotdl save usa el mismo ProcessFactory.
+const defaultFetchMetadata = ({ sharedCacheDir, metadataFetchFn }) => {
+  const repoConfig = readJsonIfExists(path.join(REPO_ROOT, "config.json")) ?? {};
+  const cacheDir = sharedCacheDir ?? resolveSharedCacheDir();
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const metadata = new SpotifyMetadata({
+    processFactory: new ProcessFactory(
+      resolvePythonExecutable(repoConfig.spotify?.python_executable, { logger }),
+      ["-m", "spotdl"],
+    ),
+    logger,
+    diskCache: new PersistentCache({
+      filePath: path.join(cacheDir, "metadata-cache.json"),
+      logger,
+      ttlMs: repoConfig.spotify?.metadata_cache_ttl_ms ?? 24 * 3600 * 1000,
+      maxEntries: 200,
+    }),
+    fetchFn: metadataFetchFn ?? null,
+    pathfinderHash:
+      process.env.SPO_PATHFINDER_HASH ??
+      repoConfig.spotify?.pathfinder_hash ??
+      null,
+  });
+  return {
+    fetchMetadata: (url, { signal, onProgress } = {}) =>
+      metadata.fetch(url, signal, { forceRefresh: true, onProgress }),
+    fetchCollectionName: (url, signal) => metadata.fetchCollectionName(url, signal),
+  };
+};
+
+// API v2 repair lyrics: LyricsFetcher con la misma config de proxy
+// del servidor que un job normal, sin descargar audio. Escribe
+// .lrc o .lyrics.txt en la carpeta del job.
+const defaultFetchLyrics = async ({ track, outputDir, basename, jobDir, sharedCacheDir }) => {
+  const cacheDir = sharedCacheDir ?? resolveSharedCacheDir();
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const repoConfig = readJsonIfExists(path.join(REPO_ROOT, "config.json")) ?? {};
+  const proxy = resolveServerProxy({ env: process.env, repoConfig });
+  let proxyActive = false;
+  if (proxy) {
+    const health = await checkProxyHealth(proxy.url, {
+      timeoutMs: PROXY_HEALTH_TIMEOUT_MS,
+    });
+    proxyActive = health.ok;
+  }
+  const jobConfig = deepMerge(repoConfig, {
+    paths: { music: jobDir, log: jobDir, cache: cacheDir },
+    spotify: {
+      proxy: buildJobProxyConfig({
+        repoConfig,
+        proxyUrl: proxy?.url,
+        proxyActive,
+      }),
+    },
+    deezer: { enabled: false },
+    library: { reuse_local: false },
+  });
+  const configPath = path.join(jobDir, "config.json");
+  if (!fs.existsSync(configPath)) {
+    const tmpPath = path.join(jobDir, `.config.${process.pid}.tmp`);
+    fs.writeFileSync(tmpPath, JSON.stringify(jobConfig, null, 2));
+    fs.renameSync(tmpPath, configPath);
+  }
+  const env = { ...process.env };
+  if (!proxyActive) delete env.SPOTIFY_PROXY_URL;
+  const config = new Config({ configPath, env });
+  const fetcher = new LyricsFetcher(logger, config);
+  const artists = track.artists?.length ? track.artists : [track.artist].filter(Boolean);
+  return fetcher.saveLrc(artists[0] ?? "", track.name ?? "", outputDir, basename, {
+    duration: track.duration ?? null,
+    album: track.album_name ?? null,
+    artists,
+  });
+};
 
 export function createRunner({
   jobStore,
@@ -483,6 +663,10 @@ export function createRunner({
   maxTrackSearchMs = DEFAULT_MAX_TRACK_SEARCH_MS,
   deezerEnrichTimeoutMs = DEFAULT_DEEZER_ENRICH_TIMEOUT_MS,
   statfsFn = fs.statfsSync,
+  // API v2: deps inyectables de la operación (tests). Sin ellas se
+  // usan metadata fresca real y LyricsFetcher real.
+  operationDeps = {},
+  metadataFetchFn = null,
 } = {}) {
   const queue = []; // ids en espera
   let currentId = null;
@@ -494,6 +678,13 @@ export function createRunner({
   // con JOB_CANCELLED al finalizar (el apagado del servidor sigue
   // mandando: `aborted` se comprueba antes).
   const cancelledIds = new Set();
+  const waitTimers = new Map();
+  const scheduleWait = (job) => {
+    clearTimeout(waitTimers.get(job.id));
+    const delay = Math.max(0, Date.parse(job.nextAttemptAt || "") - Date.now());
+    const timer = setTimeout(() => { waitTimers.delete(job.id); const cur=jobStore.get(job.id); if(cur && ["waiting_window","egress_limited"].includes(cur.status)){ jobStore.update(job.id,{status:"queued",nextAttemptAt:null}); if(!queue.includes(job.id)) queue.push(job.id); pump(); } }, Math.min(delay, 2_147_000_000));
+    timer.unref?.(); waitTimers.set(job.id,timer);
+  };
 
   function position(jobId) {
     if (currentId === jobId) return 1;
@@ -556,6 +747,13 @@ export function createRunner({
     const handleProgress = (event) => {
       if (!event || typeof event !== "object") return;
       switch (event.type) {
+        case "operation":
+          if (event.operation) jobStore.setOperation(id, event.operation);
+          break;
+        case "plan":
+          // setOperation ya emite `plan` al guardar el plan; aquí
+          // solo se registra si llega suelto sin operation.
+          break;
         case "metadata": {
           const progress = {
             step: event.step ?? "metadata",
@@ -589,6 +787,7 @@ export function createRunner({
           // Llega antes que cualquier descarga porque fetch() emite
           // el "ok" con el conteo al final de la lectura de metadata.
           if (
+            job.apiVersion !== 2 &&
             progress.status === "ok" &&
             typeof progress.count === "number" &&
             !tooLarge
@@ -613,6 +812,7 @@ export function createRunner({
           // de descargar la primera pista. Si el disco no da, se
           // aborta el engine igual que con tooLarge.
           if (
+            job.apiVersion !== 2 &&
             progress.status === "ok" &&
             typeof progress.count === "number" &&
             !tooLarge &&
@@ -681,17 +881,52 @@ export function createRunner({
     let result = null;
     let thrown = null;
     try {
-      result = await engine({
-        url: job.url,
-        jobDir,
-        onProgress: handleProgress,
-        signal: currentController.signal,
-        sharedCacheDir,
-        // [#MEJORAS-17] El engine real los inyecta en el config del
-        // job; un engine inyectado en tests los ignora sin romperse.
-        maxTrackSearchMs,
-        deezerEnrichTimeoutMs,
-      });
+      if (job.apiVersion === 2) {
+        const defaults = operationDeps.fetchMetadata
+          ? {}
+          : defaultFetchMetadata({ sharedCacheDir, metadataFetchFn });
+        result = await executeOperation({
+          job: { ...job, _request: jobStore.peekRequest(id) ?? {} },
+          jobDir,
+          onProgress: handleProgress,
+          signal: currentController.signal,
+          maxPlaylistTracks,
+          checkTrackCountFn: checkTrackCount,
+          diskCheckFn: (trackCount) =>
+            checkDiskSpace({
+              freeBytes: getFreeDiskBytes(jobDir, statfsFn),
+              estimatedBytes: estimateJobBytes(trackCount),
+              maxJobBytes: maxJobMb * MB_BYTES,
+              minFreeBytes: minFreeDiskMb * MB_BYTES,
+            }),
+          fetchMetadata: operationDeps.fetchMetadata ?? defaults.fetchMetadata,
+          fetchCollectionName:
+            operationDeps.fetchCollectionName ?? defaults.fetchCollectionName ?? null,
+          fetchLyrics:
+            operationDeps.fetchLyrics ??
+            ((args) => defaultFetchLyrics({ ...args, jobDir, sharedCacheDir })),
+          engine: (args) =>
+            engine({
+              ...args,
+              sharedCacheDir,
+              maxTrackSearchMs,
+              deezerEnrichTimeoutMs,
+              lyricsEnabled: jobStore.peekRequest(id)?.options?.lyrics !== false,
+            }),
+        });
+      } else {
+        result = await engine({
+          url: job.url,
+          jobDir,
+          onProgress: handleProgress,
+          signal: currentController.signal,
+          sharedCacheDir,
+          // [#MEJORAS-17] El engine real los inyecta en el config del
+          // job; un engine inyectado en tests los ignora sin romperse.
+          maxTrackSearchMs,
+          deezerEnrichTimeoutMs,
+        });
+      }
     } catch (err) {
       thrown = err;
     }
@@ -701,6 +936,9 @@ export function createRunner({
     // manda sobre el progreso parcial: si el engine escribió el
     // reporte, las pistas y el resumen salen de ahí.
     const current = jobStore.get(id);
+    // API v2: la operación ya reconcilia sus tracks (plan + disco);
+    // buildJobReport las pisaría con la forma clásica sin songId.
+    const v2Result = job.apiVersion === 2 && result?.tracks ? result : null;
     const {
       tracks,
       summary,
@@ -708,9 +946,25 @@ export function createRunner({
       metadataError: reportMetadataError,
       errorCode: reportErrorCode,
       errorDetail: reportErrorDetail,
-    } = buildJobReport(jobDir, current?.tracks ?? []);
+    } = v2Result
+      ? {
+          tracks: v2Result.tracks,
+          summary: v2Result.summary,
+          collection: v2Result.collection,
+          metadataError: null,
+          errorCode: null,
+          errorDetail: null,
+        }
+      : buildJobReport(jobDir, current?.tracks ?? []);
     if (tracks.length > 0) jobStore.replaceTracks(id, tracks);
-    if (collection && !current?.collection) jobStore.setCollection(id, collection);
+    if (
+      collection &&
+      (!current?.collection ||
+        current.collection.name === current.collection.spotifyId)
+    ) {
+      jobStore.setCollection(id, collection);
+    }
+    if (v2Result?.operation) jobStore.setOperation(id, v2Result.operation);
 
     // [#MEJORAS-8] La cancelación pedida por el usuario se consume
     // aquí (una sola vez): si el apagado del servidor también llegó,
@@ -775,6 +1029,29 @@ export function createRunner({
       errorDetail = classified.detail;
     } else if (result?.exitCode === 0) {
       status = "done";
+    } else if (job.apiVersion === 2 && v2Result) {
+      // Parcial honesto: algo salió y algo falló (o todo lo
+      // planeado falló). El detalle por pista va en tracks[].
+      const failedCount = tracks.filter((t) => t.status === "failed").length;
+      const okCount = tracks.filter(
+        (t) => t.status === "ok" || t.status === "present",
+      ).length;
+      status = "failed";
+      const botCheck = v2Result.operation?.youtubeBotCheck ?? null;
+      // Parcial con algo entregado: OPERATION_PARTIAL manda y el
+      // bot-check va en operation.reasonCode/tracks. Sin nada
+      // entregado y bot-check explicándolo, el código específico
+      // es el que el cliente necesita para esperar y reintentar.
+      errorCode =
+        okCount > 0
+          ? "OPERATION_PARTIAL"
+          : botCheck
+            ? "YOUTUBE_EGRESS_LIMITED"
+            : "OPERATION_FAILED";
+      errorDetail = botCheck
+        ? `${failedCount} pista(s) fallaron en la operación ${job.operation?.kind ?? ""}; ${botCheck.tracks} por bot-check de YouTube. ${botCheck.message}`.trim()
+        : `${failedCount} pista(s) fallaron en la operación ${job.operation?.kind ?? ""}.`.trim();
+      error = errorDetail;
     } else {
       status = "failed";
       const metaErr =
@@ -798,19 +1075,43 @@ export function createRunner({
       }
       error = errorDetail;
     }
-    // [#MEJORAS-5] Línea propia del runner: también va al log del job.
+    const egressWait = v2Result?.operation?.youtubeBotCheck ?? summary?.youtubeBotCheck ?? null;
+    const egressLimited = shouldWaitForEgress({ tracks, egressWait, thrown });
+    const waitTrack = tracks
+      .filter((t) => t.nextAttemptAt)
+      .sort((a, b) => a.nextAttemptAt.localeCompare(b.nextAttemptAt))[0] ?? null;
+    const retryAfterSec =
+      egressWait?.retryAfterSec ?? thrown?.retryAfterSec ?? waitTrack?.retryAfterSec ?? null;
+    let nextAttemptAt =
+      egressWait?.nextAttemptAt ?? egressWait?.retryAt ??
+      thrown?.nextAttemptAt ?? thrown?.retryAt ??
+      waitTrack?.nextAttemptAt ?? null;
+    if (egressLimited && !nextAttemptAt && retryAfterSec > 0) {
+      nextAttemptAt = new Date(Date.now() + retryAfterSec * 1000).toISOString();
+    }
+    // Solo-egress-limited (o parcial explicado por egress) espera y
+    // reanuda solo: nunca failed, sin tope de intentos que lo mate
+    // en silencio. Cancelar un waiting_window sigue disponible.
+    if (!aborted && !wasCancelled && !timedOut && !tooLarge && !diskFail && egressLimited && nextAttemptAt && status !== "done") {
+      if (Date.parse(nextAttemptAt) <= Date.now()) {
+        nextAttemptAt = new Date(Date.now() + 1000).toISOString();
+      }
+      status = "waiting_window"; error = null; errorCode = "YOUTUBE_EGRESS_LIMITED"; errorDetail = "YouTube está limitando las salidas disponibles; spo reintentará solo en la siguiente ventana.";
+    }
     if (error) {
       logger.error(error);
       jobStore.appendLine(id, `✖ ${error}`, "error");
     }
+    const waiting = status === "waiting_window";
     jobStore.update(id, {
       status,
-      finishedAt: new Date().toISOString(),
-      summary,
-      error,
-      errorCode,
-      errorDetail,
+      finishedAt: waiting ? null : new Date().toISOString(),
+      summary, error, errorCode, errorDetail,
+      nextAttemptAt: waiting ? nextAttemptAt : null,
+      egressId: egressWait?.egressId ?? waitTrack?.egressId ?? thrown?.egressId ?? tracks.find(t=>t.egressId)?.egressId ?? null,
+      attempt: (job.attempt ?? 0) + (waiting ? 1 : 0),
     });
+    if (waiting) scheduleWait(jobStore.get(id));
 
     // [#MEJORAS-19] Biblioteca local: solo cuando el job ya quedo
     // terminal y el servidor no se esta apagando. Un fallo de copia
@@ -855,11 +1156,16 @@ export function createRunner({
     await logger.flush();
   }
 
+  for (const job of jobStore.list()) {
+    if (job.status === "queued" && !queue.includes(job.id)) queue.push(job.id);
+    if (["waiting_window","egress_limited"].includes(job.status)) scheduleWait(job);
+  }
+  queueMicrotask(pump);
   return {
     // Encola un job ya creado en el store. Devuelve su posición
     // (1 = se está procesando o es el siguiente).
     enqueue(jobId) {
-      queue.push(jobId);
+      if (!queue.includes(jobId) && currentId !== jobId) queue.push(jobId);
       const pos = position(jobId);
       pump();
       return pos;
@@ -901,18 +1207,32 @@ export function createRunner({
     cancel(jobId) {
       const job = jobStore.get(jobId);
       if (!job || isTerminal(job.status)) return false;
-      if (jobId === currentId && job.status === "running") {
+      if (jobId === currentId && ["running","downloading"].includes(job.status)) {
         cancelledIds.add(jobId);
         currentController?.abort();
         killAllChildren("SIGTERM");
         return true;
       }
       const idx = queue.indexOf(jobId);
-      if (idx !== -1 && job.status === "queued") {
-        queue.splice(idx, 1);
+      if ((idx !== -1 && job.status === "queued") || ["waiting_window","egress_limited"].includes(job.status)) {
+        if(idx!==-1) queue.splice(idx, 1); clearTimeout(waitTimers.get(jobId)); waitTimers.delete(jobId);
         const jobDir = jobStore.dirFor(jobId);
         fs.mkdirSync(jobDir, { recursive: true });
-        const { summary } = buildJobReport(jobDir, job.tracks ?? []);
+        const { summary } =
+          job.apiVersion === 2
+            ? {
+                summary: {
+                  total: (job.tracks ?? []).length,
+                  ok: 0,
+                  failed: 0,
+                  withLyrics: 0,
+                  lyricsMissingByReason: { rateLimited: 0, notFound: 0, unknown: 0 },
+                  official: 0,
+                  reuploads: 0,
+                  operation: summarizeOperation(job.tracks ?? []),
+                },
+              }
+            : buildJobReport(jobDir, job.tracks ?? []);
         const now = new Date().toISOString();
         jobStore.appendLine(jobId, "✖ El job fue cancelado.", "error");
         jobStore.update(jobId, {

@@ -186,13 +186,18 @@ describe("run() con deps inyectados (Fase 5: A8)", () => {
 });
 
 describe("PHASES (Fase 5: B9)", () => {
-  it("10 fases con id, nombre y etiqueta únicos", () => {
+  it("12 fases con id, nombre y etiqueta únicos", () => {
     const entries = Object.values(PHASES);
-    assert.equal(entries.length, 10);
-    assert.deepEqual(entries.map((p) => p.id), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-    assert.equal(new Set(entries.map((p) => p.name)).size, 10);
+    assert.equal(entries.length, 12);
+    assert.deepEqual(entries.map((p) => p.id), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    assert.equal(new Set(entries.map((p) => p.name)).size, 12);
     assert.equal(PHASES.DOWNLOAD.name, "download");
     assert.equal(PHASES.REPORT.name, "report");
+    // [#ORQUESTADOR-PARALELO] La fase paralela es la 5 (entre
+    // SEARCH_FALLBACK y SOUNDCLOUD_RESCUE); las demás se recorren +1.
+    assert.equal(PHASES.PARALLEL_ORCHESTRATOR.id, 5);
+    assert.equal(PHASES.PARALLEL_ORCHESTRATOR.name, "parallel-orchestrator");
+    assert.equal(PHASES.SOUNDCLOUD_RESCUE.id, 6);
   });
 });
 
@@ -221,7 +226,7 @@ describe("runInQueue / trackEvent / artistsOf (Fase 5: A8)", () => {
   it("trackEvent construye el evento con defaults", () => {
     assert.deepEqual(trackEvent({ title: "T", artists: ["A"], status: "ok" }), {
       type: "track",
-      track: { title: "T", artists: ["A"], status: "ok", source: "unknown", lyrics: false, file: null, reason: null, coverUrl: null, progress: null },
+      track: { title: "T", artists: ["A"], status: "ok", source: "unknown", lyrics: false, file: null, reason: null, reasonCode: null, retryAfterSec: null, nextAttemptAt: null, egressId: null, coverUrl: null, progress: null },
     });
   });
 

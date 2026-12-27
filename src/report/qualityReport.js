@@ -47,6 +47,14 @@ export const summarizeQuality = (tracks, lyricsMissingReasons = null) => {
     const codec = t.codec || "desconocido";
     codecs[codec] = (codecs[codec] || 0) + 1;
   }
+  // [#ORQUESTADOR-PARALELO] Conteo por fuente de descarga
+  // (official/reupload/deezer/soundcloud/unknown); lo alimenta
+  // sourceByFile en buildQualityReport.
+  const sources = {};
+  for (const t of tracks) {
+    const source = t.source || "unknown";
+    sources[source] = (sources[source] || 0) + 1;
+  }
   const sorted = measured.map((t) => t.bitrateKbps).sort((a, b) => a - b);
   const median = sorted.length
     ? sorted.length % 2
@@ -85,6 +93,7 @@ export const summarizeQuality = (tracks, lyricsMissingReasons = null) => {
       : null,
     medianKbps: median,
     codecs,
+    sources,
     worst: worst
       ? { file: worst.file, codec: worst.codec, bitrateKbps: worst.bitrateKbps }
       : null,
@@ -106,10 +115,23 @@ export const buildQualityReport = async ({
   concurrency = 4,
   enriched = null,
   failed = [],
+  // Estado real ffmpeg/ffprobe (probe de arranque/capabilities).
+  // Sin él se infiere del sondeo, como antes; con él, una corrida
+  // sin archivos ya no finge "ffprobe no disponible".
+  mediaTools = null,
   // [#MEJORAS-18] Map archivo → motivo de la falta de letra, solo
   // para el desglose de la corrida (la biblioteca no se desglosa).
   lyricsMissingReasons = null,
+  // [#ORQUESTADOR-PARALELO] Map archivo relativo → {source, score}
+  // de la corrida (lo escribe el orquestador); null = sin datos.
+  sourceByFile = null,
 } = {}) => {
+  const sourceOf = (file) => {
+    const entry = sourceByFile?.get?.(file) ?? sourceByFile?.[file] ?? null;
+    if (!entry) return { source: "unknown", score: null };
+    if (typeof entry === "string") return { source: entry, score: null };
+    return { source: entry.source ?? "unknown", score: entry.score ?? null };
+  };
   const library = [...new Set(libraryFiles)];
   const runSet = new Set(runFiles);
   const probed = await mapBounded(library, concurrency, async (file) => {
@@ -121,6 +143,7 @@ export const buildQualityReport = async ({
       duration: probe?.duration ?? null,
       ffprobeSkipped: Boolean(probe?.skipped),
       lyrics: lyricsStateOf(musicDir, file),
+      ...sourceOf(file),
     };
   });
   const runTracks = probed.filter((t) => runSet.has(t.file));
@@ -136,13 +159,31 @@ export const buildQualityReport = async ({
       duration: probe?.duration ?? null,
       ffprobeSkipped: Boolean(probe?.skipped),
       lyrics: lyricsStateOf(musicDir, file),
+      ...sourceOf(file),
     });
   }
   const all = [...probed, ...runTracks.filter((t) => missingRun.includes(t.file))];
+  const ffprobeAvailable =
+    typeof mediaTools?.ffprobeAvailable === "boolean"
+      ? mediaTools.ffprobeAvailable
+      : all.some((t) => !t.ffprobeSkipped);
   return {
     version: 1,
     generatedAt: new Date().toISOString(),
-    ffprobeAvailable: all.some((t) => !t.ffprobeSkipped),
+    ffprobeAvailable,
+    ffmpegAvailable:
+      typeof mediaTools?.ffmpegAvailable === "boolean"
+        ? mediaTools.ffmpegAvailable
+        : null,
+    mediaTools: mediaTools
+      ? {
+          ffmpegAvailable: mediaTools.ffmpegAvailable ?? null,
+          ffprobeAvailable: mediaTools.ffprobeAvailable ?? null,
+          degraded: mediaTools.degraded ?? [],
+          warnings: mediaTools.warnings ?? [],
+          installHint: mediaTools.installHint ?? null,
+        }
+      : null,
     run: {
       ...summarizeQuality(runTracks, lyricsMissingReasons),
       downloaded: runTracks.filter((t) => !new Set(reusedFiles).has(t.file)).length,
@@ -157,6 +198,8 @@ export const buildQualityReport = async ({
       failed: failed.map((f) => ({
         name: f.name,
         reason: f.reason ?? null,
+        reasonCode: f.reasonCode ?? null,
+        retryAfterSec: f.retryAfterSec ?? null,
       })),
       details: runTracks,
     },
@@ -185,7 +228,12 @@ export const formatQualityReport = (report) => {
   const lines = ["────────── CALIDAD (ffprobe) ──────────"];
   if (!report.ffprobeAvailable) {
     lines.push(
-      "⚠️ ffprobe no disponible: sin bitrate/códec medidos en esta corrida.",
+      "⚠️ ffprobe no disponible: sin bitrate/códec medidos en esta corrida. Instala el paquete ffmpeg (Debian/Ubuntu: sudo apt install ffmpeg) y reinicia spo.",
+    );
+  }
+  if (report.ffmpegAvailable === false) {
+    lines.push(
+      "⚠️ ffmpeg no disponible: yt-dlp/spotdl no pueden extraer ni convertir audio. Instala el paquete ffmpeg y reinicia spo.",
     );
   }
   const downloadedCount = run.downloaded ?? run.tracks;
@@ -204,6 +252,12 @@ export const formatQualityReport = (report) => {
     );
     lines.push(`  Bitrate (kbps): ${distributionLine(run)}`);
     lines.push(`  Códecs: ${codecsLine(run)}`);
+    const knownSources = Object.entries(run.sources ?? {})
+      .filter(([source]) => source !== "unknown")
+      .sort((a, b) => b[1] - a[1]);
+    if (knownSources.length > 0) {
+      lines.push(`  Fuentes: ${knownSources.map(([source, n]) => `${source} ${n}`).join(" · ")}`);
+    }
     if (run.worst)
       lines.push(
         `  Peor pista: ${run.worst.file} (${run.worst.bitrateKbps} kbps ${run.worst.codec || "?"})`,
@@ -234,7 +288,9 @@ export const formatQualityReport = (report) => {
   if (run.failed.length > 0) {
     lines.push(`  Fallidas: ${run.failed.length}`);
     for (const f of run.failed)
-      lines.push(`    - ${f.name}${f.reason ? `: ${f.reason}` : ""}`);
+      lines.push(
+        `    - ${f.name}${f.reasonCode ? ` [${f.reasonCode}]` : ""}${f.reason ? `: ${f.reason}` : ""}`,
+      );
   }
   if (library.measured > 0) {
     lines.push(

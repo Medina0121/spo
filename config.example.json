@@ -26,6 +26,7 @@
     "spotdl_probe_timeout_ms": 30000,
     "ytdlp_timeout_ms": 300000,
     "cookies_extract_timeout_ms": 60000,
+    "bot_check_cooldown_ms": 1800000,
     "yt_dlp_args": "",
     "force_ipv4": true,
     "cookies_cache_ttl_ms": 21600000,
@@ -41,6 +42,7 @@
     "metadata_cache_ttl_ms": 86400000,
     "search_cache_ttl_ms": 604800000,
     "python_executable": "python",
+    "yt_dlp_executable": "",
     "proxy": {
       "enabled": false,
       "url": "",
@@ -81,6 +83,31 @@
     "enabled": false,
     "quality": 3
   },
+  "soundcloud": {
+    "enabled": false,
+    "search_count": 5,
+    "min_bitrate_kbps": 128,
+    "max_download_attempts": 2
+  },
+  "deezer_rescue": {
+    "enabled": false,
+    "container": "deemix",
+    "music_dir": "~/deemix/music",
+    "search_count": 5,
+    "min_bitrate_kbps": 128,
+    "max_download_attempts": 2,
+    "timeout_ms": 300000,
+    "max_downloads_per_run": 100
+  },
+  "orchestrator": {
+    "enabled": false,
+    "parallel_evaluation": true,
+    "tier2_enabled": true,
+    "tier2_min_primary_failures": 2,
+    "tier2_max_tracks_per_run": 50,
+    "max_download_attempts_per_track": 2,
+    "ledger_path": ""
+  },
   "logging": {
     "level": "info"
   },
@@ -102,5 +129,19 @@
   "paths": {
     "music": "~/Music/Spotify",
     "log": "~/Music/Spotify/logs"
+  },
+  "youtube": {
+    "proxy_url": "",
+    "proxy_health_timeout_ms": 750,
+    "egress_min_interval_ms": 20000,
+    "egress_budget_per_hour": 60,
+    "egress_state_path": "",
+    "po_token": {
+      "provider": "auto",
+      "url": "http://127.0.0.1:4416",
+      "health_timeout_ms": 750,
+      "cache_ttl_ms": 30000,
+      "player_client": "auto"
+    }
   }
 }

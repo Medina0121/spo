@@ -256,7 +256,7 @@ describe("headers de seguridad y errores sin stack trace", () => {
     }
   });
 
-  it("JSON inválido → 400 y body >10kb → 413, sin stack trace en el cuerpo", async () => {
+  it("JSON inválido → 400 y body de jobs >256kb → 413, sin stack trace en el cuerpo", async () => {
     const badJson = await fetch(`${srv.base}/api/jobs`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -271,7 +271,9 @@ describe("headers de seguridad y errores sin stack trace", () => {
     const big = await fetch(`${srv.base}/api/jobs`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: PLAYLIST, relleno: "x".repeat(11 * 1024) }),
+      // API v2: /api/jobs admite 256 KB (manifiesto); el resto de
+      // la API sigue en 10 KB. Aquí se supera el de jobs.
+      body: JSON.stringify({ url: PLAYLIST, relleno: "x".repeat(300 * 1024) }),
     });
     assert.equal(big.status, 413);
     const bigBody = await big.json();

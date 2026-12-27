@@ -34,6 +34,9 @@ export function isTerminal(status) {
 }
 
 function trackKey(track) {
+  // API v2: la identidad es el songId de Spotify (dos pistas con el
+  // mismo título/artista no se pisan). Sin songId, la clave clásica.
+  if (track.songId) return `song:${track.songId}`;
   const artists = Array.isArray(track.artists)
     ? track.artists.join(",")
     : (track.artists ?? "");
@@ -49,7 +52,10 @@ function normalizeTrack(track) {
     : track.artists
       ? [track.artists]
       : [];
-  return {
+  const str = (v) => (typeof v === "string" && v ? stripEmojis(v) : null);
+  const num = (v) =>
+    typeof v === "number" && Number.isFinite(v) ? v : null;
+  const base = {
     title: stripEmojis(track.title ?? ""),
     artists: artists.map((a) => stripEmojis(a)),
     status: track.status ?? "pending",
@@ -57,6 +63,10 @@ function normalizeTrack(track) {
     lyrics: Boolean(track.lyrics),
     file: track.file ?? null,
     reason: track.reason ? stripEmojis(track.reason) : null,
+    // Código estable del fallo (p. ej. YOUTUBE_BOT_CHECK) también
+    // en jobs clásicos: API y SSE no obligan a parsear el texto.
+    reasonCode: str(track.reasonCode),
+    retryAfterSec: num(track.retryAfterSec), ...(track.nextAttemptAt?{nextAttemptAt:str(track.nextAttemptAt)}:{}), ...(track.egressId?{egressId:str(track.egressId)}:{}),
     // [#SPLAY-PROGRESO] Portada Spotify y % real cuando se conoce
     // (0 en espera, 100 lista, null indeterminado al descargar).
     // coverUrl solo https: nunca se refleja una URL rara del motor.
@@ -68,6 +78,52 @@ function normalizeTrack(track) {
       typeof track.progress === "number" && Number.isFinite(track.progress)
         ? Math.min(100, Math.max(0, Math.round(track.progress)))
         : null,
+  };
+  // API v2: identidad y plan por pista. Solo aparecen si la pista
+  // trae songId: un job clásico devuelve exactamente la forma de
+  // siempre (compatibilidad con clientes y tests existentes).
+  if (!track.songId) return base;
+  return {
+    ...base,
+    songId: str(track.songId),
+    album: str(track.album),
+    durationSec: num(track.durationSec),
+    action: str(track.action),
+    diff: str(track.diff),
+    localState: str(track.localState),
+    lyricsState: str(track.lyricsState),
+    // [#ORQUESTADOR-PARALELO] Reintentable en la siguiente ventana
+    // de YouTube (null = sin dato; el cliente lo usa para mostrar
+    // que la pista espera, no que falló).
+    youtubeRetryable:
+      typeof track.youtubeRetryable === "boolean" ? track.youtubeRetryable : null,
+    // Archivos entregables de la pista (rutas relativas al job):
+    // { audio, lyrics, plainLyrics } con null en lo que no aplica.
+    files: track.files && typeof track.files === "object"
+      ? {
+          audio: track.files.audio ?? null,
+          lyrics: track.files.lyrics ?? null,
+          plainLyrics: track.files.plainLyrics ?? null,
+        }
+      : null,
+    plain: Boolean(track.plain),
+    // Alias planos de files.lyrics/files.plainLyrics: es la forma
+    // que S!Play lee (track.lyricsFile / track.plainLyricsFile).
+    // files{} sigue siendo la forma canónica completa.
+    lyricsFile: track.files?.lyrics ?? track.lyricsFile ?? null,
+    plainLyricsFile: track.files?.plainLyrics ?? track.plainLyricsFile ?? null,
+    quality: track.quality && typeof track.quality === "object"
+      ? {
+          codec: str(track.quality.codec),
+          bitrateKbps: num(track.quality.bitrateKbps),
+          durationSec: num(track.quality.durationSec),
+          ffprobeAvailable:
+            typeof track.quality.ffprobeAvailable === "boolean"
+              ? track.quality.ffprobeAvailable
+              : null,
+          reasonCode: str(track.quality.reasonCode),
+        }
+      : null,
   };
 }
 
@@ -81,18 +137,44 @@ function mergeTrack(prev, next) {
   }
   if (next.file == null && prev.file != null) merged.file = prev.file;
   if (next.reason == null && prev.reason != null) merged.reason = prev.reason;
+  // Resuelta ok/present: el fallo anterior ya no manda.
+  if (["ok", "present"].includes(merged.status)) {
+    merged.reason = null;
+    merged.reasonCode = null;
+    merged.retryAfterSec = null; merged.nextAttemptAt=null; merged.egressId=null; merged.youtubeRetryable=null;
+  }
   if (next.lyrics === false && prev.lyrics === true) merged.lyrics = true;
   if (merged.coverUrl == null && prev.coverUrl != null) {
     merged.coverUrl = prev.coverUrl;
   }
   // El estado nunca retrocede: un pending/downloading tardío (replay,
   // fase que re-emite) no pisa una pista ya resuelta ok/failed.
-  const prevTerminal = prev.status === "ok" || prev.status === "failed";
-  const nextActive = merged.status === "pending" || merged.status === "downloading";
+  // API v2: un evento parcial del motor (sin songId/plan) no borra
+  // la identidad ni el plan ya conocidos de la pista.
+  for (const key of ["songId", "album", "durationSec", "action", "diff", "localState", "lyricsState", "files", "lyricsFile", "plainLyricsFile", "quality", "reasonCode", "retryAfterSec", "nextAttemptAt", "egressId", "youtubeRetryable"]) {
+    if (
+      ["reasonCode", "retryAfterSec", "nextAttemptAt", "egressId", "youtubeRetryable"].includes(key) &&
+      ["ok", "present"].includes(merged.status)
+    ) {
+      continue;
+    }
+    if (merged[key] == null && prev[key] != null) merged[key] = prev[key];
+  }
+  if (next.plain === false && prev.plain === true && merged.files?.plainLyrics) {
+    merged.plain = true;
+  }
+  const prevTerminal = ["ok", "failed", "present", "skipped"].includes(prev.status);
+  const nextActive = ["pending", "downloading", "planned"].includes(merged.status);
   if (prevTerminal && nextActive) {
     merged.status = prev.status;
     merged.progress = prev.progress ?? merged.progress;
-  } else if (merged.progress == null && merged.status !== "downloading") {
+  }
+  if (["ok", "present"].includes(merged.status)) {
+    merged.reason = null;
+    merged.reasonCode = null;
+    merged.retryAfterSec = null;
+  }
+  if (merged.progress == null && merged.status !== "downloading") {
     // null solo es indeterminado al descargar; en el resto se conserva
     // el último % conocido (p. ej. failed tras pending queda en 0).
     merged.progress = prev.progress ?? null;
@@ -103,6 +185,15 @@ function mergeTrack(prev, next) {
 function clone(value) {
   return value === undefined ? value : JSON.parse(JSON.stringify(value));
 }
+
+// API v2: `_request` (knownTracks/actions) vive SOLO en memoria: ni
+// se persiste en state.json ni sale por get/list. El manifiesto del
+// cliente no se guarda completo en ningún sitio.
+const cloneJob = (job) => {
+  if (!job) return null;
+  const { _request, _resumeRequest, ...rest } = job;
+  return clone(rest);
+};
 
 export function createJobStore(dataDir) {
   const jobsDir = path.join(dataDir, "jobs");
@@ -115,7 +206,8 @@ export function createJobStore(dataDir) {
     const tmpPath = path.join(jobsDir, job.id, `.state.${process.pid}.tmp`);
     const finalPath = path.join(jobsDir, job.id, "state.json");
     try {
-      fs.writeFileSync(tmpPath, JSON.stringify(job, null, 2));
+      const { _request, ...persisted } = job;
+      fs.writeFileSync(tmpPath, JSON.stringify(persisted, null, 2));
       fs.renameSync(tmpPath, finalPath);
     } catch (err) {
       // [#MEJORAS-1] Un fallo al persistir ya no es silencioso: si el
@@ -160,13 +252,13 @@ export function createJobStore(dataDir) {
       if (job.errorCode === undefined) job.errorCode = null;
       if (job.errorDetail === undefined) job.errorDetail = null;
       if (job.metadataProgress === undefined) job.metadataProgress = null;
-      if (job.status === "running" || job.status === "queued") {
-        job.status = "error";
-        job.finishedAt = new Date().toISOString();
-        job.error =
-          "El servidor se reinició antes de que el job terminara. Vuelve a crearlo.";
-        persist(job);
-      }
+      if (job.ownerPrincipal === undefined) job.ownerPrincipal = null;
+      if (job.apiVersion === undefined) job.apiVersion = 1;
+      if (job.clientOperationId === undefined) job.clientOperationId = null;
+      if (job.operation === undefined) job.operation = null;
+      job.nextAttemptAt ??= null; job.egressId ??= null; job.attempt ??= 0;
+      if (["running","downloading"].includes(job.status)) { job.status="queued"; job.nextAttemptAt=null; persist(job); }
+      // queued/waiting_window/egress_limited sobreviven: runner los reanuda.
       jobs.set(job.id, job);
     } catch {
       /* state.json corrupto: el job se ignora y su carpeta se poda luego */
@@ -185,12 +277,20 @@ export function createJobStore(dataDir) {
     // espacio libre del disco antes de encolar (camino A).
     dataDir,
 
-    create(url) {
+    create(url, extras = {}) {
       const now = new Date().toISOString();
       const job = {
         id: crypto.randomUUID(),
         url,
-        status: "queued",
+        // API v2: dueño (principal derivado del código, nunca el
+        // código), versión y operación pedida SIN el manifiesto
+        // completo: knownTracks/actions no se persisten, solo el
+        // plan resultante vive en tracks/operation.
+        ownerPrincipal: extras.ownerPrincipal ?? null,
+        apiVersion: extras.apiVersion ?? 1,
+        clientOperationId: extras.clientOperationId ?? null,
+        operation: extras.operation ?? null,
+        status: "queued", nextAttemptAt:null, egressId:null, attempt:0,
         createdAt: now,
         startedAt: null,
         finishedAt: null,
@@ -212,18 +312,29 @@ export function createJobStore(dataDir) {
       fs.mkdirSync(dirFor(job.id), { recursive: true });
       jobs.set(job.id, job);
       persist(job);
-      return clone(job);
+      return cloneJob(job);
     },
 
     get(id) {
+      return cloneJob(jobs.get(id) ?? null);
+    },
+
+    // API v2: adjunta la petición en memoria (sin persistir) y la
+    // lee el runner al procesar. get() la oculta a propósito; el
+    // runner usa peekRequest.
+    attachRequest(id, request) {
       const job = jobs.get(id);
-      return job ? clone(job) : null;
+      if (job) { job._request = request; job._resumeRequest = request ? { kind:request.kind??null, known:(request.knownTracks??[]).map(t=>({songId:t.songId,state:t.state??null,lyricsState:t.lyricsState??null})), actions:(request.actions??[]).map(a=>({songId:a.songId,type:a.type})) } : null; persist(job); }
+    },
+
+    peekRequest(id) {
+      const r=jobs.get(id)?._request ?? jobs.get(id)?._resumeRequest ?? null; return r ? {...r, knownTracks:r.knownTracks??r.known??[]} : null;
     },
 
     list() {
       return [...jobs.values()]
         .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
-        .map((job) => clone(job));
+        .map((job) => cloneJob(job));
     },
 
     update(id, patch) {
@@ -239,13 +350,14 @@ export function createJobStore(dataDir) {
           error: job.error,
           errorCode: job.errorCode ?? null,
           errorDetail: job.errorDetail ?? null,
+          operation: job.operation ?? null, nextAttemptAt: job.nextAttemptAt ?? null, egressId: job.egressId ?? null, attempt: job.attempt ?? 0,
         },
       };
       emit(id, statusEvent);
       if (patch.status && isTerminal(patch.status)) {
         emit(id, { type: "done", data: statusEvent.data });
       }
-      return clone(job);
+      return cloneJob(job);
     },
 
     appendLine(id, text, level = "info") {
@@ -268,7 +380,17 @@ export function createJobStore(dataDir) {
       if (!job) return;
       const normalized = normalizeTrack(track);
       const key = trackKey(normalized);
-      const idx = job.tracks.findIndex((t) => trackKey(t) === key);
+      // Un evento del motor sin songId calza con su pista v2 por
+      // artista::título en vez de duplicarla.
+      const idx = job.tracks.findIndex(
+        (t) =>
+          trackKey(t) === key ||
+          (!normalized.songId &&
+            t.songId &&
+            t.title.toLowerCase() === normalized.title.toLowerCase() &&
+            t.artists.join(",").toLowerCase() ===
+              normalized.artists.join(",").toLowerCase()),
+      );
       const merged =
         idx === -1 ? normalized : mergeTrack(job.tracks[idx], normalized);
       if (idx === -1) job.tracks.push(merged);
@@ -301,9 +423,31 @@ export function createJobStore(dataDir) {
         kind: ["playlist", "album", "track"].includes(collection.kind)
           ? collection.kind
           : "playlist",
+        // API v2: identidad de la colección en Spotify (solo si
+        // se conoce; el job clásico conserva su forma exacta).
+        ...((collection.spotifyId ?? job.collection?.spotifyId)
+          ? { spotifyId: collection.spotifyId ?? job.collection.spotifyId }
+          : {}),
+        ...((collection.url ?? job.collection?.url)
+          ? { url: collection.url ?? job.collection.url }
+          : {}),
       };
       persist(job);
       emit(id, { type: "collection", data: { collection: clone(job.collection) } });
+    },
+
+    // API v2: estado de la operación {kind, phase, plan, result}.
+    // Emite `operation` siempre y `plan` cuando el plan se conoce;
+    // el SSE los reenvía y el replay los reconstruye desde el job.
+    setOperation(id, operation) {
+      const job = jobs.get(id);
+      if (!job || !operation || typeof operation !== "object") return;
+      job.operation = { ...(job.operation ?? {}), ...operation };
+      persist(job);
+      emit(id, { type: "operation", data: { operation: clone(job.operation) } });
+      if (operation.plan) {
+        emit(id, { type: "plan", data: { plan: clone(operation.plan), operation: clone(job.operation) } });
+      }
     },
 
     setSummary(id, summary) {
@@ -319,6 +463,7 @@ export function createJobStore(dataDir) {
           error: job.error,
           errorCode: job.errorCode ?? null,
           errorDetail: job.errorDetail ?? null,
+          operation: job.operation ?? null, nextAttemptAt: job.nextAttemptAt ?? null, egressId: job.egressId ?? null,
         },
       });
     },
@@ -369,7 +514,7 @@ export function createJobStore(dataDir) {
     prune({ maxJobs = MAX_JOBS, maxAgeMs = MAX_JOB_AGE_MS } = {}) {
       const now = Date.now();
       const finished = [...jobs.values()]
-        .filter((j) => j.status !== "queued" && j.status !== "running")
+        .filter((j) => !["queued","running","downloading","waiting_window","egress_limited"].includes(j.status))
         .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1)); // más viejo primero
       const deleted = [];
       const remove = (job) => {
@@ -389,7 +534,7 @@ export function createJobStore(dataDir) {
       let excess = total - maxJobs;
       if (excess > 0) {
         const sorted = [...jobs.values()]
-          .filter((j) => j.status !== "queued" && j.status !== "running")
+          .filter((j) => !["queued","running","downloading","waiting_window","egress_limited"].includes(j.status))
           .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
         for (const job of sorted) {
           if (excess <= 0) break;

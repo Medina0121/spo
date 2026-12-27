@@ -30,6 +30,7 @@ import {
 } from "./lib/serverSecurity.js";
 import { resolveCoverTimeoutMs } from "./routes/cast.js";
 import { killAllChildren } from "../src/utils/Process.js";
+import { getMediaTools } from "../src/utils/mediaTools.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 3000);
@@ -47,6 +48,15 @@ const repoConfig = (() => {
     return {};
   }
 })();
+// ffmpeg/ffprobe al arrancar: aviso claro y degradación explícita
+// en /api/capabilities. No impide arrancar: sin ffprobe se descarga
+// sin verificación/calidad medida; sin ffmpeg la extracción falla.
+const mediaTools = getMediaTools({ forceRefresh: true });
+for (const warning of mediaTools.warnings) {
+  console.warn(`Aviso: ${warning}`);
+}
+if (mediaTools.installHint) console.warn(mediaTools.installHint);
+
 const localLibraryDir = resolveLocalLibraryDir({ repoConfig });
 if (localLibraryDir) {
   console.log(`Biblioteca local activa: ${localLibraryDir}`);
@@ -116,7 +126,7 @@ let security;
 try {
   security = validateServerSecurity({
     host,
-    accessCode: process.env.SPO_ACCESS_CODE,
+    accessCode: process.env.SPO_ACCESS_CODE ?? process.env.SPO_ACCESS_CODES,
     requireAccessCode,
   });
 } catch (err) {
@@ -125,6 +135,16 @@ try {
 }
 for (const warning of security.warnings) console.warn(`\n⚠️  ${warning}`);
 if (trustProxy > 0) console.log(`Trust proxy: ${trustProxy} salto(s) de confianza.`);
+{
+  const codeCount = new Set(
+    [process.env.SPO_ACCESS_CODE ?? "", ...(process.env.SPO_ACCESS_CODES ?? "").split(/[\n,]/)]
+      .map((c) => c.trim())
+      .filter(Boolean),
+  ).size;
+  if (codeCount > 1) {
+    console.log(`Códigos de acceso: ${codeCount} (un principal por código; jobs separados por dueño).`);
+  }
+}
 
 const { app, jobStore, runner } = createApp({
   dataDir,
@@ -140,6 +160,18 @@ const { app, jobStore, runner } = createApp({
   authBlockMs,
   requireAccessCode,
   coverTimeoutMs,
+  poTokenConfig: repoConfig.youtube?.po_token ?? {},
+  youtubeProxyUrl: repoConfig.youtube?.proxy_url ?? "",
+  soundcloudConfig: repoConfig.soundcloud ?? {},
+  // [#RESCATE-DEEZER] Rescate vía Deemix + orquestador paralelo:
+  // el servidor los lee del config.json del repo y los pasa a la
+  // app; apagados por defecto en src/config.js.
+  deezerRescueConfig: repoConfig.deezer_rescue ?? {},
+  orchestratorConfig: repoConfig.orchestrator ?? {},
+  youtubeEgressConfig: { statePath: repoConfig.youtube?.egress_state_path || `${repoConfig.paths?.log || "logs"}/youtube-egress.json`, cooldownMs: repoConfig.spotify?.bot_check_cooldown_ms, minIntervalMs: repoConfig.youtube?.egress_min_interval_ms, budgetPerHour: repoConfig.youtube?.egress_budget_per_hour },
+  youtubeProxyHealthTimeoutMs: repoConfig.youtube?.proxy_health_timeout_ms ?? 750,
+  pythonExecutable: repoConfig.spotify?.python_executable ?? null,
+  ytDlpExecutable: repoConfig.spotify?.yt_dlp_executable ?? "",
 });
 jobStore.prune(); // limpieza al arrancar (máx. 20 jobs / 7 días)
 

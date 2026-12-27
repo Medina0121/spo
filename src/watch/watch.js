@@ -294,10 +294,13 @@ const reconcilePlaylist = async ({
         summary.downloaded++;
       } else {
         const attempts = (failed[key]?.attempts ?? 0) + 1;
+        const missing = outcome?.summary?.missingTracks?.find(
+          (m) => m.key === key,
+        );
         const reason =
-          runError?.message ??
-          outcome?.summary?.missingTracks?.find((m) => m.key === key)?.reason ??
-          "sin archivo tras la corrida";
+          runError?.message ?? missing?.reason ?? "sin archivo tras la corrida";
+        const reasonCode =
+          runError?.reasonCode ?? runError?.code ?? missing?.reasonCode ?? null;
         failed[key] = {
           song_id: track.song_id ?? null,
           title: track.name || "",
@@ -306,6 +309,8 @@ const reconcilePlaylist = async ({
           lastAttemptAt: now.toISOString(),
           nextRetryAt: nextRetryIso(attempts, now),
           reason,
+          reasonCode,
+          retryAfterSec: missing?.retryAfterSec ?? null,
         };
         summary.failed.push({
           song_id: track.song_id ?? null,
@@ -313,6 +318,8 @@ const reconcilePlaylist = async ({
           attempts,
           nextRetryAt: failed[key].nextRetryAt,
           reason,
+          reasonCode,
+          retryAfterSec: missing?.retryAfterSec ?? null,
         });
         logger.warn(
           `  ⏳ Vigía: "${trackLabel(track)}" falló (intento ${attempts}); ` +

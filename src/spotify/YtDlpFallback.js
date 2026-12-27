@@ -7,18 +7,39 @@ import AppError from "../errors/AppError.js";
 import Process from "../utils/Process.js";
 import { resolvePythonExecutable } from "../utils/python.js";
 // [#11] Importamos el sanitizador central
-import { sanitizeFileName } from "../utils/files.js";
+import { sanitizeFileName, renameWithRetry } from "../utils/files.js";
 // [#FASE5-M12] Tokenizador de argv (también lo usa Config).
 import { tokenizeArgs } from "../utils/args.js";
 import {
   createTrackOutcomeSession,
   isBotCheckError,
 } from "../utils/sourceReputation.js";
+import {
+  YOUTUBE_BOT_CHECK,
+  isYoutubeBotCheckFailure,
+  sharedYoutubeBotCheckCircuit,
+} from "../utils/youtubeBotCheck.js";
+import { FFPROBE_UNAVAILABLE } from "../utils/mediaTools.js";
+import { getSharedYoutubePoTokenProvider, detectJsRuntime } from "../utils/youtubePoToken.js";
+import { assertYoutubeProxyAvailable, youtubeProxyArgs } from "../utils/youtubeProxy.js";
+import { createYoutubeEgressManager, sharedYoutubeEgressManager, YOUTUBE_EGRESS_LIMITED } from "../utils/youtubeEgress.js";
+// [#ORQUESTADOR-PARALELO] Bitrate prometido por fuente (solo ordena
+// aceptables; el real se mide con ffprobe tras descargar).
+import { promisedBitrateKbpsFor } from "../orchestrator/decision.js";
+export { YOUTUBE_EGRESS_LIMITED };
+
+export { YOUTUBE_BOT_CHECK };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RETAG_SCRIPT = path.join(__dirname, "..", "utils", "retag.py");
 
 const YTDLP_OUTPUT_TEMPLATE = "%(artist,uploader)s - %(title)s.%(ext)s";
+
+// Normal: python -m yt_dlp. Standalone: binario directo (plugin-dir).
+export const buildYtDlpCommand = ({ pythonExecutable, ytDlpExecutable = "", args = [] } = {}) =>
+  ytDlpExecutable
+    ? { command: ytDlpExecutable, args: [...args] }
+    : { command: pythonExecutable, args: ["-m", "yt_dlp", ...args] };
 const AUDIO_EXTENSIONS = [".mp3", ".m4a", ".opus", ".ogg", ".flac", ".webm"];
 
 // ── Utilidades exportadas ───────────────────────────────────
@@ -51,6 +72,39 @@ export function splitArtistTitle(name) {
   if (dash) return { artist: dash[1].trim(), title: dash[2].trim(), clean };
   return { artist: "", title: clean, clean };
 }
+
+// [#ORQUESTADOR-PARALELO] Metadata efectiva de una pista: lo que
+// Spotify dice manda sobre lo que se deduce del nombre del archivo.
+// Extraído tal cual de #searchAndDownloadOnce para que el camino
+// viejo (searchAndDownload) y el nuevo (search/download del
+// contrato) construyan exactamente la misma.
+export const buildEffectiveMeta = (trackName, meta = {}) => {
+  const { artist, title, clean } = splitArtistTitle(trackName);
+  return {
+    artist: meta.artist || artist,
+    title: meta.title || title,
+    duration: meta.duration || null,
+    // [#FIX-MULTIARTIST] Propagamos el array de artists para que
+    // #buildArgs arme el nombre de archivo con todos los artistas
+    // ("A, B, C - Title") y no solo con el primero.
+    artists: meta.artists || null,
+    // [#FIX2-METADATA] El resto de campos de Spotify viajan hasta el
+    // re-etiquetado (#runOnce -> retagAudio).
+    album: meta.album || null,
+    date: meta.date || null,
+    trackNumber: meta.trackNumber || null,
+    coverUrl: meta.coverUrl || null,
+    // [#FASE3-A7/M1] ISRC y resto de tags de Spotify.
+    isrc: meta.isrc || null,
+    albumArtist: meta.albumArtist || null,
+    discNumber: meta.discNumber || null,
+    discTotal: meta.discTotal || null,
+    trackTotal: meta.trackTotal || null,
+    genre: meta.genre || null,
+    composer: meta.composer || null,
+    clean,
+  };
+};
 
 
 // [#FIX-ARTIST-LIG] Ligaduras latinas (œ/æ/ø/ß) NO se descomponen con
@@ -317,6 +371,33 @@ const EXTRACTOR_ARGS_SEQUENCE = [
   "youtube:player_client=default,android,web_creator,tv_embedded",
   "youtube:player_client=web,ios,mweb",
 ];
+
+// [#PO-MWEB] La guía vigente de yt-dlp recomienda el plugin PO para
+// el cliente mweb y tokens GVS (Google Video Server); mweb no pide
+// token Player. Mezclar mweb detrás de web_safari/ios/tv hacía que
+// otro cliente chocara bot-check antes de usar la ruta PO, y el
+// probe sin player_client usaba defaults sin esa ruta. Con PO
+// activo, probe y primer intento de descarga van mweb solo; si
+// falla por SABR/formato se sigue la secuencia anterior y los
+// alternos SABR. Si mweb da bot-check, manda el circuito: es muro
+// de IP/sesión y cambiar de cliente sería seguir pegándole.
+export const PO_TOKEN_PLAYER_CLIENT_ARGS = "youtube:player_client=mweb";
+export const buildDownloadExtractorAttempts = ({
+  userHasExtractorArgs = false,
+  sabrPredicted = false,
+  poAvailable = false,
+  poPlayerClient = "auto",
+} = {}) => {
+  if (userHasExtractorArgs) return [null];
+  if (sabrPredicted) return [...SABR_ALT_EXTRACTOR_ARGS];
+  // Fase 0: cliente default primero; puede NO pedir PO token, así
+  // que provider sano no equivale a token generado. mweb+PO solo
+  // si se elige en youtube.po_token.player_client="mweb".
+  if (poAvailable && String(poPlayerClient).toLowerCase() === "mweb") {
+    return [PO_TOKEN_PLAYER_CLIENT_ARGS];
+  }
+  return [null];
+};
 
 // [#SABR-ALTERNO] Clientes SOLO para videos que ya chocaron SABR, uno
 // por intento y acotados. Verificado en vivo 2026-12-13 con yt-dlp
@@ -693,12 +774,12 @@ export function uploaderAuthority(candidate, meta) {
 // puntuada (ordenada por score desc). Devuelve { candidate, score,
 // authority } o null si ninguno pasa las reglas. Función pura para
 // poder testear la selección sin instanciar la clase ni tocar la red.
-export function selectBestCandidate(scored, meta) {
+export function selectBestCandidate(scored, meta, authorityFn = uploaderAuthority) {
   const acceptableAll = (scored || [])
     .filter(({ candidate, score }) =>
-      isAcceptableCandidate(candidate, meta, score),
+      isAcceptableCandidate(candidate, meta, score, authorityFn),
     )
-    .sort((a, b) => compareRankedCandidates(a, b, meta));
+    .sort((a, b) => compareRankedCandidates(a, b, meta, authorityFn));
   // [#FEAT-NO-PEDIDO] Sin invitado extra primero (orden de score
   // dentro de cada nivel); con invitado extra solo como ultimo
   // recurso si los demas fallan o no existen.
@@ -720,18 +801,35 @@ export function selectBestCandidate(scored, meta) {
       ({ candidate }) => unexpectedFeatArtists(candidate, meta).length === 0,
     ) || acceptable[0];
   if (!best) return null;
-  return { ...best, authority: uploaderAuthority(best.candidate, meta) };
+  return { ...best, authority: authorityFn(best.candidate, meta) };
 }
+
+// [#WARP-EARLY-STOP] Candidato suficiente para no seguir gastando
+// queries (topic/audio/plain) contra una IP ya marcada: versión
+// limpia, duración casi exacta y score alto. La calidad real la
+// confirma el probe después; si sale pobre (<112 kbps) y no es
+// Topic/oficial, la búsqueda se reanuda (ver searchAndDownload).
+export const isSufficientSearchCandidate = (best, meta) => {
+  if (!best?.candidate || best.score < 160) return false;
+  const c = best.candidate;
+  if (!meta?.duration || !c.duration) return false;
+  if (Math.abs(c.duration - meta.duration) > 2) return false;
+  if (unexpectedFeatArtists(c, meta).length > 0) return false;
+  if (extraTitleWords(c, meta).length > 0) return false;
+  if (isMusicVideoCandidate(c, meta)) return false;
+  if (VERSION_TERMS_RE.test(c.title || "") && !VERSION_TERMS_RE.test(meta.title || "")) return false;
+  return true;
+};
 
 // [#VERSION-ORIGINAL] Desempate entre candidatos casi iguales: a
 // score parecido gana la fuente mas oficial (Topic/canal propio) y
 // luego la duracion mas exacta. Antes el orden de busqueda decidia
 // empates, y un re-upload exacto podia quedar delante del Topic.
-export const compareScoredCandidates = (a, b, meta) => {
+export const compareScoredCandidates = (a, b, meta, authorityFn = uploaderAuthority) => {
   if (b.score !== a.score) return b.score - a.score;
   const authDiff =
-    uploaderAuthority(b.candidate, meta) -
-    uploaderAuthority(a.candidate, meta);
+    authorityFn(b.candidate, meta) -
+    authorityFn(a.candidate, meta);
   if (authDiff !== 0) return authDiff;
   // [#CALIDAD-AUDIO] A igual score y autoridad, mayor bitrate real.
   const abrOf = (c) =>
@@ -769,20 +867,20 @@ export const versionTierOf = (candidate, meta) =>
 // ajuste de reputación acotado (rankingScore), luego el desempate de
 // siempre. El score base sigue decidiendo aceptabilidad y umbral:
 // la reputación no rescata vetados ni supera el umbral por sí sola.
-export const compareRankedCandidates = (a, b, meta) => {
+export const compareRankedCandidates = (a, b, meta, authorityFn = uploaderAuthority) => {
   // Sin reputación anotada (apagada): orden de siempre, exacto.
   if (
     typeof a.reputationAdjustment !== "number" &&
     typeof b.reputationAdjustment !== "number"
   )
-    return compareScoredCandidates(a, b, meta);
+    return compareScoredCandidates(a, b, meta, authorityFn);
   const tierDiff =
     versionTierOf(a.candidate, meta) - versionTierOf(b.candidate, meta);
   if (tierDiff !== 0) return tierDiff;
   const rankOf = (e) =>
     typeof e.rankingScore === "number" ? e.rankingScore : e.score;
   if (rankOf(b) !== rankOf(a)) return rankOf(b) - rankOf(a);
-  return compareScoredCandidates(a, b, meta);
+  return compareScoredCandidates(a, b, meta, authorityFn);
 };
 
 // [#MEJORAS-26] Anota cada candidato con su ajuste de reputación y
@@ -825,13 +923,14 @@ export const downloadWithCandidateFallback = async (
     onFailure = null,
     onSuccess = null,
     onDeferred = null,
+    authorityFn = uploaderAuthority,
   } = {},
 ) => {
   const acceptableAll = (scored || [])
     .filter(({ candidate, score }) =>
-      isAcceptableCandidate(candidate, meta, score),
+      isAcceptableCandidate(candidate, meta, score, authorityFn),
     )
-    .sort((a, b) => compareRankedCandidates(a, b, meta));
+    .sort((a, b) => compareRankedCandidates(a, b, meta, authorityFn));
   // [#MEJORAS-26] Predicción pre-descarga: el SABR de probe se
   // degrada al final de la cola. No gasta intento normal si un
   // descargable funciona; si ninguno funciona, se intenta como
@@ -872,6 +971,7 @@ export const downloadWithCandidateFallback = async (
       // parar, no un fallo de ese vídeo.
       if (
         err?.rateLimited ||
+        isYoutubeBotCheckFailure(err) ||
         err?.name === "AbortError" ||
         err?.code === "TRACK_SEARCH_TIMEOUT"
       )
@@ -1118,6 +1218,7 @@ export const verifyDownloadedAudio = (
     return {
       ok: true,
       skipped: true,
+      reasonCode: FFPROBE_UNAVAILABLE,
       reason: `ffprobe no se pudo ejecutar: ${err.message}`,
     };
   }
@@ -1126,7 +1227,8 @@ export const verifyDownloadedAudio = (
       return {
         ok: true,
         skipped: true,
-        reason: "ffprobe no disponible en el sistema",
+        reasonCode: FFPROBE_UNAVAILABLE,
+        reason: "ffprobe no disponible en el sistema (instala el paquete ffmpeg de Debian/Ubuntu y reinicia spo)",
       };
     }
     return { ok: false, reason: `ffprobe falló: ${probe.error.message}` };
@@ -1249,9 +1351,17 @@ export const buildYtMusicSearchUrl = (query) =>
 export const buildSearchArgs = (
   query,
   count,
-  { cookiesPath = null, forceIpv4 = true, source = "ytsearch" } = {},
+  { cookiesPath = null, forceIpv4 = true, source = "ytsearch", poTokenArgs = [], proxyUrl = "" } = {},
 ) => {
   const isMusic = source === "ytmusic";
+  const isSoundcloud = source === "soundcloud";
+  // [#RESCATE-SOUNDCLOUD] scsearchN: mismo --print y --flat-playlist
+  // que ytsearch; el llamador no pasa cookies, PO token ni proxy.
+  const searchUrl = isMusic
+    ? buildYtMusicSearchUrl(query)
+    : isSoundcloud
+      ? `scsearch${count}:${query}`
+      : `ytsearch${count}:${query}`;
   const args = [
     ...ipv4Args(forceIpv4),
     ...(isMusic
@@ -1261,17 +1371,24 @@ export const buildSearchArgs = (
     // [#FIX-YTDLP-NCH] Se quitó "--no-call-home": yt-dlp lo marca como
     // deprecado desde 2026.10.26 (ver yt-dlp#14198) y en el futuro será
     // error. Además ensuciaba stderr y tapaba el error real.
+    // [#RESCATE-SOUNDCLOUD] En SoundCloud la URL canónica del track
+    // (webpage_url) es el décimo campo: %(id)s no es fiable como
+    // URL (slug o id numérico según el extractor). YouTube no cambia.
     "--print",
-    "%(id)s|||%(title)s|||%(duration)s|||%(uploader)s|||%(abr)s|||%(acodec)s|||%(album)s|||%(artist)s|||%(channel_id)s",
-    isMusic ? buildYtMusicSearchUrl(query) : `ytsearch${count}:${query}`,
+    isSoundcloud
+      ? "%(id)s|||%(title)s|||%(duration)s|||%(uploader)s|||%(abr)s|||%(acodec)s|||%(album)s|||%(artist)s|||%(channel_id)s|||%(webpage_url)s"
+      : "%(id)s|||%(title)s|||%(duration)s|||%(uploader)s|||%(abr)s|||%(acodec)s|||%(album)s|||%(artist)s|||%(channel_id)s",
+    searchUrl,
   ];
   if (cookiesPath) args.push("--cookies", cookiesPath);
+  args.push(...youtubeProxyArgs(proxyUrl));
+  args.push(...poTokenArgs);
   return args;
 };
 
 export const buildProbeArgs = (
   youtubeUrl,
-  { cookiesPath = null, forceIpv4 = true } = {},
+  { cookiesPath = null, forceIpv4 = true, poTokenArgs = [], extractorArgs = null, proxyUrl = "" } = {},
 ) => {
   const args = [
     ...ipv4Args(forceIpv4),
@@ -1281,6 +1398,10 @@ export const buildProbeArgs = (
     "--no-warnings",
   ];
   if (cookiesPath) args.push("--cookies", cookiesPath);
+  const clientArgs = extractorArgs ?? null;
+  if (clientArgs) args.push("--extractor-args", clientArgs);
+  args.push(...youtubeProxyArgs(proxyUrl));
+  args.push(...poTokenArgs);
   args.push(youtubeUrl);
   return args;
 };
@@ -1389,6 +1510,42 @@ export const mergeProbeIntoCandidate = (candidate, probe) => {
   };
 };
 
+// [#TOPIC-EXACTO] Caso Las Manos Quietas (2026-12-25): Spotify
+// Carlos Pérez, álbum Soltero, 223 s; YouTube trajo Topic de otro
+// nombre con título/versión exactos y 223 s. Topic + exactitud no
+// basta para relajar artista: puede ser otra grabación. Solo se
+// sondea ese casi-match y se acepta si la metadata del probe
+// confirma artista esperado, o álbum esperado con descripción de
+// sello ("Provided to YouTube by")/artista. Sin confirmación sigue
+// "el artista no coincide", explicado y sin descargar otra versión.
+export const isTopicExactCandidate = (candidate, meta) =>
+  TOPIC_RE.test(candidate?.uploader || "") &&
+  normalizeForMatch(candidate?.title || "") ===
+    normalizeForMatch(meta?.title || "") &&
+  Boolean(meta?.duration && candidate?.duration) &&
+  Math.abs(candidate.duration - meta.duration) <= 2 &&
+  extraTitleWords(candidate, meta).length === 0 &&
+  unexpectedFeatArtists(candidate, meta).length === 0;
+export const topicExactArtistEvidence = (candidate, meta) => {
+  if (!isTopicExactCandidate(candidate, meta)) return false;
+  if (candidate.artistMismatchVerified === true) return true;
+  const artists = expectedArtistNames(meta || {});
+  const candArtist = normalizeForMatch(candidate.artist || "");
+  if (candArtist && artists.some((a) => candArtist.includes(a))) return true;
+  const wantAlbum = normalizeForMatch(meta?.album || "");
+  const candAlbum = normalizeForMatch(candidate.album || "");
+  const description = normalizeForMatch(candidate.description || "");
+  const albumOk =
+    wantAlbum &&
+    (candAlbum === wantAlbum || description.includes(wantAlbum));
+  const artistInDescription = artists.some((a) => description.includes(a));
+  return Boolean(
+    albumOk &&
+      (artistInDescription ||
+        /provided to youtube by/i.test(candidate.description || "")),
+  );
+};
+
 // [#PROBE-CALIDAD] Re-puntua con calidad medida. Solo se sondean
 // versiones correctas (aceptables, sin invitado extra, sin version
 // alterna): un duo con mejor abr sigue perdiendo por el -180.
@@ -1399,18 +1556,23 @@ export const probeTopCandidates = async (
   probeOne,
   { limit = MAX_PROBE_CANDIDATES, concurrency = 2, onProbe = null } = {},
 ) => {
-  const targets = (scored || [])
-    .filter(
-      ({ candidate, score }) =>
-        isAcceptableCandidate(candidate, meta, score) &&
-        extraTitleWords(candidate, meta).length === 0 &&
-        unexpectedFeatArtists(candidate, meta).length === 0 &&
-        !(
-          VERSION_TERMS_RE.test(candidate.title || "") &&
-          !VERSION_TERMS_RE.test(meta?.title || "")
-        ),
-    )
-    .slice(0, limit);
+  const eligible = (scored || []).filter(
+    ({ candidate, score }) =>
+      (isAcceptableCandidate(candidate, meta, score) ||
+        isTopicExactCandidate(candidate, meta)) &&
+      extraTitleWords(candidate, meta).length === 0 &&
+      unexpectedFeatArtists(candidate, meta).length === 0 &&
+      !(
+        VERSION_TERMS_RE.test(candidate.title || "") &&
+        !VERSION_TERMS_RE.test(meta?.title || "")
+      ),
+  );
+  // El casi-match Topic exacto va primero: sin probe no puede
+  // aceptarse, y no debe quedar fuera por el tope de calidad.
+  const targets = [
+    ...eligible.filter(({ candidate }) => isTopicExactCandidate(candidate, meta)),
+    ...eligible.filter(({ candidate }) => !isTopicExactCandidate(candidate, meta)),
+  ].slice(0, limit);
   // [#SABR-ALTERNO] Antes con 1 solo objetivo se saltaba el probe;
   // ahora se sondea igual: detectar SABR antes de descargar evita
   // quemar la descarga y permite ampliar pool.
@@ -1424,11 +1586,16 @@ export const probeTopCandidates = async (
       let probe = null;
       try {
         probe = await probeOne(entry.candidate);
-      } catch {
+      } catch (err) {
+        // Bot-check de probe no es "sin calidad": abrir circuito y
+        // parar la pista, sin elegir/descargar después.
+        if (isYoutubeBotCheckFailure(err)) throw err;
         probe = null;
       }
       probes.set(entry.candidate.id, probe);
       onProbe?.(entry, probe);
+      // Serial (proxy): un probe bueno basta; no gastar más probes.
+      if (concurrency === 1 && probe && typeof probe.abr === "number" && probe.abr >= 112 && isSufficientSearchCandidate(entry, meta)) break;
     }
   };
   await Promise.all(
@@ -1447,6 +1614,8 @@ export const probeTopCandidates = async (
       const probe = probes.get(candidate.id);
       if (!probe) return entry;
       const merged = mergeProbeIntoCandidate(candidate, probe);
+      if (topicExactArtistEvidence(merged, meta))
+        merged.artistMismatchVerified = true;
       const qualityDelta =
         candidateQualityScore(merged) - candidateQualityScore(candidate);
       const newScore = score + qualityDelta;
@@ -1472,7 +1641,11 @@ export const probeTopCandidates = async (
   };
 };
 
-export function scoreCandidate(candidate, meta) {
+// [#RESCATE-SOUNDCLOUD] authorityFn opcional: la ruta YouTube usa
+// uploaderAuthority (default, conducta actual exacta); SoundCloud
+// inyecta soundcloudAuthority (nombre de usuario, no canal). Sin
+// ese parámetro, nada cambia para YouTube.
+export function scoreCandidate(candidate, meta, authorityFn = uploaderAuthority) {
   let score = 0;
   const normTitle = normalizeForMatch(meta.title);
   const candTitle = normalizeForMatch(candidate.title);
@@ -1566,7 +1739,7 @@ export function scoreCandidate(candidate, meta) {
   // del artista (+90) y su Topic/Vevo (+40/+25) pesan más que un buen
   // título de un re-upload. Un canal que contiene el nombre del artista
   // (+25) sigue por encima de un tercero sin relación.
-  const authority = uploaderAuthority(candidate, meta);
+  const authority = authorityFn(candidate, meta);
   if (authority === 3) score += 90;
   else if (authority === 2) {
     // [#VERSION-ORIGINAL] Topic es el audio del album subido por el
@@ -1693,7 +1866,7 @@ export const MIN_ACCEPT_SCORE_NON_OFFICIAL = 80;
 
 // ¿Por qué se rechaza este candidato? null = aceptable. Se usa para
 // loguear el motivo y para testear cada regla por separado.
-export function candidateRejectionReason(candidate, meta, score) {
+export function candidateRejectionReason(candidate, meta, score, authorityFn = uploaderAuthority) {
   if (!candidate) return "sin candidato";
   // 1) Nunca un mix/compilación salvo que el usuario lo pidiera.
   if (isMixCandidate(candidate.title, meta.title, meta)) return "es un mix/compilación";
@@ -1732,7 +1905,12 @@ export function candidateRejectionReason(candidate, meta, score) {
         );
       });
     }
-    if (!artistOk && !wordOk) return "el artista no coincide";
+    if (
+      !artistOk &&
+      !wordOk &&
+      !topicExactArtistEvidence(candidate, meta)
+    )
+      return "el artista no coincide";
   }
   // 3) Cobertura mínima del título: al menos la mitad de las palabras
   // significativas del target deben estar en el candidato.
@@ -1750,7 +1928,7 @@ export function candidateRejectionReason(candidate, meta, score) {
       // solo pasa con canal del artista (autoridad >= 2) y duracion
       // casi exacta. Un re-upload con titulo parecido sigue fuera.
       const typoOk =
-        uploaderAuthority(candidate, meta) >= 2 &&
+        authorityFn(candidate, meta) >= 2 &&
         meta.duration &&
         candidate.duration &&
         Math.abs(candidate.duration - meta.duration) <= 5 &&
@@ -1776,7 +1954,7 @@ export function candidateRejectionReason(candidate, meta, score) {
     if (candidate.duration) {
       const diff = Math.abs(candidate.duration - meta.duration);
       if (diff > 30) {
-        const authority = uploaderAuthority(candidate, meta);
+        const authority = authorityFn(candidate, meta);
         const officialLonger =
           authority === 3 &&
           titleCoverage(meta, candidate) === 1 &&
@@ -1784,7 +1962,7 @@ export function candidateRejectionReason(candidate, meta, score) {
         if (!officialLonger) return "la duración no coincide";
       }
     } else {
-      const authority = uploaderAuthority(candidate, meta);
+      const authority = authorityFn(candidate, meta);
       if (!(authority >= 2 && titleCoverage(meta, candidate) === 1))
         return "duración desconocida";
     }
@@ -1795,13 +1973,13 @@ export function candidateRejectionReason(candidate, meta, score) {
   // [#FASE2-A4] Umbral alto para canales no oficiales (autoridad 0-1):
   // un re-upload con buen título y duración (score 55) ya no pasa
   // solo por eso. El oficial (autoridad >= 2) sigue con el umbral general.
-  if (uploaderAuthority(candidate, meta) < 2 && score < MIN_ACCEPT_SCORE_NON_OFFICIAL)
+  if (authorityFn(candidate, meta) < 2 && score < MIN_ACCEPT_SCORE_NON_OFFICIAL)
     return `score ${Math.round(score)} < ${MIN_ACCEPT_SCORE_NON_OFFICIAL} para canal no oficial`;
   return null;
 }
 
-export function isAcceptableCandidate(candidate, meta, score) {
-  return candidateRejectionReason(candidate, meta, score) === null;
+export function isAcceptableCandidate(candidate, meta, score, authorityFn = uploaderAuthority) {
+  return candidateRejectionReason(candidate, meta, score, authorityFn) === null;
 }
 
 // [#FIX-RACE-STRICT] ¿Este nombre de archivo corresponde a esta pista?
@@ -1848,6 +2026,15 @@ export default class YtDlpFallback {
   // [#MEJORAS-26] Reputación local de canales (null = apagada:
   // comportamiento actual exacto, sin ajuste ni registro).
   #reputation;
+  // Circuito bot-check compartido por proceso (inyectable en tests):
+  // al abrirse, búsqueda/probe/descarga fallan sin tocar YouTube.
+  #botCheckCircuit;
+  #poTokenProvider;
+  #poTokenStatus = null;
+  #poTokenLoggedStateKey = null;
+  #poDiagnostics = { lastAttemptAt: null, lastGeneratedAt: null, lastEgressId: null, lastClient: null, lastGenerated: null };
+  #egressManager;
+  #activeEgress = null;
   #reputationStats = {
     recordedSuccess: 0,
     recordedFailure: 0,
@@ -1864,12 +2051,185 @@ export default class YtDlpFallback {
     diskCache = null,
     pythonExecutable = null,
     reputation = null,
+    botCheckCircuit = sharedYoutubeBotCheckCircuit,
+    poTokenProvider = null,
+    egressManager = null,
   }) {
     this.#config = config;
     this.#logger = logger;
     this.#diskCache = diskCache;
     this.#pythonExecutable = pythonExecutable;
     this.#reputation = reputation;
+    this.#botCheckCircuit = botCheckCircuit;
+    this.#botCheckCircuit.configure?.(
+      config.get("spotify.bot_check_cooldown_ms", 30 * 60_000),
+    );
+    this.#poTokenProvider =
+      poTokenProvider ??
+      getSharedYoutubePoTokenProvider({
+        config: config.get("youtube.po_token", {}),
+        pythonExecutable,
+        ytDlpExecutable: config.get("spotify.yt_dlp_executable", ""),
+      });
+    this.#poTokenProvider.configure?.(
+      config.get("youtube.po_token", {}),
+      pythonExecutable,
+      config.get("spotify.yt_dlp_executable", ""),
+    );
+    this.#egressManager = egressManager ?? ((botCheckCircuit || poTokenProvider) ? createYoutubeEgressManager() : sharedYoutubeEgressManager);
+    this.#configureEgress();
+  }
+  #configureEgress() {
+    const logDir = this.#config.get("paths.log", "");
+    this.#egressManager.configure?.({
+      // Pool desde config, nunca desde la salida activa: direct
+      // trae proxyUrl "" y reconfigurar con eso borraba WARP del
+      // pool (evidencia 2026-12-25: direct bot-check y Animals
+      // "todas limitadas" sin intentar WARP sana).
+      proxyUrl: this.#config.get("youtube.proxy_url", ""),
+      statePath: this.#config.get("youtube.egress_state_path", "") || (logDir ? `${String(logDir).replace(/\/$/,"")}/youtube-egress.json` : ""),
+      cooldownMs: this.#config.get("spotify.bot_check_cooldown_ms", 30*60_000),
+      minIntervalMs: this.#config.get("youtube.egress_min_interval_ms", 0),
+      budgetPerHour: this.#config.get("youtube.egress_budget_per_hour", 60),
+    });
+  }
+  #proxyUrl() { return this.#activeEgress?.proxyUrl ?? this.#config.get("youtube.proxy_url", ""); }
+  async #acquireEgress(signal = null) {
+    this.#configureEgress();
+    // Reusar la identidad de esta pista si sigue lista; si se limitó,
+    // acquire elige la otra salida o lanza waiting_window tipado.
+    const current = this.#activeEgress && this.#egressManager.list().find(e=>e.id===this.#activeEgress.id);
+    if (current?.state === "ready") return this.#activeEgress;
+    for (let i=0;i<2;i++) {
+      const egress = this.#egressManager.acquire();
+      if (egress.proxyUrl) {
+        try { await assertYoutubeProxyAvailable(egress.proxyUrl, { timeoutMs: this.#config.get("youtube.proxy_health_timeout_ms",750) }); }
+        catch (err) { this.#egressManager.recordLimited(egress.id); if (i===0) continue; throw err; }
+      }
+      this.#activeEgress = egress;
+      if (egress.waitMs > 0) await sleepWithSignal(egress.waitMs, signal);
+      return egress;
+    }
+  }
+
+  // Una salida limitada no condena la pista ni el job: si otra
+  // salida del pool está sana (p. ej. WARP tras bot-check direct),
+  // se reintenta la misma pista por ella en el mismo job, una vez
+  // por salida. Solo sin ninguna sana se propaga el error tipado
+  // con nextAttemptAt/egressId para waiting_window.
+  async #withEgressRetry(task, label) {
+    const tried = new Set();
+    for (;;) {
+      try {
+        return await task();
+      } catch (err) {
+        const limited =
+          err?.code === YOUTUBE_EGRESS_LIMITED ||
+          err?.reasonCode === YOUTUBE_EGRESS_LIMITED ||
+          isYoutubeBotCheckFailure(err);
+        if (!limited) throw err;
+        tried.add(err.egressId ?? this.#activeEgress?.id ?? "direct");
+        this.#configureEgress();
+        const ready = this.#egressManager
+          .list()
+          .filter((e) => e.state === "ready" && !tried.has(e.id));
+        if (ready.length === 0 || tried.size >= this.#egressManager.list().length) {
+          const status = this.botCheckStatus();
+          err.nextAttemptAt ??= status.nextAttemptAt;
+          err.retryAt ??= err.nextAttemptAt;
+          err.retryAfterSec ||= status.retryAfterSec;
+          err.egressId ??= status.egressId;
+          err.egresses ??= status.egresses;
+          throw err;
+        }
+        this.#logger.warn(
+          `  ↻ Salida ${[...tried].at(-1)} limitada; reintentando ${label} por ${ready[0].id} en el mismo job.`,
+        );
+      }
+    }
+  }
+
+  async poTokenStatus(opts = {}) {
+    return this.#refreshPoToken("capabilities", { assertCircuit: false, ...opts });
+  }
+
+  async #refreshPoToken(source, { assertCircuit = true, signal = null } = {}) {
+    try {
+      this.#poTokenProvider.configure?.(
+        this.#config.get("youtube.po_token", {}),
+        this.#config.get("spotify.yt_dlp_executable", "") ? this.#pythonExecutable : this.#python(),
+        this.#config.get("spotify.yt_dlp_executable", ""),
+      );
+    } catch {
+      // Sin Python no hay yt-dlp; el error real saldrá al invocarlo.
+    }
+    if (assertCircuit) await this.#acquireEgress(signal); else this.#configureEgress();
+    if (this.#activeEgress?.proxyUrl) await assertYoutubeProxyAvailable(this.#activeEgress.proxyUrl, { timeoutMs: this.#config.get("youtube.proxy_health_timeout_ms", 750) });
+    const status = await this.#poTokenProvider.status();
+    this.#poTokenStatus = status;
+    if (status.stateKey !== this.#poTokenLoggedStateKey) {
+      this.#poTokenLoggedStateKey = status.stateKey;
+      if (status.available) {
+        this.#logger.info(
+          `  🔐 PO token local activo (${status.url}, provider ${status.providerVersion ?? "?"} / plugin ${status.pluginVersion ?? "?"}); spo no ve el token.`,
+        );
+      } else if (status.enabled) {
+        this.#logger.info(
+          `  ℹ️ PO token local inactivo (${status.reasonCode}); se sigue sin él, sin cookies ni cuenta.`,
+        );
+      }
+    }
+    let jsRuntime = null;
+    try { jsRuntime = detectJsRuntime({ pythonExecutable: this.#pythonExecutable || "python3" }); } catch {}
+    return { ...status, generationConfirmed: Boolean(this.#poDiagnostics.lastGeneratedAt), poDiagnostics: { ...this.#poDiagnostics }, jsRuntime, egressId: this.#activeEgress?.id ?? null, egresses: this.#egressManager.list({ poAvailable: status.available }) };
+  }
+
+  // Estado del circuito para reporte/capabilities: sin secretos,
+  // solo código, TTL y cuándo reintentar.
+  botCheckStatus() {
+    this.#configureEgress();
+    return this.#egressManager.status({ poAvailable: this.#poTokenStatus?.available ?? null });
+  }
+  egressStatus() { return this.botCheckStatus(); }
+
+  // Con proxy local (WARP) la IP de salida es compartida y ya
+  // marcada: pistas YouTube de una en una. Así una pista probada
+  // se descarga antes de que el probe de otra abra el circuito.
+  youtubeConcurrency() {
+    return 1;
+  }
+
+  botCheckReport() {
+    const status = this.botCheckStatus();
+    return status.triggers > 0 || status.open ? status : null;
+  }
+
+  // Abre el circuito ante un bot-check real y devuelve el error
+  // tipado que debe ver la pista/operación. Una sola vez por
+  // apertura se avisa en log; las pistas bloqueadas después ya
+  // traen el mensaje humano en su reason.
+  #openBotCheck(source, err = null) {
+    const egressId = this.#activeEgress?.id ?? "direct";
+    const limited = this.#egressManager.recordLimited(egressId, source);
+    const status = this.botCheckStatus();
+    const typed = new AppError("YouTube está limitando esta salida; spo esperará la siguiente ventana sin seguir pegándole.", YOUTUBE_EGRESS_LIMITED);
+    typed.reasonCode = YOUTUBE_EGRESS_LIMITED; typed.legacyReasonCode = YOUTUBE_BOT_CHECK; typed.botCheck = true;
+    typed.egressId = egressId; typed.egresses = status.egresses; typed.circuitOpen = status.open;
+    typed.nextAttemptAt = status.nextAttemptAt ?? limited?.nextAttemptAt ?? null; typed.retryAt = typed.nextAttemptAt;
+    typed.retryAfterSec = status.retryAfterSec || (typed.nextAttemptAt ? Math.max(1, Math.ceil((Date.parse(typed.nextAttemptAt) - Date.now()) / 1000)) : 0);
+    const wasOpen = !status.open;
+    if (err?.tail) typed.tail = err.tail;
+    if (err?.stderr) typed.stderr = err.stderr;
+    if (!wasOpen) {
+      this.#logger.warn(
+        `  ⛔ YouTube bot-check (${source}): salida ${egressId} limitada${typed.nextAttemptAt ? `; próximo intento ${typed.nextAttemptAt}` : "; otra salida sigue disponible"}.`,
+      );
+    }
+    return typed;
+  }
+
+  async #assertBotCheckClosed(source, signal = null) {
+    return this.#refreshPoToken(source, { signal });
   }
 
   // [#MEJORAS-26] Registro público para fases que descargan por URL
@@ -1980,6 +2340,16 @@ export default class YtDlpFallback {
       { logger: this.#logger },
     );
     return this.#pythonExecutable;
+  }
+
+  #ytDlpProcess(args, options = undefined) {
+    const ytDlpExecutable = this.#config.get("spotify.yt_dlp_executable", "");
+    const { command, args: commandArgs } = buildYtDlpCommand({
+      pythonExecutable: ytDlpExecutable ? this.#pythonExecutable : this.#python(),
+      ytDlpExecutable,
+      args,
+    });
+    return new Process(command, commandArgs, options);
   }
 
   // [#FASE1-A9] cookies.txt solo legible por el dueño (0600).
@@ -2136,7 +2506,7 @@ export default class YtDlpFallback {
     return this.#aria2Available;
   }
 
-  #buildArgs(input, destination, meta = {}, extractorArgs = null) {
+  #buildArgs(input, destination, meta = {}, extractorArgs = null, poTokenArgs = []) {
     const cfg = this.#config.get("spotify");
 
     // [#FIX-THUMB-DUP] Output template adaptativo. Problema anterior:
@@ -2212,8 +2582,14 @@ export default class YtDlpFallback {
       // [#FIX-IPV4] Antes hardcodeado; ahora configurable con
       // spotify.force_ipv4 (default true). Ver ipv4Args().
       ...ipv4Args(cfg.force_ipv4 ?? true),
-      "--user-agent",
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+      // Con mweb+PO no imponer UA de escritorio: contradice el
+      // cliente móvil cuya sesión GVS atestigua el plugin.
+      ...(extractorArgs === PO_TOKEN_PLAYER_CLIENT_ARGS
+        ? []
+        : [
+            "--user-agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+          ]),
       "-o",
       output,
     ];
@@ -2259,6 +2635,7 @@ export default class YtDlpFallback {
     );
     const hasAria2 = usesAria2 ? this.#hasAria2() : true;
 
+    const proxyUrl = this.#proxyUrl();
     const filteredTokens = [];
     let browserCookiesDetected = false;
 
@@ -2275,7 +2652,7 @@ export default class YtDlpFallback {
         continue;
       }
 
-      if (!hasAria2) {
+      if (!hasAria2 || proxyUrl) {
         if (t === "--external-downloader" || t === "--downloader") {
           i++;
           continue;
@@ -2299,6 +2676,7 @@ export default class YtDlpFallback {
       filteredTokens.push(t);
     }
     args.push(...filteredTokens);
+    args.push(...youtubeProxyArgs(proxyUrl));
 
     if (browserCookiesDetected) {
       const cookiesPath = this.#getCookiesPath();
@@ -2315,6 +2693,12 @@ export default class YtDlpFallback {
     if (!userHasExtractorArgs && extractorArgs) {
       args.push("--extractor-args", extractorArgs);
     }
+    const userHasPoTokenArgs = extraTokens.some((t) =>
+      t.includes("youtubepot-bgutilhttp:"),
+    );
+    if (!userHasPoTokenArgs && poTokenArgs.length > 0) {
+      args.push(...poTokenArgs);
+    }
 
     args.push(input);
     return args;
@@ -2328,21 +2712,21 @@ export default class YtDlpFallback {
     extractorArgs,
     attempt,
     signal = null,
+    poTokenArgs = [],
   ) {
     const startMs = Date.now() - 1000;
-    const args = this.#buildArgs(input, destination, meta, extractorArgs);
-    this.#logger.debug(
-      `  ↻ yt-dlp attempt ${attempt}: ${extractorArgs || "(user args)"}`,
+    const args = this.#buildArgs(input, destination, meta, extractorArgs, poTokenArgs);
+    this.#logger.info(
+      `  ↻ yt-dlp intento ${attempt}: cliente ${extractorArgs || "default"} · salida ${this.#activeEgress?.id ?? "direct"}${poTokenArgs.length > 0 ? " · PO por la misma salida (proxy explícito si aplica)" : ""}`,
     );
 
-    const proc = new Process(this.#python(), ["-m", "yt_dlp", ...args], {
-      cwd: destination,
-    });
+    const proc = this.#ytDlpProcess(args, { cwd: destination });
 
     const tail = [];
     let lastDest = null;
     let sawDownloadActivity = false;
     let sawEmptyQuery = false;
+    let poTokenGenerated = false;
     const RE_DEST =
       /\[(?:ExtractAudio|download|Merger)\]\s+Destination:\s+(.+?)\s*$/;
     const RE_DOWNLOADING_ITEM = /\[download\] Downloading item \d+ of \d+/i;
@@ -2359,6 +2743,7 @@ export default class YtDlpFallback {
       }
       if (RE_DOWNLOADING_ITEM.test(line)) sawDownloadActivity = true;
       if (RE_EMPTY_PLAYLIST.test(line)) sawEmptyQuery = true;
+      if (/Generating a .*PO Token/i.test(line)) poTokenGenerated = true;
       this.#logger.debug(`[yt-dlp] ${line}`);
     });
 
@@ -2366,7 +2751,16 @@ export default class YtDlpFallback {
     const timeoutMs = this.#config.get("spotify.ytdlp_timeout_ms", 5 * 60_000);
     // [#FIX-ABORT] La señal viene de DownloadQueue: si el timeout de
     // la tarea gana, el hijo muere en vez de seguir en background.
-    const result = await proc.run({ timeoutMs, signal });
+    let result;
+    try { result = await proc.run({ timeoutMs, signal }); }
+    catch (err) {
+      err.poTokenGenerated = poTokenGenerated; err.egressId = this.#activeEgress?.id ?? null;
+      this.#poDiagnostics = { lastAttemptAt: new Date().toISOString(), lastGeneratedAt: poTokenGenerated ? new Date().toISOString() : this.#poDiagnostics.lastGeneratedAt, lastEgressId: err.egressId, lastClient: extractorArgs || "default", lastGenerated: poTokenGenerated };
+      if (poTokenArgs.length > 0) this.#logger.info(`  🔐 PO token generado en esta salida: ${poTokenGenerated ? "sí" : "no confirmado (cliente default puede no pedirlo; provider sano no prueba token usado)"} · salida ${err.egressId ?? "direct"}.`);
+      throw err;
+    }
+    this.#poDiagnostics = { lastAttemptAt: new Date().toISOString(), lastGeneratedAt: poTokenGenerated ? new Date().toISOString() : this.#poDiagnostics.lastGeneratedAt, lastEgressId: this.#activeEgress?.id ?? null, lastClient: extractorArgs || "default", lastGenerated: poTokenGenerated };
+    this.#logger.info(`  🔐 PO token generado en esta salida: ${poTokenGenerated ? "sí" : "no confirmado"} · salida ${this.#activeEgress?.id ?? "direct"}.`);
 
     // [#FIX-RACE] Resolución robusta del path de salida:
     //   1) Si RE_DEST capturó un path, intentar resolverlo tal cual
@@ -2479,15 +2873,21 @@ export default class YtDlpFallback {
       verification: {
         ok: verification.ok,
         skipped: verification.skipped ?? false,
+        reasonCode: verification.reasonCode ?? null,
         codec: verification.codec ?? null,
         bitrateKbps: verification.bitrateKbps ?? null,
         duration: verification.duration ?? null,
       },
       ...result,
+      egressId: this.#activeEgress?.id ?? null,
+      poTokenGenerated,
     };
   }
 
   async #run(input, destination, label, meta = {}, signal = null, { sabrPredicted = false } = {}) {
+    // Circuito abierto: ni un intento más contra YouTube en este
+    // proceso/corrida, tampoco con clientes alternos.
+    const poTokenStatus = await this.#assertBotCheckClosed("download", signal);
     this.#logger.info(`  ↻ Fallback yt-dlp (${label}): ${input}`);
 
     const cfg = this.#config.get("spotify");
@@ -2501,12 +2901,13 @@ export default class YtDlpFallback {
     // los clientes alternos acotados, sin gastar los normales que
     // el probe ya vio sin formatos. Sin predicción, secuencia
     // normal y alternos solo si un intento choca SABR (PR #16).
-    const attempts = userHasExtractorArgs
-      ? [null]
-      : sabrPredicted
-        ? [...SABR_ALT_EXTRACTOR_ARGS]
-        : [...EXTRACTOR_ARGS_SEQUENCE];
-    let sabrAltAdded = sabrPredicted && !userHasExtractorArgs;
+    const attempts = buildDownloadExtractorAttempts({
+      poAvailable: poTokenStatus.available,
+      poPlayerClient: poTokenStatus.playerClient ?? this.#config.get("youtube.po_token.player_client", "auto"),
+      userHasExtractorArgs,
+      sabrPredicted,
+    });
+    let sabrAltAdded = true; // fallback de cliente diferido a otra ventana
     if (sabrPredicted && !userHasExtractorArgs) {
       this.#logger.warn(
         `  🛟 SABR predicho en probe: probando solo clientes alternos acotados (${SABR_ALT_EXTRACTOR_ARGS.join(" | ")}) para este video.`,
@@ -2519,7 +2920,7 @@ export default class YtDlpFallback {
     let abortedByRateLimit = false;
     for (let i = 0; i < attempts.length; i++) {
       try {
-        return await this.#runOnce(
+        const downloaded = await this.#runOnce(
           input,
           destination,
           label,
@@ -2527,26 +2928,27 @@ export default class YtDlpFallback {
           attempts[i],
           i + 1,
           signal,
+          poTokenStatus.extractorArgs,
         );
+        this.#egressManager.recordSuccess(this.#activeEgress?.id);
+        return downloaded;
       } catch (err) {
         errors.push({ extractorArgs: attempts[i], error: err });
+        // Bot-check manda sobre SABR/rate-limit: abrir circuito y
+        // parar. Cambiar de cliente o de candidato es seguir
+        // pegándole al mismo muro de IP/sesión.
+        if (isBotCheckError(err)) {
+          const typed = this.#openBotCheck("download", err);
+          typed.input = input;
+          typed.attempts = errors.map((e) => ({
+            extractorArgs: e.extractorArgs,
+            message: e.error.message,
+          }));
+          throw typed;
+        }
         if (err.code === "PROCESS_TIMEOUT") {
           this.#logger.warn(
             `  ⏱ yt-dlp attempt ${i + 1}/${attempts.length} excedió el timeout configurado`,
-          );
-        }
-        // [#SABR-ALTERNO] Choco SABR: agregar UNA vez los clientes
-        // alternos acotados (tv_embedded solo, default solo). No es
-        // reintentar el mismo metodo: es otro cliente, sin cuenta.
-        if (
-          !userHasExtractorArgs &&
-          !sabrAltAdded &&
-          isSabrOnlyError(err.tail || err.stderr || err.message || "")
-        ) {
-          sabrAltAdded = true;
-          attempts.push(...SABR_ALT_EXTRACTOR_ARGS);
-          this.#logger.warn(
-            `  🛟 SABR detectado: probando clientes alternos acotados (${SABR_ALT_EXTRACTOR_ARGS.join(" | ")}) para este video.`,
           );
         }
         if (err.noRetryExtractors) {
@@ -2665,7 +3067,10 @@ export default class YtDlpFallback {
   }
 
   async download(youtubeUrl, destination, signal = null, { sabrPredicted = false } = {}) {
-    return this.#run(youtubeUrl, destination, "url", {}, signal, { sabrPredicted });
+    return this.#withEgressRetry(
+      () => this.#run(youtubeUrl, destination, "url", {}, signal, { sabrPredicted }),
+      "descarga por URL",
+    );
   }
 
   /**
@@ -2678,29 +3083,65 @@ export default class YtDlpFallback {
    * buscó en los últimos N días, se devuelve el resultado cacheado sin
    * invocar yt-dlp.
    */
-  async #searchCandidates(query, count = 5, signal = null, source = "ytsearch") {
+  #cachedCandidates(query, count = 8, source = "ytsearch") {
+    if (!this.#diskCache) return null;
+    const hit = this.#diskCache.get(`search::${source}::${count}::${query}`);
+    return Array.isArray(hit) && hit.length > 0 ? hit : null;
+  }
+
+  async #searchCandidates(query, count = 5, signal = null, source = "ytsearch", searchState = null) {
     // [#MEJORA-CACHE] Chequear disco-caché primero.
     const cacheKey = `search::${source}::${count}::${query}`;
-    if (this.#diskCache) {
-      const hit = this.#diskCache.get(cacheKey);
-      if (hit) {
-        this.#logger.debug(`  💾 Búsqueda en disco-caché: "${query}"`);
-        return hit;
-      }
+    const hit = this.#cachedCandidates(query, count, source);
+    if (hit) {
+      if (searchState) searchState.fromCache = true;
+      this.#logger.debug(`  💾 Búsqueda en disco-caché: "${query}"`);
+      return hit;
     }
+    if (searchState) searchState.fromCache = false;
 
+    // Caché sí (no toca YouTube); red no si el circuito está
+    // abierto. Así una búsqueda Music bot-check no se repite como
+    // ytsearch ni al revés en la misma corrida/proceso.
+    const poTokenStatus = await this.#assertBotCheckClosed(
+      source === "ytmusic" ? "ytmusic-search" : "ytsearch", signal,
+    );
+    this.#logger.info(
+      `  ↪ Ruta ${source === "ytmusic" ? "YouTube Music (yt-dlp)" : "ytsearch (yt-dlp)"}; PO token ${poTokenStatus.available ? `activo provider ${poTokenStatus.providerVersion ?? "?"} / plugin ${poTokenStatus.pluginVersion ?? "?"}` : `inactivo (${poTokenStatus.reasonCode})`}.`,
+    );
     const args = buildSearchArgs(query, count, {
       cookiesPath: this.#getCookiesPath(),
       forceIpv4: this.#config.get("spotify.force_ipv4", true),
       source,
+      poTokenArgs: poTokenStatus.extractorArgs,
+      proxyUrl: this.#proxyUrl(),
     });
 
     let stdout;
     try {
-      const proc = new Process(this.#python(), ["-m", "yt_dlp", ...args]);
+      const proc = this.#ytDlpProcess(args);
       const result = await proc.run({ timeoutMs: 60_000, signal });
       stdout = result.stdout;
     } catch (err) {
+      // Bot-check no es "Music caído" ni "0 candidatos": se tipa,
+      // abre el circuito y corta la pista. Seguir con la siguiente
+      // query era justo el martilleo que agravó el caso real.
+      if (isBotCheckError(err)) {
+        // Music usa el extractor youtube:music:search_url: su
+        // bot-check no prueba que ytsearch con PO token también
+        // esté bloqueado. No abrir circuito todavía; el llamador
+        // hace un fallback acotado a ytsearch. Solo si ese también
+        // choca se abre el circuito.
+        if (source === "ytmusic") {
+          this.#ytMusicSupported = false;
+          if (searchState) searchState.musicBotCheck = true;
+          this.#logger.warn(
+            `  ⚠️ YouTube Music bot-check; fallback acotado a ytsearch con PO token ${this.#poTokenStatus?.available ? "activo" : "inactivo"}, sin abrir circuito todavía.`,
+          );
+          return [];
+        }
+        throw this.#openBotCheck("ytsearch", err);
+      }
       // [#FIX-YTDLP-ERR] yt-dlp escribe avisos (p. ej. "Deprecated Feature")
       // en stderr ANTES del error real; tomar la primera línea haría creer
       // que el aviso es la causa. Se filtran esas líneas y se muestra la
@@ -2768,30 +3209,20 @@ export default class YtDlpFallback {
   }
 
   async searchAndDownload(trackName, destination, meta = {}, signal = null) {
-    const { artist, title, clean } = splitArtistTitle(trackName);
-    const effectiveMeta = {
-      artist: meta.artist || artist,
-      title: meta.title || title,
-      duration: meta.duration || null,
-      // [#FIX-MULTIARTIST] Propagamos el array de artists para que
-      // #buildArgs arme el nombre de archivo con todos los artistas
-      // ("A, B, C - Title") y no solo con el primero.
-      artists: meta.artists || null,
-      // [#FIX2-METADATA] El resto de campos de Spotify viajan hasta el
-      // re-etiquetado (#runOnce -> retagAudio).
-      album: meta.album || null,
-      date: meta.date || null,
-      trackNumber: meta.trackNumber || null,
-      coverUrl: meta.coverUrl || null,
-      // [#FASE3-A7/M1] ISRC y resto de tags de Spotify.
-      isrc: meta.isrc || null,
-      albumArtist: meta.albumArtist || null,
-      discNumber: meta.discNumber || null,
-      discTotal: meta.discTotal || null,
-      trackTotal: meta.trackTotal || null,
-      genre: meta.genre || null,
-      composer: meta.composer || null,
-    };
+    return this.#withEgressRetry(
+      () => this.#searchAndDownloadOnce(trackName, destination, meta, signal),
+      `búsqueda/descarga de "${trackName}"`,
+    );
+  }
+
+  // [#ORQUESTADOR-PARALELO] Evaluación de YouTube sin descargar:
+  // escalera de queries + caché + early-stop, extraída tal cual de
+  // #searchAndDownloadOnce. El camino viejo la llama y luego
+  // descarga con #downloadEvaluated; el orquestador la llama vía
+  // search() y decide con el veredicto. No invalida el caché.
+  async #evaluateCandidatesInternal(trackName, meta = {}, signal = null) {
+    const effectiveMeta = buildEffectiveMeta(trackName, meta);
+    const { clean } = effectiveMeta;
     // [#MEJORAS-26] Una muestra de reputación por canal en esta
     // pista, aunque se intenten varios candidatos suyos. Si la
     // pista muere por rate-limit/abort/techo, lo acumulado no se
@@ -2830,57 +3261,7 @@ export default class YtDlpFallback {
       throw new AppError(msg, "TRACK_SEARCH_TIMEOUT");
     };
 
-    // [#CALIDAD-AUDIO] Artista sin comillas para las queries: el
-    // nombre legal con comillas literales rompe la busqueda del
-    // Topic/audio en YouTube.
-    const plainArtist = String(effectiveMeta.artist || "").replace(/["“”]/g, "").trim();
-    const plainTitle = String(effectiveMeta.title || clean).replace(/["“”]/g, "").trim();
-    const queries = [
-      // [#YTMUSIC] YouTube Music primero: su catalogo es el audio
-      // del album, que ytsearch a veces no devuelve entre videos.
-      // Mismo scoring; si la busqueda Music falla, se desactiva y
-      // se sigue con ytsearch.
-      ...(this.#ytMusicSupported
-        ? [{ query: `${plainArtist} ${plainTitle}`.trim(), source: "ytmusic" }]
-        : []),
-      `${plainArtist} ${plainTitle} official audio`.trim(),
-      // [#VERSION-ORIGINAL] Query directa al Topic: el audio del
-      // album a veces no entra en el top-5 de las queries genericas
-      // y el pool se conformaba con un re-upload exacto.
-      `${plainArtist} ${plainTitle} topic`.trim(),
-      ...(effectiveMeta.album
-        ? [`${plainArtist} ${plainTitle} ${effectiveMeta.album}`.trim()]
-        : []),
-      `${plainArtist} ${plainTitle} audio`.trim(),
-      `${plainArtist} ${plainTitle}`.trim(),
-      clean,
-    ];
-    // [#FIX2-SEARCH] Query extra solo con el título: hay pistas
-    // ("Fanática Sensual") cuyas 3 queries devuelven 0 candidatos.
-    const titleOnly = (effectiveMeta.title || "").trim();
-    if (titleOnly && titleOnly !== clean) queries.push(titleOnly);
-    // [#FASE0-ALIAS] Query con el alias corto ("Banda MS A Lo Mejor"):
-    // YouTube indexa el nombre corto, no el legal de Spotify. Solo se
-    // agrega si el alias difiere, y va antes de titleOnly en la
-    // practica porque el pool corta al encontrar oficial.
-    const alias = artistNameVariants(effectiveMeta).find(
-      (a) => a !== normalizeForMatch(effectiveMeta.artist || ""),
-    );
-    if (alias && effectiveMeta.title)
-      queries.splice(2, 0, `${alias} ${effectiveMeta.title}`);
-    const seenQueries = new Set();
-    const uniqueQueries = [];
-    for (const item of queries) {
-      const entry =
-        typeof item === "string" ? { query: item, source: "ytsearch" } : item;
-      if (!entry.query) continue;
-      const key = `${entry.source}::${entry.query}`;
-      if (seenQueries.has(key)) continue;
-      seenQueries.add(key);
-      uniqueQueries.push(entry);
-    }
-    queries.length = 0;
-    queries.push(...uniqueQueries);
+    const queries = this.#buildQueries(effectiveMeta);
 
     // [#FIX2-POOL] Pool de candidatos entre queries. Antes, la primera
     // query con un candidato aceptable ganaba aunque fuera un re-upload
@@ -2889,13 +3270,54 @@ export default class YtDlpFallback {
     // solo se para antes de tiempo si el mejor aceptable es oficial.
     const pooled = new Map(); // videoId -> candidate
     let best = null; // { candidate, score, authority }
-
+    const poAtStart = await this.#refreshPoToken("search", { assertCircuit: false });
+    this.#logger.info(
+      `  🔐 Inicio búsqueda/descarga: PO token ${poAtStart.available ? `activo (${poAtStart.url}, provider ${poAtStart.providerVersion ?? "?"} / plugin ${poAtStart.pluginVersion ?? "?"})` : `inactivo (${poAtStart.reasonCode})`}; ruta inicial ${queries[0]?.source === "ytmusic" ? "YouTube Music" : "ytsearch"}.`,
+    );
+    // Candidatos conocidos antes de tocar YouTube Music: si la
+    // caché ya trae Topic/oficial exacto, no hay búsqueda de red.
     for (const { query, source } of queries) {
+      for (const c of this.#cachedCandidates(query, 8, source) ?? []) {
+        if (c.id && !pooled.has(c.id)) pooled.set(c.id, c);
+      }
+    }
+    let skipSearchLoop = false;
+    let earlyStopped = false;
+    if (pooled.size > 0) {
+      const cachedScored = this.#annotate(
+        [...pooled.values()].map((c) => ({ candidate: c, score: this.#scoreCandidate(c, effectiveMeta) })),
+        effectiveMeta,
+      );
+      best = selectBestCandidate(cachedScored, effectiveMeta);
+      const bestIsTopic = best?.authority === 2 && TOPIC_RE.test(best.candidate.uploader || "");
+      const bestExactOfficial = best?.authority === 3 && !isMusicVideoCandidate(best.candidate, effectiveMeta) && effectiveMeta.duration && best.candidate.duration && Math.abs(best.candidate.duration - effectiveMeta.duration) <= 2;
+      if (best && !unexpectedFeatArtists(best.candidate, effectiveMeta).length && (bestIsTopic || bestExactOfficial || isSufficientSearchCandidate(best, effectiveMeta))) {
+        skipSearchLoop = true;
+        earlyStopped = true;
+        this.#logger.info(`  💾 Candidato conocido en caché (${best.candidate.title} — ${best.candidate.uploader || "?"}); se salta YouTube Music y se va a descarga directa.`);
+      } else {
+        this.#logger.info(`  💾 ${pooled.size} candidato(s) conocidos en caché precargados antes de buscar.`);
+      }
+    }
+    let musicBotFallbackBudget = null;
+    let nextQueryIndex = 0;
+    const runSearchQueries = async () => {
+    for (; nextQueryIndex < queries.length; nextQueryIndex++) {
+      const { query, source } = queries[nextQueryIndex];
       throwIfCeilingExceeded();
       this.#logger.info(
         `  🔎 Buscando${source === "ytmusic" ? " en YouTube Music" : ""}: "${query}"`,
       );
-      const candidates = await this.#searchCandidates(query, 8, signal, source);
+      const cached = this.#cachedCandidates(query, 8, source);
+      if (musicBotFallbackBudget !== null && musicBotFallbackBudget <= 0 && !cached) {
+        this.#logger.warn(`     ⏭ Fallback ytsearch acotado agotado; no se siguen queries de red tras bot-check de Music.`);
+        nextQueryIndex = queries.length;
+        return;
+      }
+      const searchState = {};
+      const candidates = await this.#searchCandidates(query, 8, signal, source, searchState);
+      if (searchState.musicBotCheck) musicBotFallbackBudget = 2;
+      else if (musicBotFallbackBudget !== null && source === "ytsearch" && !searchState.fromCache) musicBotFallbackBudget--;
 
       if (candidates.length === 0) {
         this.#logger.warn(`     ⚠️ 0 candidatos. Probando siguiente query.`);
@@ -2977,7 +3399,15 @@ export default class YtDlpFallback {
       // version solo (Topic incluido).
       const bestHasUnexpected =
         unexpectedFeatArtists(best.candidate, effectiveMeta).length > 0;
-      if (!bestHasUnexpected && (bestIsTopic || bestExactOfficial)) break;
+      if (!bestHasUnexpected && (bestIsTopic || bestExactOfficial)) { nextQueryIndex++; return; }
+      if (isSufficientSearchCandidate(best, effectiveMeta)) {
+        earlyStopped = true;
+        nextQueryIndex++;
+        this.#logger.info(
+          `     ✔ Candidato suficiente (${best.candidate.title} — ${best.candidate.uploader || "?"}, score ${best.score.toFixed(0)}, duración exacta): no se gastan más queries; a descarga directa.`,
+        );
+        return;
+      }
 
       // Mejor aceptable no oficial: seguir buscando el oficial en la
       // siguiente query antes de conformarse con este.
@@ -2985,10 +3415,29 @@ export default class YtDlpFallback {
         `     … mejor aceptable (${best.candidate.uploader}${isMusicVideoCandidate(best.candidate, effectiveMeta) ? ", video musical" : ""}), buscando audio del album/Topic en siguiente query.`,
       );
     }
-
-    // [#FASE0-FALLBACK] Descargar el mejor del pool; si su descarga
-    // falla (SABR, formato, audio invalido), probar siguientes
-    // aceptables hasta el limite, en vez de perder la pista.
+    };
+    let limitedError = null;
+    let timeoutError = null;
+    if (!skipSearchLoop) {
+      try {
+        await runSearchQueries();
+      } catch (err) {
+        // [#ORQUESTADOR-PARALELO] La evaluación no lanza por egress
+        // limitado ni por techo: lo devuelve tipado para que el
+        // llamador decida (el camino viejo lo re-lanza tal cual).
+        if (
+          err?.code === YOUTUBE_EGRESS_LIMITED ||
+          err?.reasonCode === YOUTUBE_EGRESS_LIMITED ||
+          isYoutubeBotCheckFailure(err)
+        ) {
+          limitedError = err;
+        } else if (err?.code === "TRACK_SEARCH_TIMEOUT") {
+          timeoutError = err;
+        } else {
+          throw err;
+        }
+      }
+    }
     let finalScored = this.#annotate(
       [...pooled.values()].map((c) => ({
         candidate: c,
@@ -2996,45 +3445,99 @@ export default class YtDlpFallback {
       })),
       effectiveMeta,
     );
+    return {
+      effectiveMeta,
+      clean,
+      queries,
+      pooled,
+      finalScored,
+      best,
+      earlyStopped,
+      outcomeSession,
+      throwIfCeilingExceeded,
+      limitedError,
+      timeoutError,
+    };
+  }
+
+  // [#ORQUESTADOR-PARALELO] Escalera de queries de YouTube, extraída
+  // tal cual de #searchAndDownloadOnce: la evaluación y la
+  // invalidación de caché reconstruyen exactamente las mismas.
+  #buildQueries(effectiveMeta) {
+    // [#CALIDAD-AUDIO] Artista sin comillas para las queries: el
+    // nombre legal con comillas literales rompe la busqueda del
+    // Topic/audio en YouTube.
+    const plainArtist = String(effectiveMeta.artist || "").replace(/["“”]/g, "").trim();
+    const plainTitle = String(effectiveMeta.title || effectiveMeta.clean).replace(/["“”]/g, "").trim();
+    const queries = [
+      // [#YTMUSIC] YouTube Music primero: su catalogo es el audio
+      // del album, que ytsearch a veces no devuelve entre videos.
+      // Mismo scoring; si la busqueda Music falla, se desactiva y
+      // se sigue con ytsearch.
+      ...(this.#ytMusicSupported
+        ? [{ query: `${plainArtist} ${plainTitle}`.trim(), source: "ytmusic" }]
+        : []),
+      `${plainArtist} ${plainTitle} official audio`.trim(),
+      // [#VERSION-ORIGINAL] Query directa al Topic: el audio del
+      // album a veces no entra en el top-5 de las queries genericas
+      // y el pool se conformaba con un re-upload exacto.
+      `${plainArtist} ${plainTitle} topic`.trim(),
+      ...(effectiveMeta.album
+        ? [`${plainArtist} ${plainTitle} ${effectiveMeta.album}`.trim()]
+        : []),
+      `${plainArtist} ${plainTitle} audio`.trim(),
+      `${plainArtist} ${plainTitle}`.trim(),
+      effectiveMeta.clean,
+    ];
+    // [#FIX2-SEARCH] Query extra solo con el título: hay pistas
+    // ("Fanática Sensual") cuyas 3 queries devuelven 0 candidatos.
+    const titleOnly = (effectiveMeta.title || "").trim();
+    if (titleOnly && titleOnly !== effectiveMeta.clean) queries.push(titleOnly);
+    // [#FASE0-ALIAS] Query con el alias corto ("Banda MS A Lo Mejor"):
+    // YouTube indexa el nombre corto, no el legal de Spotify. Solo se
+    // agrega si el alias difiere, y va antes de titleOnly en la
+    // practica porque el pool corta al encontrar oficial.
+    const alias = artistNameVariants(effectiveMeta).find(
+      (a) => a !== normalizeForMatch(effectiveMeta.artist || ""),
+    );
+    if (alias && effectiveMeta.title)
+      queries.splice(2, 0, `${alias} ${effectiveMeta.title}`);
+    const seenQueries = new Set();
+    const uniqueQueries = [];
+    for (const item of queries) {
+      const entry =
+        typeof item === "string" ? { query: item, source: "ytsearch" } : item;
+      if (!entry.query) continue;
+      const key = `${entry.source}::${entry.query}`;
+      if (seenQueries.has(key)) continue;
+      seenQueries.add(key);
+      uniqueQueries.push(entry);
+    }
+    queries.length = 0;
+    queries.push(...uniqueQueries);
+    return queries;
+  }
+
+  // [#ORQUESTADOR-PARALELO] Descarga del mejor del pool (o sus
+  // alternos SABR), extraída tal cual de #searchAndDownloadOnce.
+  // `evaluation` es lo que devolvió #evaluateCandidatesInternal.
+  async #downloadEvaluated(evaluation, destination, signal) {
+    const {
+      effectiveMeta,
+      clean,
+      queries,
+      pooled,
+      finalScored,
+      outcomeSession,
+      throwIfCeilingExceeded,
+    } = evaluation;
     // [#PROBE-CALIDAD] La busqueda plana no expone abr: sondear los
     // mejores candidatos de version correcta y re-puntuar con la
     // calidad real antes de descargar. Fallo de probe = orden
     // actual, nunca rompe la descarga.
-    const probeOutcome = await probeTopCandidates(
-      finalScored,
-      effectiveMeta,
-      async (candidate) => {
-        const cacheKey = `probe::${candidate.id}`;
-        const hit = this.#diskCache?.get(cacheKey);
-        if (hit) return hit;
-        const probe = await this.probeUrl(
-          `https://www.youtube.com/watch?v=${candidate.id}`,
-          signal,
-          25_000,
-        ).catch(() => null);
-        if (probe && (probe.abr || probe.album || probe.description))
-          this.#diskCache?.set(cacheKey, probe);
-        return probe;
-      },
-      {
-        onProbe: ({ candidate, score }, probe) => {
-          const quality = probe
-            ? formatCandidateQuality(probe)
-            : null;
-          this.#logger.info(
-            `     🔬 Probe "${candidate.title}": ${probe?.sabrOnly ? "SABR sin formatos de audio (marcado, no bloquea)" : quality || "sin calidad medida (probe falló o sin formatos de audio)"} (score plano ${score.toFixed(0)})`,
-          );
-        },
-      },
-    );
-    if (!probeOutcome.skipped) {
-      finalScored = probeOutcome.scored;
-      const top = finalScored[0];
-      if (top)
-        this.#logger.info(
-          `     🔬 Tras probe, mejor: "${top.candidate.title}" (score ${top.score.toFixed(0)}${formatCandidateQuality(top.candidate) ? `, ${formatCandidateQuality(top.candidate)}` : ""})`,
-        );
-    }
+    // Fase 0: sin probe previo. El candidato suficiente se descarga
+    // directo; ffprobe verifica el archivo ya bajado, sin gastar
+    // otra extracción contra YouTube antes de descargar.
     throwIfCeilingExceeded();
     let cacheInvalidated = false;
     const outcome = await downloadWithCandidateFallback(
@@ -3204,6 +3707,12 @@ export default class YtDlpFallback {
     // en YouTube y el siguiente run merece datos frescos) y se falla
     // con el motivo real: sin candidatos o sin match aceptable (el
     // motivo es el del mejor candidato que quedó en el pool).
+    // Bot-check: la caché de búsqueda sigue válida (el candidato
+    // era correcto); borrarla obligaría a re-buscar al reintentar.
+    if (downloadFailure && isYoutubeBotCheckFailure(downloadFailure)) {
+      outcomeSession.flush();
+      throw downloadFailure;
+    }
     for (const q of queries) {
       this.#diskCache.delete(`search::${q.source}::8::${q.query}`);
     }
@@ -3244,30 +3753,208 @@ export default class YtDlpFallback {
     );
   }
 
+  async #searchAndDownloadOnce(trackName, destination, meta = {}, signal = null) {
+    const evaluation = await this.#evaluateCandidatesInternal(trackName, meta, signal);
+    if (evaluation.limitedError) throw evaluation.limitedError;
+    if (evaluation.timeoutError) throw evaluation.timeoutError;
+    return this.#downloadEvaluated(evaluation, destination, signal);
+  }
+
+  // [#ORQUESTADOR-PARALELO] Contrato SourceModule (DESIGN §2.8):
+  // evaluar sin descargar. Devuelve el veredicto normalizado
+  // {source, outcome, best, sufficient, acceptable, durationDiff,
+  // promisedBitrateKbps, score, authority, nextAttemptAt, egressId,
+  // reasonCode, rejection}. `meta` trae trackName (o artist+title)
+  // y el resto de campos de Spotify. Nunca lanza por "sin match"
+  // (eso es outcome "evaluated" con best null); solo lanza por
+  // abort/cancelación. No invalida el caché: solo la descarga
+  // fallida lo invalida (R2).
+  async search(meta = {}, { signal = null } = {}) {
+    const trackName = meta.trackName || `${meta.artist || ""} - ${meta.title || ""}`.trim();
+    const evaluation = await this.#evaluateCandidatesInternal(trackName, meta, signal);
+    if (evaluation.limitedError) {
+      const status = this.botCheckStatus();
+      return {
+        source: "youtube",
+        outcome: "limited",
+        best: null,
+        sufficient: false,
+        acceptable: false,
+        durationDiff: null,
+        promisedBitrateKbps: null,
+        score: null,
+        authority: null,
+        nextAttemptAt: evaluation.limitedError.nextAttemptAt ?? status.nextAttemptAt ?? null,
+        egressId: evaluation.limitedError.egressId ?? status.egressId ?? null,
+        reasonCode: YOUTUBE_EGRESS_LIMITED,
+        rejection: null,
+      };
+    }
+    if (evaluation.timeoutError) {
+      return {
+        source: "youtube",
+        outcome: "timeout",
+        best: null,
+        sufficient: false,
+        acceptable: false,
+        durationDiff: null,
+        promisedBitrateKbps: null,
+        score: null,
+        authority: null,
+        nextAttemptAt: null,
+        egressId: null,
+        reasonCode: "TRACK_SEARCH_TIMEOUT",
+        rejection: null,
+      };
+    }
+    const { effectiveMeta, best } = evaluation;
+    if (!best) {
+      const topLeft = evaluation.finalScored?.[0] ?? null;
+      const rejection = topLeft
+        ? candidateRejectionReason(topLeft.candidate, effectiveMeta, topLeft.score)
+        : null;
+      return {
+        source: "youtube",
+        outcome: "evaluated",
+        best: null,
+        sufficient: false,
+        acceptable: false,
+        durationDiff: null,
+        promisedBitrateKbps: null,
+        score: null,
+        authority: null,
+        nextAttemptAt: null,
+        egressId: null,
+        reasonCode: "YTDLP_NO_MATCH",
+        rejection,
+      };
+    }
+    const durationDiff =
+      effectiveMeta.duration && best.candidate.duration
+        ? Math.abs(best.candidate.duration - effectiveMeta.duration)
+        : null;
+    return {
+      source: "youtube",
+      outcome: "evaluated",
+      best: best.candidate,
+      sufficient: isSufficientSearchCandidate(best, effectiveMeta),
+      acceptable: true,
+      durationDiff,
+      promisedBitrateKbps: promisedBitrateKbpsFor("youtube", best.candidate),
+      score: best.score,
+      authority: best.authority ?? uploaderAuthority(best.candidate, effectiveMeta),
+      nextAttemptAt: null,
+      egressId: this.#activeEgress?.id ?? null,
+      reasonCode: null,
+      rejection: null,
+    };
+  }
+
+  // [#ORQUESTADOR-PARALELO] Contrato SourceModule: descargar UN
+  // candidato ya evaluado a su temporal propio. Nunca escribe en
+  // destino. La verificación ffprobe y el re-etiquetado ya ocurren
+  // en #runOnce, como en el camino viejo. Lanza el AppError tipado
+  // en fallo (bot-check incluido: el orquestador decide el
+  // subcampeón). Registra el intento en la reputación de canales
+  // con el mismo criterio que el camino viejo (bot-check,
+  // rate-limit, abort y techo no cuentan como fallo del canal).
+  // Se llama downloadCandidate (no download) porque download(url)
+  // ya existe para la fase por URL y no se toca.
+  async downloadCandidate(candidate, stagingDir, meta = {}, { signal = null } = {}) {
+    const trackName = meta.trackName || `${meta.artist || ""} - ${meta.title || ""}`.trim();
+    const effectiveMeta = buildEffectiveMeta(trackName, meta);
+    const entry = {
+      candidate,
+      score: this.#scoreCandidate(candidate, effectiveMeta),
+      authority: uploaderAuthority(candidate, effectiveMeta),
+    };
+    const outcomeSession = this.#trackOutcomeSession();
+    try {
+      const result = await this.#run(
+        `https://www.youtube.com/watch?v=${candidate.id}`,
+        stagingDir,
+        `search "${effectiveMeta.clean}" → ${candidate.id}`,
+        effectiveMeta,
+        signal,
+        { sabrPredicted: candidate.sabrOnly === true },
+      );
+      this.#recordAttemptSuccess(entry, result, outcomeSession);
+      outcomeSession.flush();
+      return {
+        ...result,
+        authority: entry.authority,
+        uploader: candidate.uploader ?? null,
+        candidate,
+      };
+    } catch (err) {
+      this.#recordAttemptFailure(entry, err, outcomeSession);
+      outcomeSession.flush();
+      throw err;
+    }
+  }
+
+  // [#ORQUESTADOR-PARALELO] Contrato SourceModule: confirmar al
+  // ganador moviendo el temporal a destino con el nombre canónico
+  // (el que #run ya le puso). El re-etiquetado ya ocurrió en
+  // #runOnce, así que aquí no se re-etiqueta. Devuelve {file}.
+  async commit(stagingFile, destination, meta = {}) {
+    const file = path.join(destination, path.basename(stagingFile));
+    fs.mkdirSync(destination, { recursive: true });
+    if (path.resolve(stagingFile) !== path.resolve(file)) {
+      await renameWithRetry(stagingFile, file);
+    }
+    return { file };
+  }
+
+  // [#ORQUESTADOR-PARALELO] Invalida el caché de búsqueda de una
+  // pista (todas sus queries): solo la descarga fallida lo invalida,
+  // una vez por pista (R2). La evaluación nunca lo toca. Devuelve
+  // cuántas claves se borraron.
+  invalidateSearchCache(trackName, meta = {}) {
+    if (!this.#diskCache) return 0;
+    const effectiveMeta = buildEffectiveMeta(trackName, meta);
+    const queries = this.#buildQueries(effectiveMeta);
+    let deleted = 0;
+    for (const q of queries) {
+      if (this.#diskCache.delete(`search::${q.source}::8::${q.query}`)) deleted++;
+    }
+    return deleted;
+  }
+
   // [#FASE2-A3] Sondea una URL de YouTube sin descargar: devuelve la
   // metadata mínima para puntuarla antes de bajarla (la usa
   // urlFallbackPhase en el orchestrator). null si no se pudo leer.
   async probeUrl(youtubeUrl, signal = null, timeoutMs = 60_000) {
+    return this.#withEgressRetry(
+      () => this.#probeUrlOnce(youtubeUrl, signal, timeoutMs),
+      "probe",
+    );
+  }
+
+  async #probeUrlOnce(youtubeUrl, signal = null, timeoutMs = 60_000) {
+    const poTokenStatus = await this.#assertBotCheckClosed("probe", signal);
     const cookies = this.#getCookiesPath();
     const args = buildProbeArgs(youtubeUrl, {
       cookiesPath: cookies,
       forceIpv4: this.#config.get("spotify.force_ipv4", true),
+      poTokenArgs: poTokenStatus.extractorArgs,
+      proxyUrl: this.#proxyUrl(),
     });
+    this.#logger.info(
+      `  🔬 Probe yt-dlp explícito: cliente default, salida ${this.#activeEgress?.id ?? "direct"}.`,
+    );
     // [#FIX-IPV4] Process.run estatico no existe (la API es de
     // instancia): probeUrl lanzaba TypeError siempre y el scoring
     // previo de urlFallbackPhase nunca sondeaba nada (fail-open
     // silencioso). Ahora instancia real, con timeout y señal.
     let result;
     try {
-      result = await new Process(this.#python(), [
-      "-m",
-      "yt_dlp",
-      ...args,
-    ]).run({
+      result = await this.#ytDlpProcess(args).run({
       timeoutMs,
       signal,
     });
     } catch (err) {
+      if (isBotCheckError(err)) throw this.#openBotCheck("probe", err);
       // [#SABR-ALTERNO] Probe que choca SABR: marcar, no explotar.
       const text = err?.tail || err?.stderr || err?.message || "";
       if (isSabrOnlyError(text))

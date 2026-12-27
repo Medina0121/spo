@@ -7,6 +7,7 @@ import AppError from "./errors/AppError.js";
 import { deepMerge } from "./utils/deepMerge.js";
 import { tokenizeArgs } from "./utils/args.js";
 import { detectSystemMusicDir } from "./utils/musicDir.js";
+import { parseYoutubeProxyUrl } from "./utils/youtubeProxy.js";
 import "dotenv/config";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -29,6 +30,9 @@ const YT_DLP_FORBIDDEN_FLAGS = Object.freeze([
   "--plugin-dirs",
   "--postprocessor-args",
   "--downloader-args",
+  // El proxy de YouTube se configura en youtube.proxy_url; un
+  // --proxy suelto en yt_dlp_args pisaría esa salida sin validar.
+  "--proxy",
 ]);
 
 const DEFAULTS = {
@@ -66,6 +70,9 @@ const DEFAULTS = {
     // config" y la búsqueda falla con 0 candidatos. true por defecto.
     force_ipv4: true,
     python_executable: "python",
+    // Binario yt-dlp standalone (zipapp/ELF). Vacío = python -m yt_dlp.
+    // El instalador PO lo rellena solo si no hay módulo yt_dlp usable.
+    yt_dlp_executable: "",
     cookies_cache_ttl_ms: 6 * 3600 * 1000,
     known_unavailable_urls: [],
     // [#NEW-OPT3] Auto-blacklist persistente de URLs irreparables
@@ -87,6 +94,12 @@ const DEFAULTS = {
     // [#FIX2-RATELIMIT] Espera tras un rate-limit de YouTube antes de
     // reintentar el mismo vídeo (una sola vez por descarga).
     rate_limit_sleep_ms: 90_000,
+    // Bot-check de YouTube ("confirm you're not a bot"): circuito
+    // abierto este tiempo en el proceso/corrida. Sin más búsquedas,
+    // probe, clientes alternos ni pool ampliado mientras dure; las
+    // pistas quedan YOUTUBE_BOT_CHECK y se reintentan luego. No se
+    // usa cookies ni cuenta como rescate.
+    bot_check_cooldown_ms: 30 * 60_000,
     // [#FIX-CREDS] client_id/client_secret se mantienen por compatibilidad
     // pero HOY NO SE USAN: spotdl tiene un bug interno y los ignora al
     // llamar a `spotdl meta`. El proyecto no los pasa por argv (antes el
@@ -120,6 +133,27 @@ const DEFAULTS = {
   // local; el runner del servidor lo fuerza a false en cada job
   // (nunca reutilizar entre jobs/usuarios ni registrar rutas de job).
   library: { reuse_local: true },
+  // PO token local (bgutil) para yt-dlp: auto detecta servidor
+  // loopback + plugin Python; off no sondea ni pasa extractor-args.
+  // La URL debe ser http loopback: el proveedor no tiene auth.
+  youtube: {
+    // Proxy local opcional SOLO para yt-dlp (WARP modo proxy).
+    // Vacío = directo. Loopback con puerto obligatorio.
+    proxy_url: "",
+    proxy_health_timeout_ms: 750,
+    egress_min_interval_ms: 20000,
+    egress_budget_per_hour: 60,
+    egress_state_path: "",
+    po_token: {
+      provider: "auto",
+      url: "http://127.0.0.1:4416",
+      health_timeout_ms: 750,
+      cache_ttl_ms: 30000,
+      // auto = cliente default de yt-dlp (puede no pedir PO);
+      // mweb = ruta que sí pide PO GVS, solo si se elige aquí.
+      player_client: "auto",
+    },
+  },
   // [#MEJORAS-23] Vigía v1: playlists seguidas para reconciliar
   // con --watch sin pasar URLs (cron/systemd/Termux). Vacío =
   // solo URLs por CLI.
@@ -166,6 +200,48 @@ const DEFAULTS = {
     // [#FASE3] Default 3 (MP3_320): 1 (MP3_128) es peor que el opus
     // que ya se descarga; 9 (FLAC) exige HiFi de pago.
     quality: 3,
+  },
+  // [#RESCATE-SOUNDCLOUD] Segunda fuente de audio tras YouTube.
+  // Sin login, sin cookies, sin cuenta: yt-dlp acuña su propio
+  // client_id. Apagado por defecto: solo corre si Toon lo enciende
+  // (reversible con restart). Sin credenciales que guardar.
+  soundcloud: {
+    enabled: false,
+    search_count: 5,
+    min_bitrate_kbps: 128,
+    max_download_attempts: 2,
+  },
+  // [#RESCATE-DEEZER] Segunda fuente principal vía Deemix en
+  // Docker (imagen ghcr.io/bambanah/deemix, contenedor "deemix",
+  // UI local en 6595). La ARL vive DENTRO de Deemix (su Settings),
+  // nunca en este config ni en código ni en logs: ponerla aquí es
+  // error duro de config (ver #validate). Apagado por defecto.
+  // max_downloads_per_run: tope de descargas Deemix por corrida,
+  // guarda de ARL (0 = sin tope).
+  deezer_rescue: {
+    enabled: false,
+    container: "deemix",
+    music_dir: "~/deemix/music",
+    search_count: 5,
+    min_bitrate_kbps: 128,
+    max_download_attempts: 2,
+    timeout_ms: 300000,
+    max_downloads_per_run: 100,
+  },
+  // [#ORQUESTADOR-PARALELO] Evaluación en paralelo por pista:
+  // YouTube + Deezer como primarios, SoundCloud solo 2º nivel
+  // (umbral tier2_min_primary_failures). Apagado por defecto: con
+  // enabled:false el pipeline clásico queda intacto. ledger_path
+  // vacío = default por entorno (server/data en servidor,
+  // paths.log en CLI).
+  orchestrator: {
+    enabled: false,
+    parallel_evaluation: true,
+    tier2_enabled: true,
+    tier2_min_primary_failures: 2,
+    tier2_max_tracks_per_run: 50,
+    max_download_attempts_per_track: 2,
+    ledger_path: "",
   },
   logging: { level: "info", file: "spotify-dl.log" },
   // [#MEJORAS-7] paths.cache: carpeta de los cachés de disco
@@ -296,7 +372,7 @@ export class Config {
   }
 
   #validate() {
-    for (const key of ["spotify", "paths", "logging", "deezer", "server", "library", "watch", "source_reputation", "whisper", "silence", "spectrum"]) {
+    for (const key of ["spotify", "paths", "logging", "deezer", "soundcloud", "server", "library", "youtube", "watch", "source_reputation", "whisper", "silence", "spectrum"]) {
       if (!this.#config[key]) {
         throw new AppError(`Falta la sección "${key}"`, "INVALID_CONFIG");
       }
@@ -397,10 +473,15 @@ export class Config {
     checkKeys(this.#rawUser, Object.keys(DEFAULTS), "");
     checkKeys(this.#rawUser.spotify, spotifyKnown, "spotify.");
     checkKeys(this.#rawUser.deezer, Object.keys(DEFAULTS.deezer), "deezer.");
+    checkKeys(this.#rawUser.soundcloud, Object.keys(DEFAULTS.soundcloud), "soundcloud.");
+    checkKeys(this.#rawUser.deezer_rescue, Object.keys(DEFAULTS.deezer_rescue), "deezer_rescue.");
+    checkKeys(this.#rawUser.orchestrator, Object.keys(DEFAULTS.orchestrator), "orchestrator.");
     checkKeys(this.#rawUser.paths, Object.keys(DEFAULTS.paths), "paths.");
     checkKeys(this.#rawUser.logging, Object.keys(DEFAULTS.logging), "logging.");
     checkKeys(this.#rawUser.server, Object.keys(DEFAULTS.server), "server.");
     checkKeys(this.#rawUser.library, Object.keys(DEFAULTS.library), "library.");
+    checkKeys(this.#rawUser.youtube, Object.keys(DEFAULTS.youtube), "youtube.");
+    checkKeys(this.#rawUser.youtube?.po_token, Object.keys(DEFAULTS.youtube.po_token), "youtube.po_token.");
     checkKeys(this.#rawUser.watch, Object.keys(DEFAULTS.watch), "watch.");
     checkKeys(
       this.#rawUser.source_reputation,
@@ -522,6 +603,30 @@ export class Config {
     rawNum("spotify.cookies_extract_timeout_ms", { min: 1 });
     rawNum("spotify.spotdl_token_retry_delay_ms", { min: 1 });
     rawNum("spotify.rate_limit_sleep_ms", { min: 0 });
+    rawNum("spotify.bot_check_cooldown_ms", { min: 1, max: 6 * 3600_000 });
+    rawNum("youtube.proxy_health_timeout_ms", { min: 1, max: 10000 });
+    if (this.#rawUser.youtube?.proxy_url !== undefined) {
+      const v = this.#rawUser.youtube.proxy_url;
+      if (typeof v !== "string" || (v.trim() && parseYoutubeProxyUrl(v)?.invalid)) errors.push("youtube.proxy_url debe ser vacío o http/https/socks5/socks5h loopback con puerto, sin credenciales ni ruta");
+    }
+    rawNum("youtube.po_token.health_timeout_ms", { min: 1, max: 10000 });
+    rawNum("youtube.po_token.cache_ttl_ms", { min: 0, max: 300000 });
+    {
+      const provider = this.#rawUser.youtube?.po_token?.provider;
+      const url = this.#rawUser.youtube?.po_token?.url;
+      if (provider !== undefined && typeof provider !== "string") errors.push("youtube.po_token.provider debe ser string (auto/off/http o URL loopback)");
+      if (typeof provider === "string" && !["auto", "off", "http"].includes(provider.trim().toLowerCase()) && !/^https?:\/\//i.test(provider.trim())) errors.push('youtube.po_token.provider debe ser "auto", "off", "http" o una URL loopback');
+      if (url !== undefined && typeof url !== "string") errors.push("youtube.po_token.url debe ser string");
+      const pc = this.#rawUser.youtube?.po_token?.player_client;
+      if (pc !== undefined && !["auto", "default", "mweb"].includes(String(pc).trim().toLowerCase())) errors.push('youtube.po_token.player_client debe ser "auto", "default" o "mweb"');
+      const candidate = typeof url === "string" && url.trim() ? url.trim() : (typeof provider === "string" && /^https?:\/\//i.test(provider.trim()) ? provider.trim() : null);
+      if (candidate) {
+        try {
+          const parsed = new URL(candidate);
+          if (parsed.protocol !== "http:" || !["127.0.0.1", "localhost", "::1", "[::1]"].includes(parsed.hostname.toLowerCase()) || parsed.username || parsed.password) errors.push("youtube.po_token.url debe ser http loopback (127.0.0.1/localhost/::1), sin credenciales");
+        } catch { errors.push("youtube.po_token.url no es una URL válida"); }
+      }
+    }
     rawNum("spotify.cookies_cache_ttl_ms", { min: 0 });
     rawNum("spotify.known_failed_urls_ttl_ms", { min: 1 });
     rawNum("spotify.metadata_cache_ttl_ms", { min: 1 });
@@ -570,6 +675,112 @@ export class Config {
     if (![1, 3, 9].includes(Number(this.#config.deezer.quality))) {
       errors.push(
         `deezer.quality inválido: ${this.#config.deezer.quality} (usa 1, 3, o 9)`,
+      );
+    }
+
+    // [#RESCATE-SOUNDCLOUD] Rangos del bloque soundcloud.
+    const scCount = Number(this.#config.soundcloud.search_count);
+    if (!Number.isInteger(scCount) || scCount < 1 || scCount > 10) {
+      errors.push(
+        `soundcloud.search_count inválido: ${this.#config.soundcloud.search_count} (usa un entero 1-10)`,
+      );
+    }
+    const scBitrate = Number(this.#config.soundcloud.min_bitrate_kbps);
+    if (!Number.isInteger(scBitrate) || scBitrate < 96 || scBitrate > 320) {
+      errors.push(
+        `soundcloud.min_bitrate_kbps inválido: ${this.#config.soundcloud.min_bitrate_kbps} (usa un entero 96-320)`,
+      );
+    }
+    const scAttempts = Number(this.#config.soundcloud.max_download_attempts);
+    if (!Number.isInteger(scAttempts) || scAttempts < 1 || scAttempts > 3) {
+      errors.push(
+        `soundcloud.max_download_attempts inválido: ${this.#config.soundcloud.max_download_attempts} (usa un entero 1-3)`,
+      );
+    }
+
+    // [#RESCATE-DEEZER] Rangos del bloque deezer_rescue. La ARL
+    // NUNCA va en config.json: vive dentro de Deemix (su Settings).
+    // Si alguien la escribe aquí, el arranque falla a propósito.
+    const dz = this.#config.deezer_rescue ?? {};
+    if (dz.arl !== undefined && String(dz.arl).trim() !== "") {
+      errors.push(
+        "deezer_rescue.arl no debe ir en config.json: la ARL vive dentro de Deemix (su Settings), no en este archivo ni en logs",
+      );
+    }
+    const dzCount = Number(dz.search_count);
+    if (!Number.isInteger(dzCount) || dzCount < 1 || dzCount > 10) {
+      errors.push(
+        `deezer_rescue.search_count inválido: ${dz.search_count} (usa un entero 1-10)`,
+      );
+    }
+    const dzBitrate = Number(dz.min_bitrate_kbps);
+    if (!Number.isInteger(dzBitrate) || dzBitrate < 96 || dzBitrate > 320) {
+      errors.push(
+        `deezer_rescue.min_bitrate_kbps inválido: ${dz.min_bitrate_kbps} (usa un entero 96-320)`,
+      );
+    }
+    const dzAttempts = Number(dz.max_download_attempts);
+    if (!Number.isInteger(dzAttempts) || dzAttempts < 1 || dzAttempts > 3) {
+      errors.push(
+        `deezer_rescue.max_download_attempts inválido: ${dz.max_download_attempts} (usa un entero 1-3)`,
+      );
+    }
+    const dzTimeout = Number(dz.timeout_ms);
+    if (!Number.isInteger(dzTimeout) || dzTimeout < 60_000 || dzTimeout > 900_000) {
+      errors.push(
+        `deezer_rescue.timeout_ms inválido: ${dz.timeout_ms} (usa un entero 60000-900000)`,
+      );
+    }
+    const dzMaxRun = Number(dz.max_downloads_per_run);
+    if (!Number.isInteger(dzMaxRun) || dzMaxRun < 0 || dzMaxRun > 300) {
+      errors.push(
+        `deezer_rescue.max_downloads_per_run inválido: ${dz.max_downloads_per_run} (usa un entero 0-300, 0 = sin tope)`,
+      );
+    }
+    if (typeof dz.container !== "string" || dz.container.trim() === "") {
+      errors.push("deezer_rescue.container inválido: usa el nombre del contenedor Deemix (p. ej. \"deemix\")");
+    }
+    if (typeof dz.music_dir !== "string" || dz.music_dir.trim() === "") {
+      errors.push("deezer_rescue.music_dir inválido: usa la carpeta de música de Deemix (p. ej. \"~/deemix/music\")");
+    }
+
+    // [#ORQUESTADOR-PARALELO] Rangos del bloque orchestrator. La
+    // ARL tampoco va aquí: cualquier clave de credencial bajo
+    // orchestrator es error duro, igual que en deezer_rescue.
+    const oc = this.#config.orchestrator ?? {};
+    if (oc.arl !== undefined && String(oc.arl).trim() !== "") {
+      errors.push(
+        "orchestrator.arl no debe ir en config.json: la ARL vive dentro de Deemix (su Settings), no en este archivo ni en logs",
+      );
+    }
+    for (const flag of ["parallel_evaluation", "tier2_enabled"]) {
+      if (typeof oc[flag] !== "boolean") {
+        errors.push(
+          `orchestrator.${flag} inválido: ${oc[flag]} (usa true o false)`,
+        );
+      }
+    }
+    const ocThreshold = Number(oc.tier2_min_primary_failures);
+    if (!Number.isInteger(ocThreshold) || ocThreshold < 1 || ocThreshold > 5) {
+      errors.push(
+        `orchestrator.tier2_min_primary_failures inválido: ${oc.tier2_min_primary_failures} (usa un entero 1-5)`,
+      );
+    }
+    const ocTier2Tracks = Number(oc.tier2_max_tracks_per_run);
+    if (!Number.isInteger(ocTier2Tracks) || ocTier2Tracks < 1 || ocTier2Tracks > 300) {
+      errors.push(
+        `orchestrator.tier2_max_tracks_per_run inválido: ${oc.tier2_max_tracks_per_run} (usa un entero 1-300)`,
+      );
+    }
+    const ocAttempts = Number(oc.max_download_attempts_per_track);
+    if (!Number.isInteger(ocAttempts) || ocAttempts < 1 || ocAttempts > 2) {
+      errors.push(
+        `orchestrator.max_download_attempts_per_track inválido: ${oc.max_download_attempts_per_track} (usa un entero 1-2)`,
+      );
+    }
+    if (typeof oc.ledger_path !== "string") {
+      errors.push(
+        `orchestrator.ledger_path inválido: ${oc.ledger_path} (usa una ruta o "" para el default)`,
       );
     }
 
@@ -703,6 +914,13 @@ export class Config {
     const tokD = Number(this.#config.spotify.spotdl_token_retry_delay_ms);
     this.#config.spotify.spotdl_token_retry_delay_ms =
       Number.isFinite(tokD) && tokD > 0 ? tokD : 5000;
+    const botCooldown = Number(
+      this.#config.spotify.bot_check_cooldown_ms,
+    );
+    this.#config.spotify.bot_check_cooldown_ms =
+      Number.isFinite(botCooldown) && botCooldown > 0
+        ? Math.min(Math.floor(botCooldown), 6 * 3600_000)
+        : 30 * 60_000;
 
     const cb = this.#config.spotify.lyrics_circuit_breaker ?? {};
     this.#config.spotify.lyrics_circuit_breaker = {

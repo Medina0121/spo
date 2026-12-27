@@ -1,0 +1,69 @@
+{
+  "comment": "Contrato API v2 spo <-> S!Play. Copia identica en spo test/fixtures/ y SPlay tests/fixtures/: si cambia, cambia en los dos repos y en los dos tests.",
+  "request": {
+    "apiVersion": 2,
+    "url": "https://open.spotify.com/playlist/PPPPPPPPPPPPPPPPPPPPPP",
+    "operation": {
+      "kind": "repair",
+      "clientOperationId": "dev-abc123-op-0001",
+      "knownTracks": [
+        { "songId": "S000000000000000000001", "audio": true, "lyrics": "none" },
+        { "songId": "S000000000000000000002", "audio": false, "lyrics": "plain" }
+      ],
+      "actions": [
+        { "type": "lyrics", "songId": "S000000000000000000001" },
+        { "type": "download-missing", "songId": "S000000000000000000002" }
+      ],
+      "options": { "lyrics": true, "includePlainLyrics": true }
+    }
+  },
+  "legacyRequestFromOldSPlay": {
+    "apiVersion": 2,
+    "url": "https://open.spotify.com/playlist/PPPPPPPPPPPPPPPPPPPPPP",
+    "clientOperationId": "dev-abc123-op-0001",
+    "operation": {
+      "kind": "check",
+      "knownTracks": [
+        { "songId": "S000000000000000000001", "audio": "present", "lyrics": "missing" },
+        { "songId": "S000000000000000000002", "audio": "missing", "lyrics": "unknown" }
+      ],
+      "actions": [],
+      "options": { "deviceId": "dev-abc123" }
+    }
+  },
+  "capabilitiesFeatures": ["cancel", "plainLyrics", "plainLyricsFile", "freshMetadata", "planDiff", "idempotentClientOperationId", "dedupeActiveOperation", "sseOperationEvents"],
+  "operationKinds": ["download", "check", "refresh", "repair"],
+  "repairActions": ["download-missing", "lyrics", "replace-audio"],
+  "phases": ["queued", "metadata", "plan", "execute", "done"],
+  "trackStatuses": ["planned", "downloading", "ok", "present", "skipped", "failed"],
+  "diffs": ["new", "missing-audio", "missing-lyrics", "plain-lyrics", "up-to-date", "not-in-collection"],
+  "lyricsStates": ["synced", "plain", "none", "unknown"],
+  "planFields": ["total", "download", "lyrics", "replaceAudio", "none", "new", "missingAudio", "missingLyrics", "plainLyrics", "upToDate"],
+  "resultFields": ["total", "planned", "downloaded", "lyricsOnly", "replaced", "skipped", "present", "failed", "withSyncedLyrics", "withPlainLyrics", "withoutLyrics"],
+  "collection": { "name": "Cumbia", "folder": "Cumbia", "kind": "playlist", "spotifyId": "PPPPPPPPPPPPPPPPPPPPPP", "url": "https://open.spotify.com/playlist/PPPPPPPPPPPPPPPPPPPPPP" },
+  "track": {
+    "songId": "S000000000000000000001",
+    "title": "Uno",
+    "artists": ["Artista"],
+    "album": "Disco",
+    "durationSec": 200,
+    "action": "lyrics",
+    "diff": "missing-lyrics",
+    "localState": "present",
+    "lyricsState": "synced",
+    "status": "ok",
+    "source": "unknown",
+    "lyrics": true,
+    "plain": false,
+    "file": null,
+    "files": { "audio": null, "lyrics": "Cumbia/Artista - Uno.lrc", "plainLyrics": null },
+    "lyricsFile": "Cumbia/Artista - Uno.lrc",
+    "plainLyricsFile": null,
+    "quality": null,
+    "reason": null,
+    "reasonCode": null,
+    "coverUrl": null,
+    "progress": 100
+  },
+  "sseEvents": ["line", "track", "tracks", "collection", "metadata", "operation", "plan", "status", "error", "done"]
+}
