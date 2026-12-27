@@ -9,9 +9,10 @@ CLI en Node.js para descargar música desde Spotify: la pista **correcta**, en l
 1. Lee la metadata sin spotdl: playlist vía Pathfinder con el token anónimo del embed público, álbum/track desde la entidad embed (artista, título, álbum, duración, portada, fecha, track/disco). `spotdl save` queda solo como fallback si esa ruta falla, porque con credenciales compartidas se rate-limita y cuelga minutos por bloque.
 2. Descarga el audio: por defecto con `yt-dlp` buscando en YouTube (spotdl download está deshabilitado por defecto, ver `spotify.use_spotdl_download`).
 3. Si la pista no se encuentra, la busca con scoring estricto (ver "La pista correcta").
-4. Opcionalmente, mejora la calidad con Deezer (**deshabilitado por defecto**).
-5. Busca la letra sincronizada en qqmusic → lrclib → netease y la guarda como `.lrc`.
-6. Escribe un reporte JSON en `last-run.json`.
+4. Si YouTube no la entrega, el **orquestador paralelo** evalúa en paralelo YouTube y Deezer por pista y el sistema decide quién descarga (ver "Orquestador paralelo"); SoundCloud entra solo como segundo nivel para pistas con 2+ fallos de los primarios. Todo apagado por defecto: con los rescates apagados el comportamiento es el de siempre.
+5. Opcionalmente, mejora la calidad con Deezer (**deshabilitado por defecto**, ver "Deezer").
+6. Busca la letra sincronizada en qqmusic → lrclib → netease y la guarda como `.lrc`.
+7. Escribe un reporte JSON en `last-run.json`.
 
 ## Requisitos
 
@@ -184,9 +185,16 @@ Los valores importantes:
 - `spotify.use_spotdl_download`: `false` por defecto. Cuando es `false`, no se invoca `spotdl download` y **todas** las pistas se resuelven vía yt-dlp con búsqueda. Ahorra ~1:30–2 min por run cuando spotdl no aporta nada.
 - `spotify.sync_metadata`: `false` por defecto. Si es `true`, corre `spotdl meta` por archivo (20 s c/u). Tras 3 timeouts seguidos, el sync se deshabilita 7 días (ver `logs/meta-sync-failures.json`).
 - `spotify.yt_dlp_args`: argumentos extra para yt-dlp (cookies, fragmentos, etc.). Hay denylist: `--exec`, `--config-location`, `--batch-file`, `--cookies` (archivo), `--remote-components`, `--plugin-dirs`, `--postprocessor-args`, `--downloader-args` y `--proxy` se rechazan con error de config. `--cookies-from-browser` y `--downloader`/`--external-downloader` (aria2c) sí están permitidos.
-- `spotify.bot_check_cooldown_ms`: `1800000` (30 min) por defecto, máx. 6 h. Si YouTube responde "Sign in to confirm you're not a bot" en búsqueda Music/ytsearch, probe o descarga, spo abre un circuito en el proceso/corrida: no repite queries, no prueba otro candidato, no usa clientes alternos ni amplía el pool, y no usa cookies ni cuenta como rescate. Las pistas quedan con `reasonCode: YOUTUBE_BOT_CHECK` y `retryAfterSec`; reintenta solo las faltantes tras la espera. Si el proveedor PO token local pasa a estar disponible, el circuito se reinicia para permitir un intento nuevo con token.
+- `spotify.bot_check_cooldown_ms`: `1800000` (30 min) por defecto, máx. 6 h. Es la base del cooldown por salida (ver "Salidas de YouTube"): al primer bot-check de una salida, su espera escala desde este valor duplicando hasta 6 h; el pool completo tiene un mínimo de 2 h y una sola hora de reintento para todas las salidas. Las pistas afectadas quedan con `reasonCode: YOUTUBE_EGRESS_LIMITED` (código viejo `YOUTUBE_BOT_CHECK`) y `retryAfterSec`; reintenta solo las faltantes tras la espera.
 - `youtube.po_token.provider`: `"auto"` por defecto (también `"off"`/`"http"` o una URL loopback), `youtube.po_token.url`: `"http://127.0.0.1:4416"`. spo sondea `/ping` con timeout corto y caché, comprueba el plugin en el mismo entorno que yt-dlp (módulo Python o plugin-dir si es binario standalone) y solo entonces pasa `--extractor-args youtubepot-bgutilhttp:base_url=...` a búsqueda, probe y descarga. Nunca ve ni loguea el token. Solo se aceptan URLs `http` loopback porque el proveedor no tiene autenticación. Sin proveedor/plugin degrada al comportamiento anterior. En Debian sin Docker: `sudo ./scripts/install-po-token-debian.sh --spo-dir ~/spo` instala bgutil provider+plugin 2.0.2 fijados, servicio systemd solo en `127.0.0.1:4416`, ffmpeg y la config `auto`; autodetecta el Python real de yt-dlp como usuario del servicio (config, venv/pipx, shebang de `yt-dlp`/`spotdl`, `~/.local/bin`, PATH/ExecStart de systemd) y alinea `spotify.python_executable`, o deja el wheel del plugin en `~/.config/yt-dlp/plugins/` y `spotify.yt_dlp_executable` si yt-dlp es standalone. Siempre reinicia spo y verifica MainPID + `/api/capabilities`. Requiere Node >=22 y yt-dlp >=2025.05.22. Un PO token ayuda a parecer cliente legítimo, pero no garantiza vencer un bloqueo duro de IP/sesión.
 - `youtube.proxy_url`: `""` por defecto (directo). Proxy local opcional solo para yt-dlp, p. ej. Cloudflare WARP en modo proxy: `"socks5h://127.0.0.1:40000"`. Solo loopback con puerto, sin credenciales; se aplica a búsqueda Music/ytsearch, probe, descarga, clientes alternos, pool y spotdl. Si no responde, error `YOUTUBE_PROXY_UNAVAILABLE` sin caer a directo. Con proxy se ignora descargador externo aria2c/ffmpeg de `yt_dlp_args` porque puede no heredar SOCKS y mezclar IPs; ffmpeg de extracción/postproceso sigue local. Instalador opcional Debian: `sudo ./scripts/install-warp-proxy-debian.sh --spo-dir ~/spo` fija `mode proxy` y puerto antes de conectar, verifica `warp=on`, ruta/DNS intactos y capabilities; nunca túnel completo. La IP WARP compartida también puede estar marcada: es prueba reversible, no garantía.
+- `youtube.egress_min_interval_ms`: `20000` (20 s) por defecto. Intervalo mínimo entre intentos por salida.
+- `youtube.egress_budget_per_hour`: `60` por defecto. Tope de intentos por salida y por hora.
+- `youtube.egress_state_path`: `""` por defecto. Estado persistente de las salidas (`youtube-egress.json`); en el servidor cae en la carpeta de log. El estado sobrevive a reinicios: el cooldown no se pierde al reiniciar spo.
+- `youtube.po_token.player_client`: `"auto"` por defecto (también `"default"` o `"mweb"`). Con `auto`, yt-dlp usa su cliente por defecto, que puede no pedir PO token; con `mweb`, el cliente sí lo pide (ver "PO token y Deno"). Solo se cambia con decisión explícita: `mweb` no es gratis en diciembre de 2026, sus formatos pueden salir SABR-only sin URL descargable.
+- `orchestrator`: bloque del orquestador paralelo (ver "Orquestador paralelo"). `enabled: false` por defecto. `parallel_evaluation: true`, `tier2_enabled: true`, `tier2_min_primary_failures: 2`, `tier2_max_tracks_per_run: 50`, `max_download_attempts_per_track: 2`, `ledger_path: ""` (vacío = `logs/source-reliability.json`).
+- `deezer_rescue`: bloque del rescate Deezer (ver "Rescate Deezer"). `enabled: false` por defecto. `container: "deemix"`, `music_dir: "~/deemix/music"`, `search_count: 5`, `min_bitrate_kbps: 128`, `max_download_attempts: 2`, `timeout_ms: 300000` (5 min por descarga), `max_downloads_per_run: 100`.
+- **La ARL no va en `config.json`**: si `deezer_rescue.arl` u `orchestrator.arl` aparecen en el archivo, spo rechaza la config con error duro. La ARL vive dentro de Deemix (su Settings), nunca en este archivo, ni en logs ni en el repo.
 - `spotify.force_ipv4`: `true` por defecto. Pasa `--force-ipv4` a yt-dlp en búsqueda, descarga y probeUrl. En redes con IPv6 roto (Infinitum) sin esto la búsqueda se cuelga 60 s y falla con 0 candidatos; ponlo en `false` solo si tu red tiene IPv6 sano y quieres desactivarlo.
 - `spotify.enrich_metadata_deezer`: `true` por defecto. Recupera ISRC, género y compositor (que la metadata sin spotdl no trae) desde la API pública de Deezer, sin cuenta y solo lectura de metadata, no audio. Solo pistas a descargar con campos faltantes, match estricto (título sin palabras extra, sin invitado no pedido, artista y duración ±3 s) y caché en `logs/deezer-enrich-cache.json`. Si Deezer falla o no calza, los tags quedan como hoy. Ponlo en `false` para desactivarlo.
 - `deezer.enabled`: `false` por defecto. Ver "Deezer".
@@ -303,7 +311,36 @@ Si te rate-limitean mucho, baja `concurrency` y `threads` (ver "Concurrencia rea
 
 ## Bot-check de YouTube
 
-Distinto del rate-limit: YouTube responde `Sign in to confirm you're not a bot` (a veces pidiendo cookies). Es un muro de IP/sesión del servidor, no que la pista no exista ni que el candidato sea otra versión. Al primer bot-check —en búsqueda de YouTube Music, ytsearch, probe o descarga del elegido— spo abre un circuito de 30 min (`spotify.bot_check_cooldown_ms`) en el proceso/corrida y deja de tocar YouTube: no repite la búsqueda por la otra vía, no prueba el siguiente candidato, no cambia a clientes alternos (`tv_embedded`/`default`, que son solo para SABR), no amplía el pool y no usa cookies ni cuenta como rescate. Las pistas afectadas quedan `failed` con `reasonCode: YOUTUBE_BOT_CHECK`, mensaje humano y `retryAfterSec` en API, SSE, `last-run.json` y `quality-report.json`; la operación lo resume en `operation.reasonCode`/`operation.youtubeBotCheck` (parcial con entregas: `errorCode: OPERATION_PARTIAL`; sin entregas por bot-check: `errorCode: YOUTUBE_BOT_CHECK`). La caché de búsqueda no se invalida: el candidato era válido. Reintento seguro: espera el `retryAfterSec` (o unos 30 min) y vuelve a pedir solo las faltantes (`refresh`/`repair download-missing`), sin borrar cookies ni cambiar de cuenta.
+Distinto del rate-limit: YouTube responde `Sign in to confirm you're not a bot` (a veces pidiendo cookies). Es un muro de IP/sesión del servidor, no que la pista no exista ni que el candidato sea otra versión. Al primer bot-check —en búsqueda de YouTube Music, ytsearch, probe o descarga del elegido— la salida queda limitada y el pool entero entra en cooldown (ver "Salidas de YouTube"): no se repite la búsqueda por la otra vía, no se prueba el siguiente candidato, no se cambia a clientes alternos (`tv_embedded`/`default`, que son solo para SABR), no se amplía el pool y no se usan cookies ni cuenta como rescate. Las pistas afectadas quedan con `reasonCode: YOUTUBE_EGRESS_LIMITED` (código viejo `YOUTUBE_BOT_CHECK`), mensaje humano y `retryAfterSec` en API, SSE, `last-run.json` y `quality-report.json`; la operación lo resume en `operation.reasonCode`/`operation.youtubeBotCheck` (parcial con entregas: `errorCode: OPERATION_PARTIAL`; sin entregas por bot-check: `errorCode: YOUTUBE_BOT_CHECK`). La caché de búsqueda no se invalida: el candidato era válido. Reintento seguro: espera el `retryAfterSec` y vuelve a pedir solo las faltantes (`refresh`/`repair download-missing`), sin borrar cookies ni cambiar de cuenta.
+
+Desde el 19 dic 2026 hay una oleada de bot-check que bloquea antes de que el PO token importe: afecta también a IPs caseras, no solo a servidores. Un token PO sano no vence ese muro; lo que cambia el resultado es otra IP limpia (ver "Límites conocidos").
+
+## Salidas de YouTube (egresses)
+
+Cada salida es una identidad completa: proxy, PO token acuñado por esa misma salida, circuito y presupuesto propios. Hay dos salidas:
+
+- `direct`: la IP del propio servidor, sin proxy.
+- `warp`: Cloudflare WARP en modo proxy local (`socks5h://127.0.0.1:40000`), solo para yt-dlp, nunca túnel completo.
+
+Reglas del pool (`src/utils/youtubeEgress.js`, estado persistente en `youtube-egress.json`):
+
+- Un intento por salida y por trabajo; la concurrencia de YouTube es 1.
+- Al bot-check de una salida, su espera escala desde `spotify.bot_check_cooldown_ms` (30 min por defecto) duplicando hasta 6 h.
+- **El pool tiene un mínimo de 2 h**: si una salida repite el bot-check o el episodio ya ocurrió, todas las salidas quedan a la misma hora (`nextAttemptAt` único). No se alternan salidas cada pocos minutos.
+- Presupuesto: `youtube.egress_budget_per_hour` (60 por defecto) y un intervalo mínimo entre intentos (`youtube.egress_min_interval_ms`, 20 s).
+- Un éxito resetea el pool y los fallos.
+- El job no se marca `failed` por un pool limitado: queda `waiting_window` con su hora y reintenta solo en la siguiente ventana (ver "waiting_window" en la sección del servidor). Solo cuando nada es reintentable por YouTube el job cierra `failed`.
+
+El estado de las salidas se expone en `GET /api/capabilities` (`youtube.egresses[]` con `id`, `kind`, `state`, `nextAttemptAt`, `poAvailable`, `proxyConfigured`), sin IP, host ni proxy crudo.
+
+## PO token y Deno
+
+spo corre un proveedor local de PO token (bgutil 2.0.2) en `http://127.0.0.1:4416`, sin cuenta ni cookies: yt-dlp le pide el token cuando el cliente lo exige. El proveedor se sondea con `/ping`, se comprueba el plugin en el mismo entorno que yt-dlp y solo entonces se pasa `--extractor-args youtubepot-bgutilhttp:base_url=...` a búsqueda, probe y descarga. spo nunca ve ni loguea el token. Solo se aceptan URLs `http` loopback porque el proveedor no tiene autenticación.
+
+- `youtube.po_token.player_client`: `"auto"` por defecto. Con `auto`, yt-dlp usa su cliente por defecto, que en yt-dlp 2026.12.12 puede no pedir PO token: el proveedor sano no prueba que el token se usara. Con `"mweb"`, el cliente sí pide PO token para GVS. `generationConfirmed` solo es `true` cuando una corrida imprime `Generating a... PO Token`; el resto del tiempo es `false` por diseño, aunque el proveedor esté sano.
+- **mweb no es una cura**: en diciembre de 2026, con `mweb` el PO token por fin se genera, pero la descarga sigue fallando porque YouTube sirve formatos SABR-only sin URL descargable (`Some mweb client https formats have been skipped as they are missing a URL`). El PO no era el bloqueo.
+- **JS runtime**: yt-dlp solo habilita Deno por defecto; Node requiere `--js-runtimes node` explícito. spo detecta el runtime (`deno --version`, `node --version`, `yt-dlp-ejs` en Python) y lo expone como `youtube.jsRuntime` en capabilities, con aviso si falta runtime o EJS. spo no instala nada. En el Debian, Deno 2.9.10 está en `/usr/local/bin/deno` y `yt-dlp-ejs 0.9.0` está instalado; sin Deno, probar `mweb` es otra prueba a ciegas.
+- Instalador Debian (sin Docker): `sudo ./scripts/install-po-token-debian.sh --spo-dir ~/spo` instala bgutil provider+plugin 2.0.2 fijados, servicio systemd solo en `127.0.0.1:4416`, ffmpeg y la config `auto`; autodetecta el Python real de yt-dlp como usuario del servicio y alinea `spotify.python_executable`. Siempre reinicia spo y verifica MainPID + `/api/capabilities`.
 
 ## Vídeos SABR-only de YouTube
 
@@ -320,16 +357,43 @@ Deezer está **deshabilitado por defecto** (`deezer.enabled=false`) porque falla
 
 Para activarlo: `deezer.enabled=true` en `config.json` y `CLAVE_ARL` en el `.env`.
 
-## SoundCloud (rescate, deshabilitado)
+### Rescate Deezer (`deezer_rescue`, apagado por defecto)
 
-SoundCloud es la segunda fuente de audio, solo para pistas que YouTube no pudo descargar (bot-check). Está **deshabilitado por defecto** (`soundcloud.enabled=false`): con el rescate apagado, el comportamiento es idéntico al de siempre.
+Distinto del upgrade de arriba: el rescate descarga el audio completo de una pista que YouTube no pudo entregar, usando Deemix en Docker con la ARL de una cuenta gratuita de Deezer. Lo usa el orquestador paralelo (ver "Orquestador paralelo"); con `orchestrator.enabled=false` no corre.
+
+- **Deemix**: contenedor `deemix` (imagen `ghcr.io/bambanah/deemix:latest`), web en el puerto 6595 solo en red local, carpetas `~/deemix/config` y `~/deemix/music`. **La ARL la pega el usuario en el Settings de Deemix, nunca en el repo, ni en el chat, ni en `config.json`** (si aparece ahí, spo rechaza la config). En la versión actual de Deemix, la ARL es la única forma de entrar (el login por email/contraseña ya no funciona). La ARL dura ~90–120 días y se invalida al cerrar sesión o cambiar la contraseña.
+- **Búsqueda gratis, ARL solo para el ganador**: la búsqueda usa la API pública de Deezer (`api.deezer.com/search`), sin ARL: devuelve `readable`, `isrc`, duración y `title_version`. Solo el candidato ganador gasta la ARL (staging + commit solo del ganador). La puerta `readable` se aplica antes de puntuar: un track con `readable: false` no se descarga aunque la página diga la duración correcta (caso real: el track 78102439 de Animals marca 5:04 pero no es legible y Deemix sirvió el Radio Edit de 2:56 en su lugar; el correcto es el 2102633427, 304 s, `readable: true`).
+- **Misma exigencia que YouTube**: duración ±2 s dura, ISRC distinto = otra grabación, versión exacta. Calidad: MP3 128 kbps de cuenta gratuita (verificado 131–134 kbps en las dos pistas de prueba). Verificación con ffprobe (mp3, ≥96 kbps de piso duro) y re-etiquetado con los datos de Spotify; la letra va por el bloque normal de letras.
+- **Si el archivo ya existe, Deemix lo salta**: antes de llamar a Deemix, el módulo aparta el archivo existente a `music_dir/.spo-respaldo/` (rename atómico, mismo filesystem; sufijo con timestamp si ya hay un respaldo con ese nombre; la ruta queda en el log), Deemix descarga en fresco y spo reclama el archivo nuevo. Si la descarga falla, el viejo se restaura; si tiene éxito, el respaldo se queda (nunca se borra un archivo del usuario en silencio). El nombre esperado se prueba en dos variantes: estilo spo (`Las Manos Quietas - 85 Versión`) y estilo Deemix (`Las Manos Quietas (85 Versión)`, con el `title_version` entre paréntesis); si existen ambas, se apartan las dos. El módulo nunca reclama un archivo viejo: solo vale el de mtime posterior al inicio de la corrida.
+- **Errores tipados, ninguno tumba el job**: `DEEZER_RESCUE_DISABLED`, `DEEMIX_DOWN`, `DEEZER_AUTH` (ARL expirada; el clasificador es provisional hasta capturar un stderr real con ARL inválida), `DEEZER_NO_MATCH`, `DEEZER_NOT_READABLE`, `DEEZER_RATE_LIMITED`, `DEEZER_SEARCH_FAILED`, `DEEZER_DOWNLOAD_FAILED`, `DEEZER_BAD_AUDIO`, `DEEZER_TIMEOUT`. `DEEMIX_DOWN` / `DEEZER_AUTH` / `DEEZER_RATE_LIMITED` son "dejar de intentar Deezer en esta corrida", no fallos por pista.
+- El rescate queda marcado con `source: "deezer"` en los eventos, `deezerRescued` en el resumen y el registro durable en `logs/deezer-rescue.json`. El estado de Deemix se expone en capabilities (`deezer.enabled`, `available`, `containerRunning`, `reasonCode`, `checkedAt`, vía `docker inspect` + caché de 30 s, sin red y sin ARL).
+
+Para activarlo: `"deezer_rescue": {"enabled": true, "container": "deemix", "music_dir": "~/deemix/music", "search_count": 5, "min_bitrate_kbps": 128, "max_download_attempts": 2, "timeout_ms": 300000}` en `config.json` y reiniciar spo.
+
+## SoundCloud (segundo nivel, deshabilitado)
+
+SoundCloud es la segunda fuente de audio, solo para pistas que los primarios (YouTube y Deezer) dejaron pendientes con varios fallos. Está **deshabilitado por defecto** (`soundcloud.enabled=false`): con el rescate apagado, el comportamiento es idéntico al de siempre.
 
 - Sin login, sin cookies, sin cuenta: yt-dlp acuña su propio `client_id` y descarga los tracks públicos (160 kbps, mp3). La misma exigencia que YouTube: versión exacta, anti-mix y bitrate mínimo 128 kbps.
-- Secuencial, tras el fallback de YouTube: nunca corre en paralelo con YouTube ni lo sustituye.
-- DRM: si el track solo está con DRM (caso real: Las Manos Quietas 85 Versión), se salta ese candidato; si todos son DRM, la pista queda pendiente con el motivo `SOUNDCLOUD_DRM`, sin tumbar el job.
+- Con el orquestador activado, SoundCloud es el **2º nivel**: entra en la misma corrida solo para pistas con `primaryFailures >= 2` (persistente, una vez por corrida; doble terminal en una corrida lo activa de inmediato; la espera de YouTube no cuenta), con su propio presupuesto (máx. 2 intentos, 50 pistas por corrida). Sin orquestador, corre como fase secuencial tras el fallback de YouTube, solo para pistas pendientes.
+- DRM: si el track solo está con DRM (caso real: Las Manos Quietas 85 Versión), se salta ese candidato y se prueba el siguiente; si todos son DRM, la pista queda pendiente con el motivo `SOUNDCLOUD_DRM`, sin tumbar el job ni entrar en `waiting_window`.
 - El rescate queda marcado con `source: "soundcloud"` en los eventos y `soundcloudRescued` en el resumen; el registro durable vive en `soundcloud-rescue.json` en la carpeta de log.
 
 Para activarlo: `soundcloud.enabled=true` en `config.json` y reiniciar spo.
+
+## Orquestador paralelo
+
+Cuando `orchestrator.enabled=true`, la fase `parallel-orchestrator` (id 5, reemplaza a `search-fallback` + `soundcloud-rescue`) resuelve las pistas faltantes con una evaluación en paralelo por pista: YouTube y Deezer se evalúan a la vez, y el **sistema decide** quién descarga cada pista. SoundCloud queda como 2º nivel. La idea es que Deezer nunca robe ni bloquee una pista que yt-dlp podría haber descargado: si YouTube puede descargarla, YouTube la descarga.
+
+- **Evaluación separada de descarga**: cada fuente devuelve un veredicto (evaluado/limitado/caído/auth/rate-limited/timeout/search-failed) con su mejor candidato, si es suficiente o solo aceptable, diferencia de duración y bitrate prometido. La evaluación tiene techo: 60 s YouTube, 30 s Deezer. Los veredictos de infraestructura no son candidatos: son "esta fuente no pudo evaluarse".
+- **Regla de decisión** (`src/orchestrator/decision.js`, pura y testeable): entre suficientes, gana YouTube si su salida está sana; si ambos son suficientes y la fiabilidad de YouTube cayó por debajo de 0.5 mientras la de Deezer está en 0.8 o más, gana Deezer. Sin suficientes, gana el aceptable de menor diferencia de duración (empate ±1 s: mayor bitrate prometido; empate: YouTube si la salida está sana). Un aceptable nunca le gana a un suficiente. La fiabilidad solo desempata: nunca se suma al score del candidato.
+- **Descargas serializadas, un solo commit**: las evaluaciones corren en paralelo, pero las descargas se serializan (una a la vez), cada fuente en su propio directorio temporal, y un solo commit atómico decide el archivo final. Si el ganador falla al descargar, se prueba el subcampeón en la misma corrida.
+- **Puertas duras por fuente**: YouTube con sus 7 reglas anti-mix; Deezer con duración ±2 s e ISRC; SoundCloud con las mismas reglas que YouTube. Una pista solo se declara perdida cuando se agotan todos los niveles, con el motivo visible.
+- **Ledger de fiabilidad** (`logs/source-reliability.json`, escritura atómica): éxitos e intentos por fuente y fallos primarios por pista (`primaryFailures`). La fiabilidad es éxitos/intentos en ventana; solo desempata, nunca contamina el scoring.
+- **waiting_window con `youtubeRetryable`**: si una pista quedó pendiente solo porque la salida de YouTube está limitada (bot-check) y podría resolverse en la siguiente ventana, el job queda `waiting_window` con su hora y reintenta solo. Si nada es reintentable por YouTube, el job cierra `failed` aunque el resumen traiga un código de salida. El bot-check en la *descarga* de YouTube se clasifica como `YOUTUBE_EGRESS_LIMITED` con su ventana, no como `ALL_SOURCES_FAILED`.
+- **Compatibilidad**: con el orquestador apagado, el pipeline es el de siempre (fases clásicas, SoundCloud secuencial si está activado). Los tracks viejos (sin `youtubeRetryable`) no cambian de forma.
+
+Verificado en dispositivo el 27 dic 2026 con la playlist «Prueba de chillonas» (7 pistas): 7/7 con las dos faltantes rescatadas por Deezer (Animals 304 s, ~131 kbps; Las Manos Quietas 85 Versión 222 s, ~134 kbps) mientras YouTube seguía limitado; el PO token por fin se confirmó generado en esa corrida, pero la descarga con mweb siguió fallando por SABR-only.
 
 ## Tests
 
@@ -337,9 +401,25 @@ Para activarlo: `soundcloud.enabled=true` en `config.json` y reiniciar spo.
 pnpm test   # node:test + node:assert, sin dependencias nuevas
 ```
 
-Hay 317 tests (316 pass, 1 skipped sin herramientas externas; ver abajo): scoring de candidatos (anti-mix **y autoridad del uploader**, con los casos reales de la corrida del 2026-11-09: Clandestino, La Temperatura, El Perdedor…), re-etiquetado de metadatos con mutagen (opus/mp3), `SpotifyUrl`, `classifyYtDlpFailure` y TTL de la blacklist, `deepMerge`, `sanitizeFileName`, scoring y verificación de Deezer, la cola con `AbortSignal` (el timeout mata al hijo de verdad), y resolución del ejecutable de Python (`python3 → python → py` con fallback y error claro), robustez (cancelación con signal, timeout con piso, SIGKILL, config corrupta, exit codes), refactor del orchestrator (`run()` con deps inyectados, denylist de `yt_dlp_args`, redacción del logger, rotación de log), Config (ejemplo válido, defaults, archivo ausente, detección de carpeta de música y valores del ejemplo) y empate en `selectBestCandidate`. La fase pública suma: detección de la carpeta de música del sistema, nombre real de la playlist (`list_name` de spotdl + oEmbed de respaldo), subcarpetas por colección (playlist/álbum/artista, `.lrc` junto al audio, track suelto plano) y `collectionName` en el reporte. La API web suma: ciclo crear → SSE → ZIP, `stripEmojis` (terminal cero emojis), seguridad (rate-limit, allowlist de URLs, validación de job id, headers, traversal, ZIP saneado), proxy del servidor (resolución env/config, health-check, línea emitida por job) y `buildJobReport` con subcarpetas. La Fase 7 suma: caché de metadatos por tipo de recurso (las listas de playlist/artist no usan disco-caché; `--refresh` fuerza re-fetch) y clasificación SABR-only de yt-dlp (`YTDLP_SABR_ONLY` con pista de nightly). El script manual de Deezer sigue en `pnpm test-deezer` (requiere `CLAVE_ARL` real y descarga de verdad).
+Hay 948 tests (941 pasan, 6 fallan, 1 skipped en la medición de referencia; en otra corrida en este mismo entorno salieron 940/7 por el flaky de abajo): scoring de candidatos (anti-mix **y autoridad del uploader**, con los casos reales de la corrida del 2026-11-09: Clandestino, La Temperatura, El Perdedor…), re-etiquetado de metadatos con mutagen (opus/mp3), `SpotifyUrl`, `classifyYtDlpFailure` y TTL de la blacklist, `deepMerge`, `sanitizeFileName`, scoring y verificación de Deezer, la cola con `AbortSignal` (el timeout mata al hijo de verdad), y resolución del ejecutable de Python (`python3 → python → py` con fallback y error claro), robustez (cancelación con signal, timeout con piso, SIGKILL, config corrupta, exit codes), refactor del orchestrator (`run()` con deps inyectados, denylist de `yt_dlp_args`, redacción del logger, rotación de log), Config (ejemplo válido, defaults, archivo ausente, detección de carpeta de música y valores del ejemplo) y empate en `selectBestCandidate`. La fase pública suma: detección de la carpeta de música del sistema, nombre real de la playlist (`list_name` de spotdl + oEmbed de respaldo), subcarpetas por colección (playlist/álbum/artista, `.lrc` junto al audio, track suelto plano) y `collectionName` en el reporte. La API web suma: ciclo crear → SSE → ZIP, `stripEmojis` (terminal cero emojis), seguridad (rate-limit, allowlist de URLs, validación de job id, headers, traversal, ZIP saneado), proxy del servidor (resolución env/config, health-check, línea emitida por job) y `buildJobReport` con subcarpetas. La Fase 7 suma: caché de metadatos por tipo de recurso (las listas de playlist/artist no usan disco-caché; `--refresh` fuerza re-fetch) y clasificación SABR-only de yt-dlp (`YTDLP_SABR_ONLY` con pista de nightly). El orquestador paralelo suma: regla de decisión pura (suficientes/aceptables, fiabilidad solo como desempate), ledger, evaluación con techo, runner-up, 2º nivel por `primaryFailures >= 2` y `waiting_window` con `youtubeRetryable`. El rescate Deezer suma: variantes de nombre esperado (estilo spo y estilo Deemix con versión entre paréntesis), move-aside a `.spo-respaldo/` con restauración al fallar y registro durable. El script manual de Deezer sigue en `pnpm test-deezer` (requiere `CLAVE_ARL` real y descarga de verdad).
+
+Los 6 fallos son preexistentes y están identificados, no son regresiones: 2 en `metadata-cache` (el `onProgress` extra en el objeto que recibe `metadata.fetch`), 3 en `orchestrator-progress` (`No se encontró config.json` en el clon, que no trae `config.json`) y 1 flaky en `techo-busqueda-17` (pasa 12/12 aislado, falla a veces bajo carga en paralelo). Un séptimo fallo aparece en algunas corridas en este entorno (`splay-progreso-destino`, álbum aceptado, 400 en vez de 201); también falla en la base `93603f8`, así que es preexistente y no una regresión del trabajo nuevo.
 
 Para que los tests existan, la config ya no se instancia al importar: `Config` se crea en `src/index.js` y se inyecta en `run()`. Los módulos puros no arrastran `config.json`.
+
+## Servidor en el homelab (Debian)
+
+El despliegue real de spo no es el `pnpm start:web` de desarrollo: es un homelab Debian con el servidor como servicio systemd `spo` en el puerto 3001, expuesto con Tailscale Funnel (HTTPS pública) y con código de acceso exigido en todas las rutas de la API.
+
+- **Arranque**: `sudo systemctl start spo` (o `restart` tras un cambio). Estado: `systemctl is-active spo warp-svc bgutil-pot-provider` (los tres servicios: spo, el proxy WARP y el proveedor PO token). Los logs del servicio: `sudo journalctl -u spo --since "2026-12-27 10:40" --no-pager | tail -n 300`.
+- **Actualizar**: en `~/spo`, `git fetch origin; git checkout <rama>; git pull --ff-only; git log --oneline -1` (verificar el commit esperado) y luego `sudo systemctl restart spo`. Nunca zips, siempre git pull.
+- **Config del despliegue** (`~/spo/config.json`, local, no se commitea): lleva `orchestrator.enabled` y `deezer_rescue.enabled` cuando están activos, `youtube.po_token.player_client` y el `youtube.proxy_url` de WARP. El drop-in de la unidad systemd lleva las variables del despliegue expuesto: `Environment=SPO_ACCESS_CODE=...`, `Environment=SPO_REQUIRE_ACCESS_CODE=1` y `Environment=SPO_TRUST_PROXY=1`, luego `systemctl daemon-reload && systemctl restart spo`.
+- **Apagado correcto**: `sudo systemctl stop spo` y luego `sudo systemctl poweroff` (o pulsación corta del botón). Mantener el botón 4–5 s es solo último recurso: el 19 dic 2026 un apagado así dejó el equipo en `grub rescue` y se recuperó a mano. El arreglo permanente (`sudo grub-install /dev/sda && sudo update-grub`) sigue pendiente de confirmar.
+- **Dónde vive cada cosa**: jobs en `server/data/jobs/<id>/` (salida + `state.json` + `spotify-dl.log` + `quality-report.json`); el estado de las salidas en `youtube-egress.json` en la carpeta de log; Deemix en `~/deemix/music` con sus respaldos en `~/deemix/music/.spo-respaldo/`.
+
+### waiting_window: el job espera solo
+
+Cuando YouTube limita todas las salidas, el job **no** se marca `failed`: queda `waiting_window` con su `nextAttemptAt` y el servidor lo reencola solo en esa hora (temporizador interno; cancelar un `waiting_window` sigue disponible). En la app el estado se ve como espera con su hora, no como fallo. El job solo cierra `failed` cuando ninguna pista pendiente es reintentable por YouTube (`youtubeRetryable: false` en todas). Si el servidor se reinicia con un job en `waiting_window`, el temporizador se reprograma al arrancar desde el estado persistido.
 
 ## Web
 
@@ -380,7 +460,17 @@ pnpm --dir web dev      # http://localhost:5173
 con los límites vigentes. `tools` declara `ffmpegAvailable`/
 `ffprobeAvailable`, versiones, `degraded`, `warnings` e
 `installHint` reales del servidor; `youtube.botCheck` declara si el
-circuito está abierto, su cooldown y `retryAfterSec`/`retryAt`. `POST /api/jobs` acepta además del
+circuito está abierto, su cooldown y `retryAfterSec`/`retryAt`; `youtube.egresses[]`
+declara cada salida (`id`, `kind`, `state`, `nextAttemptAt`, `poAvailable`,
+`proxyConfigured`) y `youtube.poToken` declara proveedor, versión, `playerClient`,
+`generationConfirmed` y `poDiagnostics` (último intento, último token generado,
+última salida y último cliente), sin exponer el token. `youtube.jsRuntime`
+declara el runtime JS detectado (Deno/Node) y su aviso. `orchestrator` declara
+si está activo, sus primarios (`youtube`, `deezer`) y su 2º nivel (`soundcloud`);
+`deezer` declara si el rescate está activo, el contenedor y si Deemix corre
+(vía `docker inspect`, sin red ni ARL); `soundcloud` declara su config.
+Capabilities no expone IP, host, proxy crudo, código de acceso ni ARL: es
+solo diagnóstico y no hace llamadas a YouTube. `POST /api/jobs` acepta además del
 clásico `{ url }`:
 
 ```json
@@ -488,10 +578,20 @@ El sitio se monetiza con anuncios en el momento de la descarga, sin cobrar al us
 ### Límites conocidos
 
 - **Sin auth en v1**: ver "Seguridad" — despliegue propio de Arturo, detrás de reverse proxy con auth si se expone.
-- **Deezer deshabilitado** en los jobs web, como en el CLI.
+- **Deezer deshabilitado** en los jobs web como upgrade de calidad, como en el CLI. El rescate Deezer (`deezer_rescue`) es aparte y opt-in por config.
 - **Apagado**: SIGINT/SIGTERM aborta el job en curso: el `signal` llega al motor (las fases dejan de crear trabajo y las colas abortan las tareas en curso) y los hijos spotdl/yt-dlp mueren con SIGTERM y escalado interno a SIGKILL a los 2 s.
 - **Audios no atómicos**: spotdl/yt-dlp escriben directo en destino; un run interrumpido puede dejar archivos `.part` huérfanos, que se limpian al final del run (Fase 8). Los JSON de estado (reporte, cachés, blacklist) sí son atómicos (tmp + rename).
 - El log de pino sigue atado a la primera config cargada: la terminal en vivo del SSE no sale del archivo de log, sale del callback `onProgress`.
+- **Bot-check de YouTube (oleada desde el 19 dic 2026)**: el PO token se genera y aun así la descarga con `mweb` falla por SABR-only; el muro es la IP/oleada, no el token. Ver "Bot-check de YouTube" y "PO token y Deno".
+- **Animals sin letra**: ningún proveedor tiene una letra válida para esa pista; la caché de sin-letra la reintenta desde el 2027-01-26. No es un fallo de audio: el audio sí se rescató.
+- **Clasificador `DEEZER_AUTH` provisional**: se infiere de textos del stderr de Deemix (`arl`, `login`, `401`/`403`…); falta capturarlo con una ARL inválida real en un contenedor desechable para confirmarlo.
+- **Preflight sin probar en el Debian**: un link malo debe dar 400 en ~1 s con el motivo real; verificado en tests, no en el servidor real.
+- **«Las Amo a las Dos» (playlist Cumbia, 49/52)**: sus candidatos de YouTube son solo SABR, sin formatos de audio. Pendiente reintentarla con yt-dlp nightly (`pip install -U --pre "yt-dlp[default]"`).
+- **La app S!Play aún no tiene botón de cancelar ni conoce el estado `cancelled`** (trabajo de S!Play, no de spo; mientras tanto se cancela con curl) y muestra «Ese link no es válido» para cualquier 400 del servidor, en vez del motivo real (p. ej. el límite de pistas).
+
+## Lista obligatoria de mejoras (cerrada)
+
+La lista de 26 ítems de `MEJORAS-OBLIGATORIAS.md` está **cerrada**: los 26 quedaron hechos en formas útiles y se mergearon en `master` como PR #40 (merge commit `ecc51e5`, 25 dic 2026). El ítem 2 (tope global de metadata) quedó saltado por decisión del dueño y sigue pendiente. El detalle por ítem (rama, tests, criterio de aceptación) vive en `MEJORAS-OBLIGATORIAS.md`; su encabezado aún refleja el estado del 20 dic (18 hechos, 7 pendientes) y no el cierre: lo que vale es el merge de PR #40.
 
 ### Tests
 
@@ -514,6 +614,9 @@ Un `skipped` no es un fallo: estos tests se saltan solos cuando el entorno no ti
 ## Archivos de estado (en `paths.log`)
 
 - `last-run.json`: reporte del último run.
+- `source-reliability.json`: ledger del orquestador (fiabilidad por fuente y fallos primarios por pista). Escritura atómica; corrupto o ausente = vacío, sin lanzar.
+- `deezer-rescue.json` / `soundcloud-rescue.json`: registro durable de cada rescate (qué pista, por qué fuente, con qué resultado).
+- `youtube-egress.json`: estado persistente de las salidas de YouTube (fallos, éxitos, próxima hora de reintento por salida y del pool). Sobrevive a reinicios.
 - `source-reputation.json`: historial por canal (éxitos/fallos/SABR/calidad pobre) para el desempate de fuente. Solo resultados reales de descarga; reutilizadas y existentes no cuentan.
 - `watch-state.json` / `watch-report.json`: estado y resumen del vigía (`--watch`): pistas vistas por playlist, fallidas con backoff y última reconciliación.
 - `quality-report.json`: calidad medida con ffprobe de la última corrida y de la biblioteca.
@@ -532,14 +635,20 @@ Ninguno de estos archivos se commitea (están en `.gitignore`).
 ```
 src/
   index.js            CLI + shutdown limpio (mata hijos en SIGINT/SIGTERM)
-  orchestrator.js     El pipeline en 10 fases
+  orchestrator.js     El pipeline en 12 fases
+  orchestrator/       decision.js (regla pura del orquestador), ledger.js (fiabilidad)
   config.js           Config con validación (sin instancia al importar)
   logger.js           pino + redactado de secretos (perezoso)
   spotify/            SpotifyMetadata, SpotifyDownloader, SpotifyUrl, YtDlpFallback
-  deezer/             DeezerDownloader, scoring.js, verifyReplacement.js
+  deezer/             DeezerDownloader, DeezerRescueDownloader, scoring.js, verifyReplacement.js
+  soundcloud/         SoundcloudDownloader
+  utils/              Process, PersistentCache, LyricsFetcher, KnownFailedUrls, retag.py, youtubeEgress.js, youtubePoToken.js, ...
   queue/              DownloadQueue (con AbortSignal real)
-  utils/              Process, PersistentCache, LyricsFetcher, KnownFailedUrls, retag.py, ...
   errors/AppError.js
+server/
+  index.js            Entry del servidor (PORT, access code, trust proxy)
+  app.js              Express + seguridad + /api/capabilities
+  lib/                apiV2.js, runner.js, jobStore.js, limits.js, sse.js, ...
 test/                 Tests con node:test
 ```
 
