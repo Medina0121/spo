@@ -15,6 +15,7 @@ import { spawnSync } from "node:child_process";
 import DeezerRescueDownloader, {
   deezerStatus,
   appendDeezerRescueRecord,
+  expectedDeezerFileNames,
 } from "../src/deezer/DeezerRescueDownloader.js";
 import AppError from "../src/errors/AppError.js";
 import Process from "../src/utils/Process.js";
@@ -642,6 +643,169 @@ describe("Deezer rescate: archivo existente en staging (salto de Deemix)", () =>
     assert.equal(others.length, 1, "un solo respaldo nuevo con sufijo");
     assert.ok(others[0].startsWith(`${expectedName}.`), `sufijo con timestamp: ${others[0]}`);
     assert.equal(fs.statSync(path.join(backupDir, others[0])).size, oldSize, "el respaldo nuevo es el viejo");
+  });
+});
+
+describe("Deezer rescate: variante de nombre Deemix (versión entre paréntesis)", () => {
+  const metaLasManos10 = { artist: "Carlos Pérez", title: "Las Manos Quietas - 85 Versión", duration: 10 };
+  const candidateLasManos = { id: 3680789682, title: "Las Manos Quietas (85 Versión)" };
+  const parenName = "Carlos Pérez - Las Manos Quietas (85 Versión).mp3";
+  const spoName = "Carlos Pérez - Las Manos Quietas - 85 Versión.mp3";
+
+  it("(d) expectedDeezerFileNames: Animals una sola variante; Las Manos dos (spo + Deemix), sin duplicados", () => {
+    assert.deepEqual(
+      expectedDeezerFileNames({ artist: "Martin Garrix", title: "Animals" }, { id: 1, title: "Animals" }),
+      ["Martin Garrix - Animals.mp3"],
+      "sin versión, el comportamiento es idéntico al de 0044752",
+    );
+    assert.deepEqual(
+      expectedDeezerFileNames(metaLasManos10, candidateLasManos),
+      [spoName, parenName],
+      "estilo spo primero, estilo Deemix después",
+    );
+    assert.deepEqual(
+      expectedDeezerFileNames(metaLasManos10, { id: 3680789682 }),
+      [spoName, parenName],
+      "sin candidate.title, la forma base + (versión) se deriva del título spo",
+    );
+    assert.deepEqual(
+      expectedDeezerFileNames({ artist: "Martin Garrix", title: "Animals" }, { id: 1 }),
+      ["Martin Garrix - Animals.mp3"],
+    );
+  });
+
+  it("(a) Archivo existente con nombre entre paréntesis + descarga exitosa → se reclama el nuevo y el viejo queda en .spo-respaldo", async () => {
+    const staging = tmpDir("spo-dz-staging-");
+    const logger = mkLogger();
+    const oldPath = path.join(staging, parenName);
+    makeMp3(oldPath, { durationSec: 5 });
+    const oldSize = fs.statSync(oldPath).size;
+    fs.utimesSync(oldPath, new Date(Date.now() - 3600_000), new Date(Date.now() - 3600_000));
+    const dl = new DeezerRescueDownloader({
+      config: stubConfig({ "deezer_rescue.music_dir": staging }),
+      logger,
+      fetchJson: fetchJsonFor({}),
+    });
+    installProcessStub({
+      execBehavior: () => {
+        makeMp3(path.join(staging, parenName), { durationSec: 10 });
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    const out = await dl.downloadCandidate(candidateLasManos, staging, metaLasManos10);
+    assert.equal(out.duration, 10, "se reclamó el archivo nuevo, no el viejo de 5 s");
+    assert.equal(out.file, path.join(staging, parenName));
+    const backup = path.join(staging, ".spo-respaldo", parenName);
+    assert.ok(fs.existsSync(backup), "el viejo queda en .spo-respaldo/");
+    assert.equal(fs.statSync(backup).size, oldSize, "el respaldo conserva el contenido viejo");
+    assert.ok(
+      logger.lines.some((l) => l.includes(".spo-respaldo") && l.includes(parenName)),
+      "la ruta del respaldo queda registrada en el log",
+    );
+  });
+
+  it("(a2) Sin candidate.title (llamada con { id } pelado): la variante entre paréntesis se deriva del título spo y el rescate funciona igual", async () => {
+    const staging = tmpDir("spo-dz-staging-");
+    const oldPath = path.join(staging, parenName);
+    makeMp3(oldPath, { durationSec: 5 });
+    const oldSize = fs.statSync(oldPath).size;
+    fs.utimesSync(oldPath, new Date(Date.now() - 3600_000), new Date(Date.now() - 3600_000));
+    const dl = new DeezerRescueDownloader({
+      config: stubConfig({ "deezer_rescue.music_dir": staging }),
+      logger: silentLogger,
+      fetchJson: fetchJsonFor({}),
+    });
+    installProcessStub({
+      execBehavior: () => {
+        makeMp3(path.join(staging, parenName), { durationSec: 10 });
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    const out = await dl.downloadCandidate({ id: 3680789682 }, staging, metaLasManos10);
+    assert.equal(out.duration, 10);
+    assert.equal(out.file, path.join(staging, parenName));
+    const backup = path.join(staging, ".spo-respaldo", parenName);
+    assert.ok(fs.existsSync(backup), "el viejo queda en .spo-respaldo/");
+    assert.equal(fs.statSync(backup).size, oldSize);
+  });
+
+  it("(a3) Existen ambas variantes: se apartan las dos y el rescate reclama la nueva entre paréntesis", async () => {
+    const staging = tmpDir("spo-dz-staging-");
+    const oldParen = path.join(staging, parenName);
+    const oldSpo = path.join(staging, spoName);
+    makeMp3(oldParen, { durationSec: 5 });
+    makeMp3(oldSpo, { durationSec: 5 });
+    const oldParenSize = fs.statSync(oldParen).size;
+    const oldSpoSize = fs.statSync(oldSpo).size;
+    for (const p of [oldParen, oldSpo]) {
+      fs.utimesSync(p, new Date(Date.now() - 3600_000), new Date(Date.now() - 3600_000));
+    }
+    const dl = new DeezerRescueDownloader({
+      config: stubConfig({ "deezer_rescue.music_dir": staging }),
+      logger: silentLogger,
+      fetchJson: fetchJsonFor({}),
+    });
+    installProcessStub({
+      execBehavior: () => {
+        makeMp3(path.join(staging, parenName), { durationSec: 10 });
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    const out = await dl.downloadCandidate(candidateLasManos, staging, metaLasManos10);
+    assert.equal(out.duration, 10);
+    assert.equal(out.file, path.join(staging, parenName));
+    const backupDir = path.join(staging, ".spo-respaldo");
+    assert.equal(fs.statSync(path.join(backupDir, parenName)).size, oldParenSize, "respaldo del nombre entre paréntesis");
+    assert.equal(fs.statSync(path.join(backupDir, spoName)).size, oldSpoSize, "respaldo del nombre estilo spo");
+  });
+
+  it("(b) Archivo existente con nombre entre paréntesis + exec fallido → el viejo queda restaurado en su lugar", async () => {
+    const staging = tmpDir("spo-dz-staging-");
+    const oldPath = path.join(staging, parenName);
+    makeMp3(oldPath, { durationSec: 5 });
+    const oldSize = fs.statSync(oldPath).size;
+    fs.utimesSync(oldPath, new Date(Date.now() - 3600_000), new Date(Date.now() - 3600_000));
+    const dl = new DeezerRescueDownloader({
+      config: stubConfig({ "deezer_rescue.music_dir": staging }),
+      logger: silentLogger,
+      fetchJson: fetchJsonFor({}),
+    });
+    installProcessStub({
+      execBehavior: () => {
+        const err = new AppError("deemix: boom", "PROCESS_EXIT_ERROR");
+        err.stdout = "";
+        err.stderr = "deemix: boom";
+        err.exitCode = 1;
+        throw err;
+      },
+    });
+    await assert.rejects(
+      () => dl.downloadCandidate(candidateLasManos, staging, metaLasManos10),
+      (err) => err.code === "DEEZER_DOWNLOAD_FAILED",
+    );
+    assert.ok(fs.existsSync(oldPath), "el viejo vuelve a su nombre original");
+    assert.equal(fs.statSync(oldPath).size, oldSize, "el contenido restaurado es el viejo");
+    const backupDir = path.join(staging, ".spo-respaldo");
+    assert.deepEqual(fs.existsSync(backupDir) ? fs.readdirSync(backupDir) : [], [], "no queda respaldo colgado");
+  });
+
+  it("(c) Sin archivo existente → el nuevo entre paréntesis se reclama y no se crea .spo-respaldo", async () => {
+    const staging = tmpDir("spo-dz-staging-");
+    const dl = new DeezerRescueDownloader({
+      config: stubConfig({ "deezer_rescue.music_dir": staging }),
+      logger: silentLogger,
+      fetchJson: fetchJsonFor({}),
+    });
+    installProcessStub({
+      execBehavior: () => {
+        makeMp3(path.join(staging, parenName), { durationSec: 10 });
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    const out = await dl.downloadCandidate(candidateLasManos, staging, metaLasManos10);
+    assert.equal(out.duration, 10);
+    assert.equal(out.file, path.join(staging, parenName));
+    assert.equal(fs.existsSync(path.join(staging, ".spo-respaldo")), false, "sin existente no hay respaldo");
   });
 });
 

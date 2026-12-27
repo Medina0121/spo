@@ -83,7 +83,41 @@ const AUTH_RE = /\barl\b|login|session|unauthori|401|403/i;
 // la descarga falla. El respaldo NUNCA se borra sin avisar: si la
 // descarga tiene éxito se queda en su lugar y su ruta queda en el
 // log. El staging es de Deemix y spo no lo limpia (DESIGN §2.8).
+// Con versión en el título hay DOS nombres posibles (§3.4c, ver
+// expectedDeezerFileNames): se apartan los dos si existen.
 const BACKUP_DIR_NAME = ".spo-respaldo";
+
+// [#VARIANTE-DEEMIX] Nombres de archivo que puede dejar Deemix para
+// una pista (§3.4c). Deemix nombra con el título tal como lo reporta
+// la API de Deezer — título base + title_version entre paréntesis —
+// mientras spo calcula el nombre con el título de Spotify, donde la
+// versión viene con " - " (verificado en el Debian 2026-12-27:
+// spo "Las Manos Quietas - 85 Versión" vs Deemix "Las Manos
+// Quietas (85 Versión)"). Sin la variante, el move-aside no se
+// dispara para esas pistas y Deemix salta la descarga. Devuelve
+// (a) estilo spo primero y (b) estilo Deemix después, sin
+// duplicados. Sin versión, una sola variante: el comportamiento
+// para pistas sin versión es idéntico al anterior.
+export const expectedDeezerFileNames = (meta, candidate) => {
+  const artist = sanitizeFileName(meta?.artist || "Unknown Artist");
+  const spoTitle = sanitizeFileName(meta?.title || "Unknown Title");
+  const names = [`${artist} - ${spoTitle}.mp3`];
+  const add = (title) => {
+    if (!title) return;
+    const name = `${artist} - ${sanitizeFileName(title)}.mp3`;
+    if (!names.includes(name)) names.push(name);
+  };
+  // (b1) Título tal como lo reporta Deezer (title + title_version,
+  // ya compuesto en candidate.title): es el nombre exacto que usa
+  // Deemix para el archivo.
+  add(candidate?.title);
+  // (b2) Título spo con versión " - X": base + " (X)". Cubre el
+  // caso sin candidate.title (llamadas con { id } pelado) y
+  // cualquier otra vía que no pase por searchCandidates.
+  const dash = spoTitle.match(/^(.*?) - (.+)$/);
+  if (dash && dash[1].trim()) add(`${dash[1].trim()} (${dash[2].trim()})`);
+  return names;
+};
 
 const expandHome = (p) => {
   if (!p) return p;
@@ -490,28 +524,32 @@ export default class DeezerRescueDownloader {
     return out;
   }
 
-  // Localiza el archivo que dejó Deemix (§3.4): 1) nombre esperado,
-  // 2) .mp3 más nuevo con mtime posterior al inicio. Un archivo con
-  // mtime anterior al inicio nunca se reclama (es de otra corrida).
-  #locateFile(stagingDir, before, startMs, expectedName) {
-    const expectedPath = path.join(stagingDir, expectedName);
-    try {
-      if (fs.existsSync(expectedPath)) {
-        const mtime = fs.statSync(expectedPath).mtimeMs;
-        // Nuevo si su mtime es posterior al inicio, o si ni siquiera
-        // estaba en la instantánea previa (creado durante la descarga).
-        if (mtime > startMs || !before.has(expectedName)) return expectedPath;
-        // Si existe pero es viejo y ya estaba: no es nuestro; cae al fallback.
+  // Localiza el archivo que dejó Deemix (§3.4): 1) cualquiera de
+  // los nombres esperados (estilo spo o estilo Deemix, §3.4c), en
+  // orden, 2) .mp3 más nuevo con mtime posterior al inicio. Un
+  // archivo con mtime anterior al inicio nunca se reclama (es de
+  // otra corrida).
+  #locateFile(stagingDir, before, startMs, expectedNames) {
+    for (const expectedName of expectedNames) {
+      const expectedPath = path.join(stagingDir, expectedName);
+      try {
+        if (fs.existsSync(expectedPath)) {
+          const mtime = fs.statSync(expectedPath).mtimeMs;
+          // Nuevo si su mtime es posterior al inicio, o si ni siquiera
+          // estaba en la instantánea previa (creado durante la descarga).
+          if (mtime > startMs || !before.has(expectedName)) return expectedPath;
+          // Si existe pero es viejo y ya estaba: no es nuestro; cae al fallback.
+        }
+      } catch {
+        /* ignorar */
       }
-    } catch {
-      /* ignorar */
     }
     let best = null;
     let bestTime = startMs;
     try {
       for (const name of fs.readdirSync(stagingDir)) {
         if (!/\.mp3$/i.test(name)) continue;
-        if (name === expectedName) continue;
+        if (expectedNames.includes(name)) continue;
         try {
           const mtime = fs.statSync(path.join(stagingDir, name)).mtimeMs;
           if (mtime > bestTime) {
@@ -545,46 +583,60 @@ export default class DeezerRescueDownloader {
     return candidate;
   }
 
-  // [#SALTO-DEEMIX] Aparta el archivo existente con el nombre
-  // esperado ANTES de invocar a Deemix. Mismo filesystem (rename
-  // atómico). Devuelve la ruta del respaldo o null si no había
-  // archivo. Si el move falla, se falla fuerte: seguir adelante
-  // reproduciría el salto de Deemix.
-  #moveAsideExisting(stagingDir, expectedName) {
-    const expectedPath = path.join(stagingDir, expectedName);
-    if (!fs.existsSync(expectedPath)) return null;
-    const dir = path.join(stagingDir, BACKUP_DIR_NAME);
-    fs.mkdirSync(dir, { recursive: true });
-    const backupPath = this.#backupPathFor(stagingDir, expectedName);
-    try {
-      fs.renameSync(expectedPath, backupPath);
-    } catch (err) {
-      throw new AppError(
-        `Deezer: no se pudo apartar el archivo existente ${expectedName} (${err?.message ?? err}).`,
-        "DEEZER_DOWNLOAD_FAILED",
-      );
+  // [#SALTO-DEEMIX] Aparta CADA variante existente con los nombres
+  // esperados (§3.4c) ANTES de invocar a Deemix. Mismo filesystem
+  // (rename atómico). Devuelve la lista de { backupPath,
+  // expectedPath } o [] si no había archivo. Si un move falla, se
+  // restauran best-effort los ya apartados y se falla fuerte: seguir
+  // adelante reproduciría el salto de Deemix.
+  #moveAsideExisting(stagingDir, expectedNames) {
+    const backups = [];
+    for (const expectedName of expectedNames) {
+      const expectedPath = path.join(stagingDir, expectedName);
+      if (!fs.existsSync(expectedPath)) continue;
+      const dir = path.join(stagingDir, BACKUP_DIR_NAME);
+      fs.mkdirSync(dir, { recursive: true });
+      const backupPath = this.#backupPathFor(stagingDir, expectedName);
+      try {
+        fs.renameSync(expectedPath, backupPath);
+      } catch (err) {
+        for (const done of backups.reverse()) {
+          try {
+            fs.renameSync(done.backupPath, done.expectedPath);
+          } catch {
+            /* best-effort: el respaldo queda en su lugar */
+          }
+        }
+        throw new AppError(
+          `Deezer: no se pudo apartar el archivo existente ${expectedName} (${err?.message ?? err}).`,
+          "DEEZER_DOWNLOAD_FAILED",
+        );
+      }
+      this.#logger.info(`  ↩ Deezer: el archivo existente se aparta a ${backupPath} (Deemix lo saltaría)`);
+      backups.push({ backupPath, expectedPath });
     }
-    this.#logger.info(`  ↩ Deezer: el archivo existente se aparta a ${backupPath} (Deemix lo saltaría)`);
-    return backupPath;
+    return backups;
   }
 
-  // [#SALTO-DEEMIX] Restaura el respaldo tras una descarga fallida.
-  // Si la corrida dejó un archivo nuevo en el nombre esperado (p.
-  // ej. audio inválido), se elimina antes de restaurar; cualquier
-  // otro archivo del staging no se toca. Best-effort: nunca enmascara
-  // el error original de la descarga.
-  #restoreBackup(backupPath, expectedPath, locatedFile) {
-    if (!backupPath) return;
-    try {
-      if (locatedFile && locatedFile === expectedPath && fs.existsSync(expectedPath)) {
-        fs.rmSync(expectedPath, { force: true });
+  // [#SALTO-DEEMIX] Restaura los respaldos tras una descarga
+  // fallida. Si la corrida dejó un archivo nuevo en un nombre
+  // esperado (p. ej. audio inválido), se elimina antes de restaurar;
+  // cualquier otro archivo del staging no se toca. Best-effort:
+  // nunca enmascara el error original de la descarga.
+  #restoreBackup(backups, locatedFile) {
+    if (!backups?.length) return;
+    for (const { backupPath, expectedPath } of backups) {
+      try {
+        if (locatedFile && locatedFile === expectedPath && fs.existsSync(expectedPath)) {
+          fs.rmSync(expectedPath, { force: true });
+        }
+        if (fs.existsSync(backupPath)) {
+          fs.renameSync(backupPath, expectedPath);
+          this.#logger.info(`  ↩ Deezer: descarga fallida, se restauró el respaldo a ${expectedPath}`);
+        }
+      } catch (err) {
+        this.#logger.warn(`  ⚠️ Deezer: no se pudo restaurar el respaldo ${backupPath} (${err?.message ?? err})`);
       }
-      if (fs.existsSync(backupPath)) {
-        fs.renameSync(backupPath, expectedPath);
-        this.#logger.info(`  ↩ Deezer: descarga fallida, se restauró el respaldo a ${expectedPath}`);
-      }
-    } catch (err) {
-      this.#logger.warn(`  ⚠️ Deezer: no se pudo restaurar el respaldo ${backupPath} (${err?.message ?? err})`);
     }
   }
 
@@ -610,14 +662,11 @@ export default class DeezerRescueDownloader {
     await this.#preflight();
     const url = `https://www.deezer.com/track/${candidate.id}`;
     const timeoutMs = Number(this.#config.get("deezer_rescue.timeout_ms", 300000)) || 300000;
-    const safeArtist = sanitizeFileName(meta.artist || "Unknown Artist");
-    const safeTitle = sanitizeFileName(meta.title || "Unknown Title");
-    const expectedName = `${safeArtist} - ${safeTitle}.mp3`;
-    const expectedPath = path.join(stagingDir, expectedName);
-    // [#SALTO-DEEMIX] Apartar el existente ANTES de la instantánea
-    // y del exec: si Deemix lo ve, salta la descarga y el módulo
+    const expectedNames = expectedDeezerFileNames(meta, candidate);
+    // [#SALTO-DEEMIX] Apartar los existentes ANTES de la instantánea
+    // y del exec: si Deemix los ve, salta la descarga y el módulo
     // falla sin archivo nuevo. Sin archivo existente, no-op.
-    const backupPath = this.#moveAsideExisting(stagingDir, expectedName);
+    const backups = this.#moveAsideExisting(stagingDir, expectedNames);
     const before = this.#snapshotMp3(stagingDir);
     const startMs = Date.now();
     const args = ["exec", this.container(), "deemix", url];
@@ -633,7 +682,7 @@ export default class DeezerRescueDownloader {
         throw this.#classifyDownloadError(err);
       }
       this.#downloadsThisRun += 1;
-      const file = this.#locateFile(stagingDir, before, startMs, expectedName);
+      const file = this.#locateFile(stagingDir, before, startMs, expectedNames);
       if (!file) {
         throw new AppError(
           "Deemix: terminó sin dejar archivo en el staging.",
@@ -666,7 +715,7 @@ export default class DeezerRescueDownloader {
         candidate,
       };
     } catch (err) {
-      this.#restoreBackup(backupPath, expectedPath, locatedFile);
+      this.#restoreBackup(backups, locatedFile);
       throw err;
     }
   }
