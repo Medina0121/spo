@@ -92,6 +92,11 @@ function normalizeTrack(track) {
     diff: str(track.diff),
     localState: str(track.localState),
     lyricsState: str(track.lyricsState),
+    // [#ORQUESTADOR-PARALELO] Reintentable en la siguiente ventana
+    // de YouTube (null = sin dato; el cliente lo usa para mostrar
+    // que la pista espera, no que falló).
+    youtubeRetryable:
+      typeof track.youtubeRetryable === "boolean" ? track.youtubeRetryable : null,
     // Archivos entregables de la pista (rutas relativas al job):
     // { audio, lyrics, plainLyrics } con null en lo que no aplica.
     files: track.files && typeof track.files === "object"
@@ -136,7 +141,7 @@ function mergeTrack(prev, next) {
   if (["ok", "present"].includes(merged.status)) {
     merged.reason = null;
     merged.reasonCode = null;
-    merged.retryAfterSec = null; merged.nextAttemptAt=null; merged.egressId=null;
+    merged.retryAfterSec = null; merged.nextAttemptAt=null; merged.egressId=null; merged.youtubeRetryable=null;
   }
   if (next.lyrics === false && prev.lyrics === true) merged.lyrics = true;
   if (merged.coverUrl == null && prev.coverUrl != null) {
@@ -146,9 +151,9 @@ function mergeTrack(prev, next) {
   // fase que re-emite) no pisa una pista ya resuelta ok/failed.
   // API v2: un evento parcial del motor (sin songId/plan) no borra
   // la identidad ni el plan ya conocidos de la pista.
-  for (const key of ["songId", "album", "durationSec", "action", "diff", "localState", "lyricsState", "files", "lyricsFile", "plainLyricsFile", "quality", "reasonCode", "retryAfterSec", "nextAttemptAt", "egressId"]) {
+  for (const key of ["songId", "album", "durationSec", "action", "diff", "localState", "lyricsState", "files", "lyricsFile", "plainLyricsFile", "quality", "reasonCode", "retryAfterSec", "nextAttemptAt", "egressId", "youtubeRetryable"]) {
     if (
-      ["reasonCode", "retryAfterSec", "nextAttemptAt", "egressId"].includes(key) &&
+      ["reasonCode", "retryAfterSec", "nextAttemptAt", "egressId", "youtubeRetryable"].includes(key) &&
       ["ok", "present"].includes(merged.status)
     ) {
       continue;

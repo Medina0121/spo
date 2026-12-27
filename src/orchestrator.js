@@ -15,11 +15,20 @@ import SpotifyUrl from "./spotify/SpotifyUrl.js";
 import SpotifyMetadata from "./spotify/SpotifyMetadata.js";
 import SpotifyDownloader from "./spotify/SpotifyDownloader.js";
 import DeezerDownloader from "./deezer/DeezerDownloader.js";
+import DeezerRescueDownloader, {
+  appendDeezerRescueRecord,
+} from "./deezer/DeezerRescueDownloader.js";
+import SoundcloudDownloader, {
+  appendSoundcloudRescueRecord,
+  soundcloudAuthority,
+  normalizeSoundcloudTitle,
+} from "./soundcloud/SoundcloudDownloader.js";
 import YtDlpFallback, {
   trackMatchesFile,
   splitArtistTitle,
   scoreCandidate,
   candidateRejectionReason,
+  compareRankedCandidates,
 } from "./spotify/YtDlpFallback.js";
 import LyricsFetcher, {
   validateLrc,
@@ -74,6 +83,22 @@ import {
   copyReusable,
   destinationHasTrack,
 } from "./library/localReuse.js";
+// [#ORQUESTADOR-PARALELO] Regla de decisión pura por pista (§2.4) y
+// ledger de fiabilidad + primaryFailures por pista (§2.6). El
+// orquestador es el único que importa estos dos módulos.
+import { decide, youtubeRetryableFromVerdict } from "./orchestrator/decision.js";
+import {
+  loadLedger,
+  saveLedger,
+  pruneLedger,
+  reliability,
+  recordAttempt,
+  primaryFailures,
+  bumpPrimaryFailures,
+  resetPrimaryFailures,
+  recordTrackAttempt,
+  resolveLedgerPath,
+} from "./orchestrator/ledger.js";
 
 // [#FASE5-C5] Sin config global mutable: antes `let config =
 // getConfig()` a nivel de módulo y run() lo reasignaba con el override,
@@ -96,12 +121,21 @@ export const PHASES = Object.freeze({
   PRELIM_SUMMARY: { id: 2, name: "prelim-summary", label: "Resumen preliminar" },
   URL_FALLBACK: { id: 3, name: "url-fallback", label: "Fallback por URL" },
   SEARCH_FALLBACK: { id: 4, name: "search-fallback", label: "Fallback por búsqueda" },
-  DEEZER_UPGRADE: { id: 5, name: "deezer", label: "Upgrade de calidad con Deezer" },
-  LYRICS: { id: 6, name: "lyrics", label: "Letras" },
-  METADATA_SYNC: { id: 7, name: "metadata-sync", label: "Sync de metadatos" },
-  CLEANUP: { id: 8, name: "cleanup", label: "Limpieza" },
-  RECALC: { id: 9, name: "recalc", label: "Recálculo final" },
-  REPORT: { id: 10, name: "report", label: "Resumen y reporte" },
+  // [#ORQUESTADOR-PARALELO] Evaluación en paralelo por pista
+  // (YouTube + Deezer primarios, SoundCloud 2º nivel). Reemplaza
+  // SEARCH_FALLBACK + SOUNDCLOUD_RESCUE cuando
+  // orchestrator.enabled. Los ids de las fases siguientes se
+  // recorren +1 (solo numeración interna; el SSE emite `name`).
+  PARALLEL_ORCHESTRATOR: { id: 5, name: "parallel-orchestrator", label: "Orquestador paralelo" },
+  // [#RESCATE-SOUNDCLOUD] Fase nueva tras el fallback de YouTube,
+  // solo para pistas pendientes. Secuencial (concurrencia 1).
+  SOUNDCLOUD_RESCUE: { id: 6, name: "soundcloud-rescue", label: "Rescate con SoundCloud" },
+  DEEZER_UPGRADE: { id: 7, name: "deezer", label: "Upgrade de calidad con Deezer" },
+  LYRICS: { id: 8, name: "lyrics", label: "Letras" },
+  METADATA_SYNC: { id: 9, name: "metadata-sync", label: "Sync de metadatos" },
+  CLEANUP: { id: 10, name: "cleanup", label: "Limpieza" },
+  RECALC: { id: 11, name: "recalc", label: "Recálculo final" },
+  REPORT: { id: 12, name: "report", label: "Resumen y reporte" },
 });
 
 // [#FASE5-A8] Una sola forma de correr trabajo en cola: antes cada fase
@@ -941,7 +975,7 @@ async function urlFallbackPhase(
 // ─────────────────────────────────────────────
 async function searchFallbackPhase(
   missingTracks,
-  { fallback, destination, lyricsFetcher, lyricsMissingCache, recoveredFiles, lyricsMap, coverMap, plainLyricsMap, lyricsMissingReasons = null, onProgress, signal, trackTimeoutMs = SEARCH_FALLBACK_TIMEOUT_MS },
+  { fallback, destination, lyricsFetcher, lyricsMissingCache, recoveredFiles, lyricsMap, sourceByFile = null, coverMap, plainLyricsMap, lyricsMissingReasons = null, onProgress, signal, trackTimeoutMs = SEARCH_FALLBACK_TIMEOUT_MS },
 ) {
   const emit = createProgressEmitter(onProgress);
   let recoveredBySearch = 0;
@@ -960,6 +994,7 @@ async function searchFallbackPhase(
     return {
       recoveredBySearch,
       stillNotFoundTracks,
+      stillNotFoundTrackObjects: [],
       notFoundReasons,
       notFoundReasonCodes,
     };
@@ -1105,6 +1140,14 @@ async function searchFallbackPhase(
           lyricsOk = true;
         }
       }
+      // [#ORQUESTADOR-PARALELO] Fuente de esta pista para el
+      // reporte de calidad (archivo relativo → {source, score}).
+      if (r.value.file) {
+        sourceByFile?.set(path.relative(destination, r.value.file), {
+          source: sourceFromAuthority(r.value.authority),
+          score: r.value.score ?? null,
+        });
+      }
       const st = r.value.track ?? null;
       emit(trackEvent({
         title: st?.name ?? title ?? r.value.fullName,
@@ -1166,8 +1209,1077 @@ async function searchFallbackPhase(
   return {
     recoveredBySearch,
     stillNotFoundTracks,
+    // [#RESCATE-SOUNDCLOUD] Los objetos pista (no solo los nombres):
+    // la fase de rescate necesita artist/title/duration/cover para
+    // buscar y descargar. Aditivo: nadie más lo consume todavía.
+    stillNotFoundTrackObjects: missingTracks.filter((t) =>
+      stillNotFoundTracks.includes(trackDisplayName(t)),
+    ),
     notFoundReasons,
     notFoundReasonCodes,
+  };
+}
+
+// ─────────────────────────────────────────────
+// [PHASES.PARALLEL_ORCHESTRATOR] Orquestador paralelo
+// ─────────────────────────────────────────────
+// Por pista, dentro de su slot de la cola: evalúa YouTube y Deezer
+// EN PARALELO (sin descargar, sin gastar ARL ni presupuesto de
+// egress irreversible), decide con decide() (§2.4), descarga solo
+// al ganador (serializado, en su temporal propio) y, si el ganador
+// falla, al subcampeón una sola vez. Si los primarios no resuelven
+// la pista y cumple el umbral (§2.5), SoundCloud entra como 2º
+// nivel EN LA MISMA corrida. Una pista solo se marca fallida cuando
+// todas las vías intentadas fallaron; el bot-check de YouTube es un
+// resultado tipado por pista, no un fallo de la pista (R1, R4).
+//
+// Mitigaciones de interferencia con YouTube (auditoría §4 del plan
+// Deezer, R1–R12 del diseño):
+// - R1: circuito por fuente — el bot-check limita el egress de
+//   YouTube (#openBotCheck, como hoy) pero el subcampeón Deezer se
+//   intenta en la misma corrida; la pista no hereda el fallo.
+// - R2: la evaluación nunca descarga ni invalida el caché; solo la
+//   descarga fallida invalida el caché de la pista, una vez.
+// - R3: descargas serializadas, temporal propio por fuente, un solo
+//   commit atómico (el módulo). Sin commit, destino intacto.
+// - R4: YOUTUBE_EGRESS_LIMITED con nextAttemptAt manda sobre
+//   cualquier motivo de rescate (nunca se sustituye su espera).
+// - R6: la ARL solo la gasta el ganador (split búsqueda/descarga).
+// - R8: techos de evaluación por fuente (YouTube 60 s, Deezer 30 s).
+// - R12: el detalle por pista gana source/score (quality-report).
+// Exportada para tests (test/orchestrator-parallel.test.js), como
+// soundcloudRescuePhase.
+
+// Techos de evaluación por fuente (DESIGN §2.2). Sobrepasable en
+// tests con la opción evalCeilings {youtube, deezer} (costura de
+// test, no config de usuario).
+const EVAL_CEILING_MS = Object.freeze({ youtube: 60_000, deezer: 30_000 });
+
+// Corre fn(signal) con techo: si la fuente no resuelve a tiempo,
+// aborta su señal y devuelve {timeout: true} sin esperar a que el
+// trabajo abandonado termine (la otra fuente sigue ganando). Si el
+// signal padre se aborta, rechaza (la cancelación manda).
+const evaluateWithCeiling = (fn, ms, parentSignal) =>
+  new Promise((resolve, reject) => {
+    const controller = new AbortController();
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        controller.abort();
+      } catch {
+        /* ignorar */
+      }
+      resolve({ timeout: true, value: null });
+    }, ms);
+    if (timer.unref) timer.unref();
+    const onParentAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        controller.abort();
+      } catch {
+        /* ignorar */
+      }
+      reject(new AppError("Run cancelado antes de terminar la evaluación", "PROCESS_ABORTED"));
+    };
+    if (parentSignal) {
+      if (parentSignal.aborted) {
+        onParentAbort();
+        return;
+      }
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    fn(controller.signal).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
+        resolve({ timeout: false, value });
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
+        reject(err);
+      },
+    );
+  });
+
+// Veredicto de infraestructura cuando una evaluación agota su techo.
+const timeoutVerdict = (source) => ({
+  source,
+  outcome: "timeout",
+  best: null,
+  sufficient: false,
+  acceptable: false,
+  durationDiff: null,
+  promisedBitrateKbps: source === "deezer" ? 128 : null,
+  score: null,
+  authority: null,
+  nextAttemptAt: null,
+  egressId: null,
+  reasonCode: "EVAL_TIMEOUT",
+  rejection: "techo de evaluación agotado",
+});
+
+// ¿Un fallo de descarga cuenta como fracaso de la fuente en el
+// ledger (§2.6)? NO cuentan: bot-check (muro de IP, no culpa de la
+// fuente), rate-limit, abort/cancelación, timeout, ni la infra de
+// Deemix (contenedor caído, ARL caducada, descarga colgada). SÍ
+// cuentan los fallos de contenido: audio inválido, descarga
+// fallida, DRM por candidato. La fiabilidad solo desempata, así que
+// un falso positivo aquí solo inclina un empate, nunca decide solo.
+const INFRA_FAILURE_CODES = new Set([
+  "YOUTUBE_EGRESS_LIMITED",
+  "YOUTUBE_BOT_CHECK",
+  "PROCESS_TIMEOUT",
+  "TRACK_SEARCH_TIMEOUT",
+  "PROCESS_ABORTED",
+  "DEEMIX_DOWN",
+  "DEEZER_AUTH",
+  "DEEZER_TIMEOUT",
+  "DEEZER_RATE_LIMITED",
+  "SOUNDCLOUD_RATE_LIMITED",
+  "EVAL_TIMEOUT",
+]);
+const isCountableDownloadFailure = (code) => {
+  if (!code) return false;
+  if (INFRA_FAILURE_CODES.has(String(code))) return false;
+  if (/RATE_LIMITED/i.test(String(code))) return false;
+  return true;
+};
+
+// Aceptables de SoundCloud para el 2º nivel: mismas reglas que el
+// #selectBest privado del módulo (título normalizado + autoridad
+// SoundCloud + scoring compartido + orden compareRankedCandidates).
+// Se replica aquí porque el módulo no expone la lista ordenada y el
+// 2º nivel necesita probar el siguiente aceptable cuando uno da DRM.
+const soundcloudAcceptables = (candidates, meta) => {
+  const scored = (candidates ?? []).map((c) => {
+    const normalized = { ...c, title: normalizeSoundcloudTitle(c.title) };
+    return {
+      candidate: normalized,
+      score: scoreCandidate(normalized, meta, soundcloudAuthority),
+    };
+  });
+  return scored
+    .filter(
+      ({ candidate, score }) =>
+        candidateRejectionReason(candidate, meta, score, soundcloudAuthority) === null,
+    )
+    .sort((a, b) => compareRankedCandidates(a, b, meta, soundcloudAuthority));
+};
+
+// Motivo tipado final de una pista pendiente (§2.7). El código es
+// el del último fallo terminal; sin terminal único, ALL_SOURCES_FAILED.
+const FINAL_REASON_CODES = new Set([
+  "YOUTUBE_EGRESS_LIMITED",
+  "YOUTUBE_NO_MATCH",
+  "DEEZER_NO_MATCH",
+  "DEEZER_NOT_READABLE",
+  "DEEZER_AUTH",
+  "DEEMIX_DOWN",
+  "DEEZER_RATE_LIMITED",
+  "SOUNDCLOUD_DRM",
+  "SOUNDCLOUD_NO_MATCH",
+  "SOUNDCLOUD_RATE_LIMITED",
+]);
+const reasonCodeForFailures = (failures) => {
+  const codes = (failures ?? []).map((f) => f?.code).filter(Boolean);
+  for (let i = codes.length - 1; i >= 0; i--) {
+    if (FINAL_REASON_CODES.has(codes[i])) return codes[i];
+    if (codes[i] === "YTDLP_NO_MATCH") return "YOUTUBE_NO_MATCH";
+  }
+  return "ALL_SOURCES_FAILED";
+};
+const reasonTextForCode = (reasonCode, lastError) => {
+  if (lastError) return String(lastError).split("\n")[0];
+  switch (reasonCode) {
+    case "YOUTUBE_NO_MATCH":
+      return "YouTube: sin candidato aceptable";
+    case "DEEZER_NO_MATCH":
+      return "Deezer: sin coincidencia aceptable";
+    case "DEEZER_NOT_READABLE":
+      return "Deezer: la pista existe pero no está disponible para descargar";
+    case "DEEZER_AUTH":
+      return "La sesión de Deezer caducó: vuelve a pegar la ARL en Deemix";
+    case "DEEMIX_DOWN":
+      return "Deemix no corre en el servidor";
+    case "DEEZER_RATE_LIMITED":
+      return "Deezer: rate-limit en la búsqueda";
+    case "SOUNDCLOUD_DRM":
+      return "SoundCloud: todos los aceptables tienen DRM";
+    case "SOUNDCLOUD_NO_MATCH":
+      return "SoundCloud: sin coincidencia aceptable";
+    case "SOUNDCLOUD_RATE_LIMITED":
+      return "SoundCloud: rate-limit";
+    default:
+      return "sin match aceptable";
+  }
+};
+
+// [#ORQUESTADOR-PARALELO] Bloque de éxito compartido (§2.7): rename
+// al canónico → portada → letra (.lrc + embed, maps) →
+// recoveredFiles.add → registro durable por fuente → trackEvent ok.
+// El rename al canónico y el retag ya los hizo el commit del módulo
+// (YouTube/Deezer/SoundCloud); aquí solo se asegura el nombre
+// canónico con renameFileTo (no-op si ya lo es), como hacen las
+// fases viejas. Un solo sitio; las fases viejas lo reutilizarán en
+// un refactor mecánico aparte (R10) sin cambiar su conducta.
+const completeTrack = async (shared, result) => {
+  const { track, file } = result;
+  const name = trackDisplayName(track);
+  const trackFolder = collectionFolder(shared.destination, track.list_name);
+  let finalFile = file;
+  if (finalFile && fs.existsSync(finalFile)) {
+    finalFile = await renameFileTo(finalFile, track, trackFolder);
+    shared.recoveredFiles.add(finalFile);
+  }
+  const { artist, title } = splitArtistTitle(result.fullName);
+  let lyricsOk = false;
+  if (artist && title) {
+    const base = path.basename(
+      finalFile ?? `${artist} - ${title}`,
+      path.extname(finalFile ?? ""),
+    );
+    recordCover(shared.coverMap, finalFile, result.cover);
+    const attachResult = await shared.lyricsFetcher
+      .saveLrc(
+        artist,
+        title,
+        finalFile ? path.dirname(finalFile) : shared.destination,
+        base,
+        { duration: track?.duration, album: track?.album_name ?? null, artists: track?.artists ?? null },
+      )
+      .catch(() => ({ provider: null, path: null }));
+    recordLyricsMissing(
+      shared.lyricsMissingCache,
+      shared.destination,
+      finalFile,
+      attachResult,
+    );
+    if (!attachResult?.provider && finalFile && shared.lyricsMissingReasons) {
+      shared.lyricsMissingReasons.set(
+        path.relative(shared.destination, finalFile),
+        attachResult?.noLyricsReason ?? "unknown",
+      );
+    }
+    if (attachResult?.provider && finalFile) {
+      if (attachResult.plain) {
+        shared.plainLyricsMap.set(path.relative(shared.destination, finalFile), attachResult.provider);
+      } else {
+        shared.lyricsMap.set(path.relative(shared.destination, finalFile), attachResult.provider);
+      }
+      embedLyricsInTags(finalFile, track, attachResult, shared.fallback);
+      lyricsOk = true;
+    }
+  }
+  if (finalFile) {
+    shared.sourceByFile?.set(path.relative(shared.destination, finalFile), {
+      source: result.source,
+      score: result.score ?? null,
+    });
+  }
+  if (result.source === "deezer") {
+    appendDeezerRescueRecord(shared.logDir, {
+      track: name,
+      file: finalFile ? path.basename(finalFile) : null,
+      deezerTrackId: result.candidate?.id ?? null,
+      bitrateKbps: result.bitrateKbps ?? null,
+      duration: result.duration ?? null,
+      score: result.score ?? null,
+    });
+  } else if (result.source === "soundcloud") {
+    appendSoundcloudRescueRecord(shared.logDir, {
+      track: name,
+      file: finalFile ? path.basename(finalFile) : null,
+      bitrateKbps: result.bitrateKbps ?? null,
+      duration: result.duration ?? null,
+      score: result.score ?? null,
+    });
+  }
+  // Ya no está pendiente: su motivo se borra (invariante actual).
+  shared.notFoundReasons?.delete(name);
+  shared.notFoundReasonCodes?.delete(name);
+  shared.emit(trackEvent({
+    title: track.name,
+    artists: artistsOf(track),
+    status: "ok",
+    source: result.source === "youtube" ? sourceFromAuthority(result.authority) : result.source,
+    lyrics: lyricsOk,
+    file: finalFile ? path.basename(finalFile) : null,
+    coverUrl: track.cover_url ?? null,
+    progress: 100,
+  }));
+  return { file: finalFile, lyricsOk };
+};
+
+export async function parallelOrchestratorPhase(
+  missingTracks,
+  { fallback, deezerRescueDownloader, soundcloudDownloader, destination, lyricsFetcher, lyricsMissingCache, recoveredFiles, lyricsMap, sourceByFile = null, coverMap, plainLyricsMap, lyricsMissingReasons = null, notFoundReasons, notFoundReasonCodes, onProgress, signal, logDir, config, ledger = null, trackTimeoutMs = SEARCH_FALLBACK_TIMEOUT_MS, evalCeilings = null },
+) {
+  const emit = createProgressEmitter(onProgress);
+  const pending = missingTracks ?? [];
+  const stats = {
+    enabled: true,
+    decisions: 0,
+    tier2Tracks: 0,
+    deezerRescued: 0,
+    soundcloudRescued: 0,
+    youtubeRetryable: 0,
+  };
+  const done = {
+    recovered: 0,
+    stillNotFoundTracks: pending.map((t) => trackDisplayName(t)),
+    stillNotFoundTrackObjects: [...pending],
+    notFoundReasons,
+    notFoundReasonCodes,
+    orchestratorStats: stats,
+  };
+  if (pending.length === 0) return done;
+
+  const parallelEvaluation = config.get("orchestrator.parallel_evaluation", true) !== false;
+  const tier2Enabled = config.get("orchestrator.tier2_enabled", true) !== false;
+  const tier2MinFailures = Number(config.get("orchestrator.tier2_min_primary_failures", 2)) || 2;
+  const tier2MaxTracks = Number(config.get("orchestrator.tier2_max_tracks_per_run", 50)) || 50;
+  const maxAttemptsPerTrack = Number(config.get("orchestrator.max_download_attempts_per_track", 2)) || 2;
+  const ceilings = {
+    youtube: Number(evalCeilings?.youtube) || EVAL_CEILING_MS.youtube,
+    deezer: Number(evalCeilings?.deezer) || EVAL_CEILING_MS.deezer,
+  };
+  const deezerEnabled = deezerRescueDownloader?.isEnabled?.() ?? config.get("deezer_rescue.enabled", false);
+  const soundcloudEnabled = soundcloudDownloader?.isEnabled?.() ?? config.get("soundcloud.enabled", false);
+  const deezerStaging = deezerEnabled ? deezerRescueDownloader.musicDir() : null;
+  const relOf = (led, source) => (led ? reliability(led, source) : 1.0);
+
+  logger.info(
+    `🧭 Orquestador paralelo: ${pending.length} pista(s) faltante(s) (YouTube + Deezer en paralelo${deezerEnabled ? "" : ", Deezer apagado"}${soundcloudEnabled ? ", SoundCloud 2º nivel" : ", sin 2º nivel"})...`,
+  );
+  emit({ type: "line", text: `🧭 Orquestador paralelo: ${pending.length} pista(s) faltante(s)...`, level: "info" });
+
+  // Presupuesto del 2º nivel: las de mayor primaryFailures primero
+  // (§2.9). La cola procesa en este orden (estable: el de entrada
+  // como desempate).
+  const work = [...pending]
+    .map((track, index) => ({ track, index }))
+    .sort((a, b) => {
+      const fa = ledger ? primaryFailures(ledger, trackKeyOf(a.track)) : 0;
+      const fb = ledger ? primaryFailures(ledger, trackKeyOf(b.track)) : 0;
+      return fb - fa || a.index - b.index;
+    })
+    .map(({ track }) => track);
+
+  const shared = {
+    destination,
+    lyricsFetcher,
+    lyricsMissingCache,
+    recoveredFiles,
+    lyricsMap,
+    sourceByFile,
+    coverMap,
+    plainLyricsMap,
+    lyricsMissingReasons,
+    notFoundReasons,
+    notFoundReasonCodes,
+    logDir,
+    emit,
+    fallback,
+  };
+
+  let tier2Used = 0;
+  let tier2RateLimited = false;
+
+  const makeStagingDir = (tag) => {
+    const dir = path.join(
+      logDir,
+      `.staging-${tag}-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e6)}`,
+    );
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  };
+  const cleanupStaging = (dir) => {
+    if (!dir) return;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* best-effort */
+    }
+  };
+
+  // 2º nivel (§2.5): SoundCloud solo para esta pista, en la misma
+  // corrida. Búsqueda con searchCandidates + selección con las
+  // mismas reglas del módulo; descarga del mejor aceptable (máx. 2
+  // intentos): DRM por candidato salta al siguiente; rate-limit
+  // para el 2º nivel en toda la corrida.
+  const trySoundcloudTier2 = async (track, meta, parentSignal) => {
+    const artists = track.artists?.length
+      ? track.artists.join(", ")
+      : track.artist || "Unknown";
+    const failures = [];
+    let candidates;
+    try {
+      candidates = await soundcloudDownloader.searchCandidates(artists, track.name, meta);
+    } catch (err) {
+      if (err?.code === "SOUNDCLOUD_RATE_LIMITED") {
+        return { ok: false, failures: [{ source: "soundcloud", code: "SOUNDCLOUD_RATE_LIMITED" }], rateLimited: true };
+      }
+      return { ok: false, failures: [{ source: "soundcloud", code: err?.code ?? "SOUNDCLOUD_SEARCH_FAILED" }] };
+    }
+    const acceptable = soundcloudAcceptables(candidates, meta);
+    if (acceptable.length === 0) {
+      return { ok: false, failures: [{ source: "soundcloud", code: "SOUNDCLOUD_NO_MATCH" }] };
+    }
+    const maxAttempts = Number(config.get("soundcloud.max_download_attempts", 2)) || 2;
+    for (const entry of acceptable.slice(0, maxAttempts)) {
+      if (parentSignal?.aborted) {
+        throw new AppError("Run cancelado", "PROCESS_ABORTED");
+      }
+      const staging = makeStagingDir("sc");
+      try {
+        const downloaded = await soundcloudDownloader.downloadCandidate(entry.candidate, staging, meta, { signal: parentSignal });
+        const trackFolder = collectionFolder(destination, track.list_name);
+        if (trackFolder !== destination) ensureDir(trackFolder);
+        const committed = await soundcloudDownloader.commit(downloaded.file, trackFolder, meta);
+        return {
+          ok: true,
+          file: committed.file,
+          source: "soundcloud",
+          authority: downloaded.authority ?? entry.candidate.authority ?? null,
+          cover: null,
+          bitrateKbps: downloaded.bitrateKbps ?? null,
+          duration: downloaded.duration ?? null,
+          score: downloaded.score ?? entry.score ?? null,
+          candidate: entry.candidate,
+          failures,
+        };
+      } catch (err) {
+        const code = err?.code ?? "SOUNDCLOUD_DOWNLOAD_FAILED";
+        failures.push({ source: "soundcloud", code });
+        if (code === "SOUNDCLOUD_RATE_LIMITED") {
+          return { ok: false, failures, rateLimited: true };
+        }
+        if (code === "SOUNDCLOUD_DRM") continue; // por candidato: probar el siguiente
+        return { ok: false, failures };
+      } finally {
+        cleanupStaging(staging);
+      }
+    }
+    return { ok: false, failures };
+  };
+
+  const results = await runInQueue(work, {
+    concurrency: fallback.youtubeConcurrency?.() ?? 1,
+    signal,
+    timeoutMs: trackTimeoutMs,
+    task: async (track, taskSignal) => {
+      const artists = track.artists?.length
+        ? track.artists.join(", ")
+        : track.artist || "Unknown";
+      const fullName = `${artists} - ${track.name}`;
+      const name = trackDisplayName(track);
+      const meta = metaFromTrack(track);
+      const failures = [];
+      const attempted = [];
+      let downloadAttempted = false;
+      let doubleTerminal = false;
+      let youtubeDownloadBotCheck = false;
+      // Ventana del bot-check de descarga: el error la trae y el
+      // motivo final la necesita para reprogramar la pista.
+      let youtubeDownloadNextAttemptAt = null;
+      let youtubeDownloadEgressId = null;
+      let lastError = null;
+
+      emit(trackEvent({
+        title: track.name,
+        artists: artistsOf(track),
+        status: "downloading",
+        coverUrl: track.cover_url ?? null,
+        progress: null,
+      }));
+
+      // Evaluación de una fuente con su techo (§2.2). Un error de
+      // infraestructura es veredicto, no excepción; un abort sí se
+      // propaga (la cancelación manda).
+      const evalSource = async (source, fn) => {
+        const r = await evaluateWithCeiling(fn, ceilings[source], taskSignal);
+        if (r.timeout) return timeoutVerdict(source);
+        return r.value;
+      };
+      const evalYoutube = async (s) => {
+        try {
+          return await fallback.search(meta, { signal: s });
+        } catch (err) {
+          if (s?.aborted || err?.code === "PROCESS_ABORTED") throw err;
+          return {
+            source: "youtube", outcome: "search-failed", best: null, sufficient: false,
+            acceptable: false, durationDiff: null, promisedBitrateKbps: null,
+            score: null, authority: null, nextAttemptAt: null, egressId: null,
+            reasonCode: err?.code ?? "YTDLP_SEARCH_FAILED",
+            rejection: String(err?.message ?? err).split("\n")[0],
+          };
+        }
+      };
+      const evalDeezer = async (s) => {
+        try {
+          return await deezerRescueDownloader.search(meta, { signal: s });
+        } catch (err) {
+          if (s?.aborted || err?.code === "PROCESS_ABORTED") throw err;
+          return {
+            source: "deezer", outcome: "search-failed", best: null, sufficient: false,
+            acceptable: false, durationDiff: null, promisedBitrateKbps: 128,
+            score: null, authority: null, nextAttemptAt: null, egressId: null,
+            reasonCode: err?.code ?? "DEEZER_SEARCH_FAILED",
+            rejection: String(err?.message ?? err).split("\n")[0],
+          };
+        }
+      };
+
+      let ytVerdict = null;
+      let dzVerdict = null;
+      if (parallelEvaluation) {
+        const settled = await Promise.allSettled([
+          evalSource("youtube", evalYoutube),
+          ...(deezerEnabled ? [evalSource("deezer", evalDeezer)] : []),
+        ]);
+        if (taskSignal?.aborted) throw new AppError("Run cancelado", "PROCESS_ABORTED");
+        ytVerdict = settled[0].status === "fulfilled" ? settled[0].value : null;
+        dzVerdict = deezerEnabled && settled[1]?.status === "fulfilled" ? settled[1].value : null;
+      } else {
+        ytVerdict = await evalSource("youtube", evalYoutube);
+        if (taskSignal?.aborted) throw new AppError("Run cancelado", "PROCESS_ABORTED");
+        dzVerdict = deezerEnabled ? await evalSource("deezer", evalDeezer) : null;
+      }
+
+      // Doble terminal en la misma corrida (§2.5): YouTube NO_MATCH
+      // + Deezer NO_MATCH/NOT_READABLE activa el 2º nivel ya.
+      const ytTerminal = ytVerdict?.outcome === "evaluated" && !ytVerdict.best;
+      const dzTerminal =
+        dzVerdict?.outcome === "evaluated" &&
+        !dzVerdict.best &&
+        ["DEEZER_NO_MATCH", "DEEZER_NOT_READABLE"].includes(dzVerdict.reasonCode);
+      doubleTerminal = Boolean(ytTerminal && dzTerminal);
+
+      const verdicts = [ytVerdict, dzVerdict].filter(Boolean);
+      const youtubeHealthy = ytVerdict?.outcome !== "limited";
+      const decision = decide(verdicts, {
+        youtubeHealthy,
+        reliability: { youtube: relOf(ledger, "youtube"), deezer: relOf(ledger, "deezer") },
+      });
+      stats.decisions++;
+      logger.info(
+        `  🧭 ${fullName}: ${decision.reason} → ganador ${decision.winner ?? "ninguno"}${decision.runnerUp ? ` (subcampeón ${decision.runnerUp})` : ""} [fiabilidad yt=${decision.decision.reliability.youtube.toFixed(2)} dz=${decision.decision.reliability.deezer.toFixed(2)}]`,
+      );
+
+      const verdictBySource = { youtube: ytVerdict, deezer: dzVerdict };
+      const downloadOne = async (source) => {
+        const verdict = verdictBySource[source];
+        const candidate = verdict?.best;
+        if (!candidate) return { ok: false, source };
+        const isYoutube = source === "youtube";
+        const module = isYoutube ? fallback : deezerRescueDownloader;
+        // R3: temporal propio por fuente. Deezer escribe en el
+        // music_dir de Deemix (ahí deja el archivo Deemix); YouTube
+        // en un temporal por pista que se limpia tras el commit.
+        const staging = isYoutube ? makeStagingDir("yt") : deezerStaging;
+        attempted.push(source);
+        downloadAttempted = true;
+        try {
+          const downloaded = await module.downloadCandidate(candidate, staging, meta, { signal: taskSignal });
+          return {
+            ok: true,
+            source,
+            file: downloaded.file,
+            downloaded,
+            candidate,
+            verdict,
+            staging: isYoutube ? staging : null,
+          };
+        } catch (err) {
+          lastError = String(err?.message ?? err).split("\n")[0];
+          const code = err?.code ?? err?.reasonCode ?? "DOWNLOAD_FAILED";
+          failures.push({ source, code });
+          const botCheck =
+            isYoutube &&
+            (isYoutubeBotCheckFailure(err) ||
+              code === "YOUTUBE_EGRESS_LIMITED" ||
+              code === YOUTUBE_BOT_CHECK);
+          if (botCheck) {
+            youtubeDownloadBotCheck = true;
+            youtubeDownloadNextAttemptAt = err?.nextAttemptAt ?? err?.retryAt ?? null;
+            youtubeDownloadEgressId = err?.egressId ?? null;
+          }
+          if (isYoutube) {
+            // R2: solo la descarga fallida invalida el caché, una
+            // vez por pista. La evaluación nunca lo toca.
+            try {
+              fallback.invalidateSearchCache(fullName, meta);
+            } catch {
+              /* best-effort */
+            }
+          }
+          logger.warn(`  ✖ ${source} no pudo descargar ${fullName}: ${lastError}`);
+          cleanupStaging(isYoutube ? staging : null);
+          return { ok: false, source, error: err };
+        }
+      };
+
+      // Descarga del ganador; si falla, el subcampeón una sola vez.
+      let winnerDownload = decision.winner ? await downloadOne(decision.winner) : { ok: false };
+      if (!winnerDownload.ok && decision.runnerUp && maxAttemptsPerTrack >= 2) {
+        if (taskSignal?.aborted) throw new AppError("Run cancelado", "PROCESS_ABORTED");
+        logger.info(`  ↻ ${fullName}: el ganador (${decision.winner}) falló, probando subcampeón ${decision.runnerUp}...`);
+        winnerDownload = await downloadOne(decision.runnerUp);
+      }
+
+      const base = {
+        track,
+        fullName,
+        decision,
+        failures,
+        attempted,
+        downloadAttempted,
+        doubleTerminal,
+        youtubeDownloadBotCheck,
+        youtubeDownloadNextAttemptAt,
+        youtubeDownloadEgressId,
+        ytVerdict,
+        dzVerdict,
+        lastError,
+      };
+      if (winnerDownload.ok) {
+        const trackFolder = collectionFolder(destination, track.list_name);
+        if (trackFolder !== destination) ensureDir(trackFolder);
+        const module = winnerDownload.source === "youtube" ? fallback : deezerRescueDownloader;
+        let committed;
+        try {
+          committed = await module.commit(winnerDownload.file, trackFolder, meta);
+        } finally {
+          // El temporal se limpia aunque el commit falle (R3: sin
+          // commit, destino intacto y sin basura en staging).
+          cleanupStaging(winnerDownload.staging);
+        }
+        const downloaded = winnerDownload.downloaded;
+        return {
+          ...base,
+          ok: true,
+          file: committed.file,
+          source: winnerDownload.source,
+          authority: downloaded.authority ?? winnerDownload.verdict?.authority ?? null,
+          cover: downloaded.cover ?? null,
+          bitrateKbps: downloaded.verification?.bitrateKbps ?? downloaded.bitrateKbps ?? null,
+          duration: downloaded.verification?.duration ?? downloaded.duration ?? null,
+          score: winnerDownload.verdict?.score ?? downloaded.score ?? null,
+          candidate: winnerDownload.candidate,
+        };
+      }
+
+      // Sin ganador en primarios: ¿2º nivel en esta misma corrida?
+      const priorFailures = ledger ? primaryFailures(ledger, trackKeyOf(track)) : 0;
+      let effectiveFailures = priorFailures + (downloadAttempted ? 1 : 0);
+      if (doubleTerminal) effectiveFailures = Math.max(effectiveFailures, 2);
+      const tier2Allowed =
+        tier2Enabled && soundcloudEnabled && effectiveFailures >= tier2MinFailures;
+      if (tier2Allowed) {
+        if (tier2Used >= tier2MaxTracks) {
+          logger.debug(`  ⏭ ${fullName}: 2º nivel sin presupuesto (${tier2Used}/${tier2MaxTracks} pistas).`);
+        } else if (tier2RateLimited) {
+          logger.debug(`  ⏭ ${fullName}: 2º nivel parado por rate-limit de SoundCloud.`);
+        } else {
+          tier2Used++;
+          stats.tier2Tracks++;
+          const sc = await trySoundcloudTier2(track, meta, taskSignal);
+          failures.push(...(sc.failures ?? []));
+          if (sc.rateLimited) tier2RateLimited = true;
+          if (sc.ok) {
+            return {
+              ...base,
+              ok: true,
+              file: sc.file,
+              source: "soundcloud",
+              authority: sc.authority ?? null,
+              cover: null,
+              bitrateKbps: sc.bitrateKbps ?? null,
+              duration: sc.duration ?? null,
+              score: sc.score ?? null,
+              candidate: sc.candidate,
+              failures,
+            };
+          }
+          if (sc.failures?.length) {
+            lastError = reasonTextForCode(reasonCodeForFailures(sc.failures), null);
+          }
+        }
+      }
+      return { ...base, ok: false, lastError };
+    },
+  });
+
+  let recovered = 0;
+  const stillObjects = [];
+  for (let i = 0; i < results.length; i++) {
+    const r = results[i];
+    const track = work[i];
+    const name = trackDisplayName(track);
+    const key = trackKeyOf(track);
+    if (r.status === "fulfilled" && r.value.ok) {
+      recovered++;
+      if (ledger) {
+        for (const s of r.value.attempted ?? []) recordTrackAttempt(ledger, key, s);
+        recordAttempt(ledger, r.value.source, "success");
+        resetPrimaryFailures(ledger, key, r.value.source);
+      }
+      if (r.value.source === "deezer") stats.deezerRescued++;
+      if (r.value.source === "soundcloud") stats.soundcloudRescued++;
+      logger.info(`  ✔ Rescatada por ${r.value.source}: ${r.value.fullName}`);
+      emit({ type: "line", text: `  ✔ Rescatada por ${r.value.source}: ${r.value.fullName}`, level: "info" });
+      await completeTrack(shared, r.value);
+      continue;
+    }
+    stillObjects.push(track);
+    const v = r.status === "fulfilled" ? r.value : null;
+    const reason =
+      r.status === "rejected"
+        ? String(r.reason?.message ?? r.reason ?? "").split("\n")[0]
+        : v?.lastError ?? null;
+    // Ledger: intentos por fuente + fracaso contable + bump una vez
+    // por corrida (solo si hubo intento real de descarga: la espera
+    // de YouTube no sube el contador, §2.5/§2.6).
+    if (ledger && v) {
+      for (const s of v.attempted ?? []) recordTrackAttempt(ledger, key, s);
+      for (const f of v.failures ?? []) {
+        if (isCountableDownloadFailure(f.code)) recordAttempt(ledger, f.source, "failure");
+      }
+      if (v.downloadAttempted) bumpPrimaryFailures(ledger, key);
+    }
+    // Motivo final (R4): la espera activa de YouTube manda.
+    const ytVerdict = v?.ytVerdict ?? null;
+    const ytWait = youtubeRetryableFromVerdict(ytVerdict) && Boolean(ytVerdict.nextAttemptAt);
+    const ytWaitNoTime = youtubeRetryableFromVerdict(ytVerdict) && !ytVerdict.nextAttemptAt;
+    const retryable =
+      Boolean(ytWait || ytWaitNoTime) ||
+      (v?.youtubeDownloadBotCheck === true && v?.ytVerdict?.sufficient === true);
+    let reasonCode;
+    let retryAfterSec = null;
+    let nextAttemptAt = null;
+    let egressId = null;
+    if (ytWait) {
+      reasonCode = "YOUTUBE_EGRESS_LIMITED";
+      nextAttemptAt = ytVerdict.nextAttemptAt;
+      egressId = ytVerdict.egressId ?? null;
+      retryAfterSec = Math.max(1, Math.ceil((Date.parse(nextAttemptAt) - Date.now()) / 1000));
+    } else if (v?.youtubeDownloadBotCheck === true) {
+      // Bot-check en la DESCARGA (la evaluación sí encontró el
+      // candidato): el motivo es el límite de YouTube y la ventana
+      // es la que trae el error, no un genérico.
+      reasonCode = "YOUTUBE_EGRESS_LIMITED";
+      nextAttemptAt = v.youtubeDownloadNextAttemptAt ?? null;
+      egressId = v.youtubeDownloadEgressId ?? ytVerdict?.egressId ?? null;
+      retryAfterSec = nextAttemptAt
+        ? Math.max(1, Math.ceil((Date.parse(nextAttemptAt) - Date.now()) / 1000))
+        : null;
+    } else if (ytWaitNoTime) {
+      reasonCode = "YOUTUBE_EGRESS_LIMITED";
+      egressId = ytVerdict.egressId ?? null;
+    } else if (r.status === "rejected") {
+      reasonCode =
+        (isYoutubeBotCheckFailure(r.reason) ? "YOUTUBE_EGRESS_LIMITED" : null) ??
+        r.reason?.code ??
+        "TRACK_SEARCH_TIMEOUT";
+    } else {
+      // Terminales de evaluación + fallos de descarga, en orden
+      // cronológico: el motivo es el del último intento terminal
+      // (§2.5). Sin ningún terminal (todo infra), genérico.
+      const evalTerminals = [v?.ytVerdict, v?.dzVerdict]
+        .filter((verdict) => verdict?.outcome === "evaluated" && !verdict.best && verdict.reasonCode)
+        .map((verdict) => ({ source: verdict.source, code: verdict.reasonCode }));
+      reasonCode = reasonCodeForFailures([...evalTerminals, ...(v?.failures ?? [])]);
+    }
+    const displayReason =
+      r.status === "rejected"
+        ? trackTimeoutReason(reason, name)
+        : ytWait
+          ? `YouTube limitado por bot-check; reintento a las ${nextAttemptAt}`
+          : reasonTextForCode(reasonCode, reason);
+    notFoundReasons.set(name, displayReason || "sin match aceptable");
+    notFoundReasonCodes.set(name, {
+      reasonCode,
+      retryAfterSec,
+      nextAttemptAt,
+      egressId,
+      youtubeRetryable: retryable,
+      decision: v?.decision?.decision ?? null,
+    });
+    if (retryable) stats.youtubeRetryable++;
+    // Espera activa de YouTube (por evaluación o por bot-check en
+    // descarga): no se emite failed, la pista no falló, está
+    // esperando; el estado final lo emite finalize. Sin ventana
+    // (sin nextAttemptAt) sí se emite failed: no hay espera
+    // programada.
+    const waitingForYoutube =
+      retryable && reasonCode === "YOUTUBE_EGRESS_LIMITED" && Boolean(nextAttemptAt);
+    if (waitingForYoutube) {
+      logger.warn(`  ✖ Aún no encontrada (queda la espera de YouTube): ${name}`);
+      emit({ type: "line", text: `  ✖ Aún no encontrada (queda la espera de YouTube): ${name}`, level: "warn" });
+    } else {
+      logger.error(`  ✖ Aún no encontrada: ${name}`);
+      emit({ type: "line", text: `  ✖ Aún no encontrada: ${name}`, level: "error" });
+      emit(trackEvent({
+        title: track.name,
+        artists: artistsOf(track),
+        status: "failed",
+        lyrics: false,
+        file: null,
+        reason: displayReason || "sin match aceptable",
+        reasonCode,
+        retryAfterSec,
+        nextAttemptAt,
+        egressId,
+        coverUrl: track.cover_url ?? null,
+        progress: null,
+      }));
+    }
+  }
+
+  return {
+    recovered,
+    stillNotFoundTracks: stillObjects.map((t) => trackDisplayName(t)),
+    stillNotFoundTrackObjects: stillObjects,
+    notFoundReasons,
+    notFoundReasonCodes,
+    orchestratorStats: stats,
+  };
+}
+
+// ─────────────────────────────────────────────
+// [PHASES.SOUNDCLOUD_RESCUE] Rescate con SoundCloud
+// ─────────────────────────────────────────────
+// Segunda fuente de audio, solo para pistas que YouTube dejó
+// pendientes y solo si soundcloud.enabled=true (apagado por
+// defecto). Secuencial (concurrencia 1): SoundCloud no es la
+// ruta principal y su cuota no se gasta en paralelo.
+// - Rescatada: mismo tratamiento que el fallback de YouTube
+//   (rename, portada, letra, tags) + evento con source
+//   "soundcloud" + registro durable en soundcloud-rescue.json.
+//   Su motivo de YouTube se borra de los mapas: ya no está
+//   pendiente.
+// - Sigue pendiente: el motivo de YouTube con espera activa
+//   (YOUTUBE_EGRESS_LIMITED + nextAttemptAt) MANDA y no se
+//   toca: el job sigue en waiting_window para YouTube y el DRM
+//   de SoundCloud no crea otra espera. Solo si no hay espera
+//   activa, el motivo de SoundCloud sustituye al de YouTube
+//   para que Cuidado muestre la causa real.
+// - Rate-limit de SoundCloud (429): se para la fase; el resto
+//   queda pendiente con su motivo de YouTube.
+// Exportada para tests (test/soundcloud.test.js), como
+// renameFileTo/runInQueue.
+export async function soundcloudRescuePhase(
+  missingTrackObjects,
+  { soundcloudDownloader, fallback, destination, lyricsFetcher, lyricsMissingCache, recoveredFiles, lyricsMap, sourceByFile = null, coverMap, plainLyricsMap, lyricsMissingReasons = null, notFoundReasons, notFoundReasonCodes, onProgress, signal, logDir, config },
+) {
+  const emit = createProgressEmitter(onProgress);
+  const pending = missingTrackObjects ?? [];
+  const namesOf = (tracks) => tracks.map((t) => trackDisplayName(t));
+  if (!config.get("soundcloud.enabled", false)) {
+    logger.debug("  ⏭ SoundCloud deshabilitado, saltando rescate.");
+    return {
+      rescued: 0,
+      stillNotFoundTracks: namesOf(pending),
+      stillNotFoundTrackObjects: pending,
+    };
+  }
+  if (pending.length === 0) {
+    return { rescued: 0, stillNotFoundTracks: [], stillNotFoundTrackObjects: [] };
+  }
+
+  logger.info(
+    `🎵 Rescate SoundCloud: ${pending.length} pista(s) que YouTube no pudo descargar...`,
+  );
+  emit({ type: "line", text: `🎵 Rescate SoundCloud: ${pending.length} pista(s) que YouTube no pudo descargar...`, level: "info" });
+
+  let rescued = 0;
+  let rateLimited = false;
+  const stillObjects = [];
+  const results = await runInQueue(pending, {
+    concurrency: 1,
+    signal,
+    task: async (track, signal) => {
+      if (rateLimited) return { kind: "aborted", track };
+      const artists = track.artists?.length
+        ? track.artists.join(", ")
+        : track.artist || "Unknown";
+      const fullName = `${artists} - ${track.name}`;
+
+      emit(trackEvent({
+        title: track.name,
+        artists: artistsOf(track),
+        status: "downloading",
+        coverUrl: track.cover_url ?? null,
+        progress: null,
+      }));
+
+      try {
+        const trackFolder = collectionFolder(destination, track.list_name);
+        if (trackFolder !== destination) ensureDir(trackFolder);
+        const result = await soundcloudDownloader.searchAndDownload(
+          artists,
+          track.name,
+          trackFolder,
+          { duration: track.duration ?? null, album: track.album_name ?? null },
+        );
+
+        if (result.file && fs.existsSync(result.file)) {
+          result.file = await renameFileTo(result.file, track, trackFolder);
+          recoveredFiles.add(result.file);
+        }
+        return { fullName, ok: true, track, file: result.file, cover: result.cover ?? null, bitrateKbps: result.bitrateKbps ?? null, score: result.score ?? null };
+      } catch (err) {
+        if (err?.code === "SOUNDCLOUD_RATE_LIMITED") {
+          rateLimited = true;
+          logger.warn("  ⚠️ SoundCloud rate-limit (429): se para el rescate, el resto queda pendiente.");
+        }
+        return {
+          fullName,
+          ok: false,
+          track,
+          error: err.message,
+          reasonCode: err?.reasonCode ?? err?.code ?? null,
+        };
+      }
+    },
+  });
+  for (let i = 0; i < results.length; i++) {
+    const r = results[i];
+    const track = pending[i];
+    const name = trackDisplayName(track);
+    if (r.status === "fulfilled" && r.value.ok) {
+      rescued++;
+      logger.info(`  ✔ Rescatada por SoundCloud: ${r.value.fullName}`);
+      emit({ type: "line", text: `  ✔ Rescatada por SoundCloud: ${r.value.fullName}`, level: "info" });
+      const { artist, title } = splitArtistTitle(r.value.fullName);
+      let lyricsOk = false;
+      if (artist && title) {
+        const base = path.basename(
+          r.value.file ?? `${artist} - ${title}`,
+          path.extname(r.value.file ?? ""),
+        );
+        recordCover(coverMap, r.value.file, r.value.cover);
+        const attachResult = await lyricsFetcher
+          .saveLrc(
+            artist,
+            title,
+            r.value.file ? path.dirname(r.value.file) : destination,
+            base,
+            { duration: r.value.track?.duration, album: r.value.track?.album_name ?? null, artists: r.value.track?.artists ?? null },
+          )
+          .catch(() => ({ provider: null, path: null }));
+        recordLyricsMissing(
+          lyricsMissingCache,
+          destination,
+          r.value.file,
+          attachResult,
+        );
+        if (!attachResult?.provider && r.value.file && lyricsMissingReasons) {
+          lyricsMissingReasons.set(
+            path.relative(destination, r.value.file),
+            attachResult?.noLyricsReason ?? "unknown",
+          );
+        }
+        if (attachResult?.provider && r.value.file) {
+          if (attachResult.plain) {
+            plainLyricsMap.set(path.relative(destination, r.value.file), attachResult.provider);
+          } else {
+            lyricsMap.set(path.relative(destination, r.value.file), attachResult.provider);
+          }
+          embedLyricsInTags(r.value.file, r.value.track, attachResult, fallback);
+          lyricsOk = true;
+        }
+      }
+      appendSoundcloudRescueRecord(logDir, {
+        track: name,
+        file: r.value.file ? path.basename(r.value.file) : null,
+        bitrateKbps: r.value.bitrateKbps ?? null,
+        score: r.value.score ?? null,
+      });
+      // Ya no está pendiente: su motivo de YouTube se borra.
+      notFoundReasons?.delete(name);
+      notFoundReasonCodes?.delete(name);
+      // [#ORQUESTADOR-PARALELO] Fuente de esta pista para el
+      // reporte de calidad (archivo relativo → {source, score}).
+      if (r.value.file) {
+        sourceByFile?.set(path.relative(destination, r.value.file), {
+          source: "soundcloud",
+          score: r.value.score ?? null,
+        });
+      }
+      const st = r.value.track ?? null;
+      emit(trackEvent({
+        title: st?.name ?? title ?? r.value.fullName,
+        artists: st?.artists?.length
+          ? st.artists
+          : st?.artist
+            ? [st.artist]
+            : artist
+              ? [artist]
+              : [],
+        status: "ok",
+        source: "soundcloud",
+        lyrics: lyricsOk,
+        file: r.value.file ? path.basename(r.value.file) : null,
+        coverUrl: st?.cover_url ?? null,
+        progress: 100,
+      }));
+    } else {
+      stillObjects.push(track);
+      const reason =
+        r.status === "rejected"
+          ? String(r.reason?.message ?? r.reason ?? "").split("\n")[0]
+          : String(r.value?.error ?? "").split("\n")[0];
+      const reasonCode = r.value?.reasonCode ?? null;
+      const existing = notFoundReasonCodes?.get(name);
+      const youtubeWaitActive =
+        existing?.reasonCode === "YOUTUBE_EGRESS_LIMITED" &&
+        Boolean(existing?.nextAttemptAt);
+      if (youtubeWaitActive) {
+        // La espera de YouTube manda: el DRM de SoundCloud no crea
+        // otra espera ni borra la hora del reintento. Queda en el
+        // log y en el registro; Cuidado sigue mostrando la espera.
+        logger.warn(`  ✖ SoundCloud tampoco la rescató (queda la espera de YouTube): ${name} (${reason || "sin match aceptable"})`);
+        emit({ type: "line", text: `  ✖ SoundCloud tampoco la rescató (queda la espera de YouTube): ${name}`, level: "warn" });
+      } else {
+        logger.error(`  ✖ SoundCloud no la rescató: ${name}`);
+        emit({ type: "line", text: `  ✖ SoundCloud no la rescató: ${name}`, level: "error" });
+        notFoundReasons?.set(name, reason || "sin match aceptable");
+        if (reasonCode) {
+          notFoundReasonCodes?.set(name, { reasonCode, retryAfterSec: null, nextAttemptAt: null, egressId: null });
+        }
+        const ft = r.value?.track ?? null;
+        emit(trackEvent({
+          title: ft?.name ?? name,
+          artists: artistsOf(ft),
+          status: "failed",
+          lyrics: false,
+          file: null,
+          reason: reason || "sin match aceptable",
+          reasonCode,
+          retryAfterSec: null,
+          nextAttemptAt: null,
+          egressId: null,
+          coverUrl: ft?.cover_url ?? null,
+          progress: null,
+        }));
+      }
+    }
+  }
+
+  return {
+    rescued,
+    stillNotFoundTracks: namesOf(stillObjects),
+    stillNotFoundTrackObjects: stillObjects,
   };
 }
 
@@ -1931,7 +3043,7 @@ export async function run(
 // ~580 líneas). buildPipeline devuelve el ctx que consumen
 // executePhases y finalize; `deps` permite inyectar fakes en tests
 // (sin red ni procesos externos).
-async function buildPipeline(
+export async function buildPipeline(
   inputs,
   { config: configOverride, onProgress, signal, deps = {}, refreshMetadata = false, forceLyricsFiles = [], onlySongIds = null, whisperScope = null },
 ) {
@@ -2146,6 +3258,27 @@ async function buildPipeline(
   const deezerDownloader =
     deps.deezerDownloader ??
     new DeezerDownloader({ config, logger });
+  // [#RESCATE-SOUNDCLOUD] Mismo patrón que Deezer: instancia real
+  // salvo inyección en tests (deps.soundcloudDownloader).
+  const soundcloudDownloader =
+    deps.soundcloudDownloader ??
+    new SoundcloudDownloader({
+      config,
+      logger,
+      ytDlpExecutable: config.get("spotify.yt_dlp_executable", ""),
+      pythonExecutable,
+    });
+  // [#RESCATE-DEEZER] Mismo patrón: instancia real salvo inyección
+  // en tests (deps.deezerRescueDownloader). Instanciar es barato y
+  // no spawnea nada (el preflight de Deemix es lazy); con
+  // enabled=false el módulo no hace ninguna llamada.
+  const deezerRescueDownloader =
+    deps.deezerRescueDownloader ??
+    new DeezerRescueDownloader({
+      config,
+      logger,
+      pythonExecutable,
+    });
   // [#MEJORAS-26] Reputación de canales: en logs en el CLI; en el
   // servidor paths.log es la carpeta del job (se perdería), así que
   // va a paths.cache compartido como metadata/search. Solo conteos
@@ -2213,6 +3346,27 @@ async function buildPipeline(
       ),
     });
 
+  // [#ORQUESTADOR-PARALELO] Ledger de fiabilidad por fuente (§2.6):
+  // solo cuando el orquestador está encendido. Con enabled=false no
+  // se lee ni se crea nada (comportamiento idéntico a la base).
+  const orchestratorEnabled = config.get("orchestrator.enabled", false) === true;
+  let ledger = null;
+  let ledgerPath = null;
+  if (orchestratorEnabled) {
+    const logDirForLedger = config.get("paths.log");
+    const cacheDirForLedger = config.get("paths.cache") || logDirForLedger;
+    ledgerPath = resolveLedgerPath({
+      ledgerPath: config.get("orchestrator.ledger_path", ""),
+      // En el servidor el runner fija paths.cache a server/data/cache
+      // (compartido entre jobs) mientras paths.log es la carpeta del
+      // job: el ledger vive en server/data para sobrevivir entre jobs.
+      // En el CLI paths.cache cae a paths.log y el ledger vive ahí.
+      dataDir: cacheDirForLedger !== logDirForLedger ? path.dirname(cacheDirForLedger) : null,
+      logDir: logDirForLedger,
+    });
+    ledger = loadLedger(ledgerPath);
+  }
+
   // [#FASE4-A8] Persistir los 5 archivos de estado. Antes solo se
   // guardaban al final del run: si una fase lanzaba, los cachés y la
   // blacklist perdían las actualizaciones del run. Ahora van en el
@@ -2235,6 +3389,16 @@ async function buildPipeline(
         store.save();
       } catch (err) {
         logger.warn(`  ⚠️ No se pudo persistir ${name}: ${err.message}`);
+      }
+    }
+    // [#ORQUESTADOR-PARALELO] Ledger de fuentes: solo si el
+    // orquestador corrió (ledger no nulo). Podado + atómico.
+    if (ledger && ledgerPath) {
+      try {
+        pruneLedger(ledger);
+        saveLedger(ledgerPath, ledger);
+      } catch (err) {
+        logger.warn(`  ⚠️ No se pudo persistir el ledger de fuentes: ${err.message}`);
       }
     }
   };
@@ -2269,6 +3433,11 @@ async function buildPipeline(
   }
 
   const lyricsMap = new Map();
+  // [#ORQUESTADOR-PARALELO] Fuente por archivo de la corrida
+  // (archivo relativo → {source, score}): lo escriben las fases
+  // que descargan (searchFallback, parallelOrchestrator, SoundCloud);
+  // lo lee el reporte de calidad. Mismo patrón que lyricsMap.
+  const sourceByFile = new Map();
   const coverMap = new Map();
   const plainLyricsMap = new Map();
   // [#MEJORAS-18] Motivo de la falta de letra por archivo (archivo →
@@ -2299,6 +3468,10 @@ async function buildPipeline(
     metadata,
     downloader,
     deezerDownloader,
+    deezerRescueDownloader,
+    soundcloudDownloader,
+    ledger,
+    ledgerPath,
     fallback,
     lyricsFetcher,
     knownFailedUrls,
@@ -2319,6 +3492,7 @@ async function buildPipeline(
     reusedTracks,
     persistStateStores,
     lyricsMap,
+    sourceByFile,
     coverMap,
     plainLyricsMap,
     lyricsMissingReasons,
@@ -2332,11 +3506,14 @@ async function executePhases(ctx) {
     emit,
     validInputs,
     destination,
+    logDir,
     concurrency,
     downloader,
     metadata,
     refreshMetadata,
     deezerDownloader,
+    deezerRescueDownloader,
+    soundcloudDownloader,
     fallback,
     lyricsFetcher,
     knownFailedUrls,
@@ -2346,6 +3523,7 @@ async function executePhases(ctx) {
     forceLyricsFiles,
     processFactory,
     lyricsMap,
+    sourceByFile,
     coverMap,
     plainLyricsMap,
     lyricsMissingReasons,
@@ -2356,6 +3534,7 @@ async function executePhases(ctx) {
     copyFileFn,
     reusedTracks,
     onlySongIds,
+    ledger,
   } = ctx;
 
   // [#PASO3-CALIDAD] Foto inicial: lo nuevo en disco al final es lo
@@ -2439,20 +3618,73 @@ async function executePhases(ctx) {
       return null;
     });
   }
-  emit({ type: "phase", name: PHASES.SEARCH_FALLBACK.name });
-  const {
-    recoveredBySearch,
-    stillNotFoundTracks,
-    notFoundReasons,
-    notFoundReasonCodes = new Map(),
-  } =
-    await searchFallbackPhase(missingTracks, {
+  // [#ORQUESTADOR-PARALELO] Rama por config: con orchestrator.enabled
+  // la fase paralela reemplaza searchFallbackPhase +
+  // soundcloudRescuePhase (las dos quedan como camino legacy, intacto).
+  // Sin él, la secuencia es la de 93603f8 + SoundCloud.
+  let recoveredBySearch = 0;
+  let stillNotFoundTracks = [];
+  let stillNotFoundTrackObjects = [];
+  let notFoundReasons = new Map();
+  let notFoundReasonCodes = new Map();
+  let orchestratorStats = {
+    enabled: false,
+    decisions: 0,
+    tier2Tracks: 0,
+    deezerRescued: 0,
+    soundcloudRescued: 0,
+    youtubeRetryable: 0,
+  };
+  let soundcloudStats = { rescued: 0 };
+  if (config.get("orchestrator.enabled", false) === true) {
+    emit({ type: "phase", name: PHASES.PARALLEL_ORCHESTRATOR.name });
+    const parallelResult = await parallelOrchestratorPhase(missingTracks, {
+      fallback,
+      deezerRescueDownloader,
+      soundcloudDownloader,
+      destination,
+      lyricsFetcher,
+      lyricsMissingCache,
+      recoveredFiles,
+      lyricsMap,
+      sourceByFile,
+      coverMap,
+      plainLyricsMap,
+      lyricsMissingReasons,
+      notFoundReasons,
+      notFoundReasonCodes,
+      onProgress: emit,
+      signal,
+      logDir,
+      config,
+      ledger: ledger ?? null,
+      trackTimeoutMs:
+        config.get("server.max_track_search_ms", null) ??
+        SEARCH_FALLBACK_TIMEOUT_MS,
+    });
+    recoveredBySearch = parallelResult.recovered;
+    stillNotFoundTracks = parallelResult.stillNotFoundTracks;
+    stillNotFoundTrackObjects = parallelResult.stillNotFoundTrackObjects;
+    notFoundReasons = parallelResult.notFoundReasons;
+    notFoundReasonCodes = parallelResult.notFoundReasonCodes;
+    orchestratorStats = parallelResult.orchestratorStats;
+    soundcloudStats = { rescued: orchestratorStats.soundcloudRescued };
+  } else {
+    emit({ type: "phase", name: PHASES.SEARCH_FALLBACK.name });
+    ({
+      recoveredBySearch,
+      stillNotFoundTracks,
+      stillNotFoundTrackObjects,
+      notFoundReasons,
+      notFoundReasonCodes,
+    } = await searchFallbackPhase(missingTracks, {
       fallback,
       destination,
       lyricsFetcher,
       lyricsMissingCache,
       recoveredFiles,
       lyricsMap,
+      sourceByFile,
       coverMap,
       plainLyricsMap,
       lyricsMissingReasons,
@@ -2464,7 +3696,31 @@ async function executePhases(ctx) {
       trackTimeoutMs:
         config.get("server.max_track_search_ms", null) ??
         SEARCH_FALLBACK_TIMEOUT_MS,
+    }));
+
+    // [PHASES.SOUNDCLOUD_RESCUE] Rescate con SoundCloud
+    emit({ type: "phase", name: PHASES.SOUNDCLOUD_RESCUE.name });
+    soundcloudStats = await soundcloudRescuePhase(stillNotFoundTrackObjects, {
+      soundcloudDownloader,
+      fallback,
+      destination,
+      lyricsFetcher,
+      lyricsMissingCache,
+      recoveredFiles,
+      lyricsMap,
+      sourceByFile,
+      coverMap,
+      plainLyricsMap,
+      lyricsMissingReasons,
+      notFoundReasons,
+      notFoundReasonCodes,
+      onProgress: emit,
+      signal,
+      logDir,
+      config,
     });
+    stillNotFoundTracks = soundcloudStats.stillNotFoundTracks;
+  }
 
   // [PHASES.DEEZER_UPGRADE] Upgrade de calidad con Deezer
   emit({ type: "phase", name: PHASES.DEEZER_UPGRADE.name });
@@ -2621,6 +3877,7 @@ async function executePhases(ctx) {
       ...(ctx.probeFile ? { probeFile: ctx.probeFile } : {}),
       enriched: enrichedStats,
       lyricsMissingReasons,
+      sourceByFile: ctx.sourceByFile,
       mediaTools: ctx.mediaTools ?? null,
       failed: finalMissingTracks.map((t) => ({
         name: trackDisplayName(t),
@@ -2676,6 +3933,10 @@ return {
   notFoundReasons,
   notFoundReasonCodes,
   deezerStats,
+  soundcloudStats,
+  // [#ORQUESTADOR-PARALELO] Estadística de la fase paralela
+  // (enabled false = camino legacy, sin decisiones).
+  orchestratorStats,
   metaSyncStats,
   finalMissingTracks,
   finalAudioFiles,
@@ -2726,6 +3987,15 @@ function finalize(ctx, outcome) {
     notFoundReasons,
     notFoundReasonCodes = new Map(),
     deezerStats,
+    soundcloudStats,
+    orchestratorStats = {
+      enabled: false,
+      decisions: 0,
+      tier2Tracks: 0,
+      deezerRescued: 0,
+      soundcloudRescued: 0,
+      youtubeRetryable: 0,
+    },
     metaSyncStats,
     finalMissingTracks,
     finalAudioFiles,
@@ -2783,6 +4053,14 @@ function finalize(ctx, outcome) {
           message: botCheckMessage({ retryAfterSec: botRetryAfterSec || null }),
         }
       : null;
+
+  // [#ORQUESTADOR-PARALELO] Pendientes que YouTube podría resolver
+  // en la siguiente ventana (la fase escribe youtubeRetryable por
+  // pista en notFoundReasonCodes; en el camino legacy no existe y
+  // el conteo es 0).
+  const youtubeRetryableCount = finalMissingTracks.filter(
+    (t) => notFoundReasonCodes.get(trackDisplayName(t))?.youtubeRetryable === true,
+  ).length;
 
   emit({ type: "phase", name: PHASES.REPORT.name });
   for (const t of allTracks) {
@@ -2870,6 +4148,17 @@ function finalize(ctx, outcome) {
     );
     if (deezerStats.aborted)
       logger.warn(`⚠️ Deezer abortado por licencia insuficiente`);
+  }
+  if (orchestratorStats?.enabled) {
+    if (orchestratorStats.deezerRescued > 0) {
+      logger.info(`🎧 Rescate Deezer:           ${orchestratorStats.deezerRescued} rescatada(s)`);
+    }
+    if (orchestratorStats.tier2Tracks > 0) {
+      logger.info(`☁️ Rescate SoundCloud (2º nivel): ${orchestratorStats.soundcloudRescued} rescatada(s) en ${orchestratorStats.tier2Tracks} pista(s)`);
+    }
+    logger.info(`🧭 Orquestador:              ${orchestratorStats.decisions} decisión(es), ${orchestratorStats.youtubeRetryable} pendiente(s) reintentable(s) por YouTube`);
+  } else if (config.get("soundcloud.enabled", false)) {
+    logger.info(`🎵 Rescate SoundCloud:         ${soundcloudStats.rescued} rescatada(s)`);
   }
   logger.info(`✖ URLs fallidas con yt-dlp:  ${stillFailedUrls.length}`);
   if (skippedByBlacklist.length > 0)
@@ -2967,6 +4256,17 @@ function finalize(ctx, outcome) {
       deezerUpgraded: deezerStats.upgraded,
       deezerFailed: deezerStats.failed,
       deezerAborted: deezerStats.aborted,
+      // [#RESCATE-SOUNDCLOUD] Pistas que YouTube no pudo descargar
+      // y SoundCloud sí. Aditivo: nadie depende de su forma.
+      soundcloudRescued: soundcloudStats.rescued,
+      // [#ORQUESTADOR-PARALELO] Rescates y decisiones del
+      // orquestador (deezerRescued null = camino legacy, sin
+      // orquestador; el runner solo lo normaliza si no es null).
+      deezerRescued: orchestratorStats?.enabled ? orchestratorStats.deezerRescued : null,
+      orchestrator: orchestratorStats?.enabled
+        ? { enabled: true, decisions: orchestratorStats.decisions ?? 0, tier2Tracks: orchestratorStats.tier2Tracks ?? 0 }
+        : { enabled: false, decisions: 0, tier2Tracks: 0 },
+      youtubeRetryable: youtubeRetryableCount,
       // [#FASE4-M15] Sync de metadata (spotdl meta): ok/failed/skipped.
       metaSync: metaSyncStats,
       totalPistas,
@@ -3055,6 +4355,12 @@ function finalize(ctx, outcome) {
         notFoundReasonCodes.get(trackDisplayName(t))?.nextAttemptAt ?? null,
       egressId:
         notFoundReasonCodes.get(trackDisplayName(t))?.egressId ?? null,
+      // [#ORQUESTADOR-PARALELO] ¿YouTube podría resolverla en la
+      // siguiente ventana? + decisión del orquestador (aditivo).
+      youtubeRetryable:
+        notFoundReasonCodes.get(trackDisplayName(t))?.youtubeRetryable ?? null,
+      decision:
+        notFoundReasonCodes.get(trackDisplayName(t))?.decision ?? null,
     })),
     youtubeBotCheck,
     mediaTools: ctx.mediaTools ?? null,
@@ -3091,6 +4397,12 @@ function finalize(ctx, outcome) {
       reusedTracks,
       youtubeBotCheck,
       mediaTools: ctx.mediaTools ?? null,
+      // [#ORQUESTADOR-PARALELO] Rescates y decisiones (aditivo).
+      deezerRescued: orchestratorStats?.enabled ? orchestratorStats.deezerRescued : null,
+      orchestrator: orchestratorStats?.enabled
+        ? { enabled: true, decisions: orchestratorStats.decisions ?? 0, tier2Tracks: orchestratorStats.tier2Tracks ?? 0 }
+        : { enabled: false, decisions: 0, tier2Tracks: 0 },
+      youtubeRetryable: youtubeRetryableCount,
       missingTracks: finalMissingTracks.map((t) => ({
         key: trackKeyOf(t),
         song_id: t.song_id ?? null,
@@ -3105,6 +4417,10 @@ function finalize(ctx, outcome) {
           notFoundReasonCodes.get(trackDisplayName(t))?.nextAttemptAt ?? null,
         egressId:
           notFoundReasonCodes.get(trackDisplayName(t))?.egressId ?? null,
+        youtubeRetryable:
+          notFoundReasonCodes.get(trackDisplayName(t))?.youtubeRetryable ?? null,
+        decision:
+          notFoundReasonCodes.get(trackDisplayName(t))?.decision ?? null,
       })),
     },
   };

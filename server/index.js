@@ -162,6 +162,12 @@ const { app, jobStore, runner } = createApp({
   coverTimeoutMs,
   poTokenConfig: repoConfig.youtube?.po_token ?? {},
   youtubeProxyUrl: repoConfig.youtube?.proxy_url ?? "",
+  soundcloudConfig: repoConfig.soundcloud ?? {},
+  // [#RESCATE-DEEZER] Rescate vía Deemix + orquestador paralelo:
+  // el servidor los lee del config.json del repo y los pasa a la
+  // app; apagados por defecto en src/config.js.
+  deezerRescueConfig: repoConfig.deezer_rescue ?? {},
+  orchestratorConfig: repoConfig.orchestrator ?? {},
   youtubeEgressConfig: { statePath: repoConfig.youtube?.egress_state_path || `${repoConfig.paths?.log || "logs"}/youtube-egress.json`, cooldownMs: repoConfig.spotify?.bot_check_cooldown_ms, minIntervalMs: repoConfig.youtube?.egress_min_interval_ms, budgetPerHour: repoConfig.youtube?.egress_budget_per_hour },
   youtubeProxyHealthTimeoutMs: repoConfig.youtube?.proxy_health_timeout_ms ?? 750,
   pythonExecutable: repoConfig.spotify?.python_executable ?? null,

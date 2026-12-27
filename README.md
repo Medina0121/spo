@@ -320,6 +320,17 @@ Deezer está **deshabilitado por defecto** (`deezer.enabled=false`) porque falla
 
 Para activarlo: `deezer.enabled=true` en `config.json` y `CLAVE_ARL` en el `.env`.
 
+## SoundCloud (rescate, deshabilitado)
+
+SoundCloud es la segunda fuente de audio, solo para pistas que YouTube no pudo descargar (bot-check). Está **deshabilitado por defecto** (`soundcloud.enabled=false`): con el rescate apagado, el comportamiento es idéntico al de siempre.
+
+- Sin login, sin cookies, sin cuenta: yt-dlp acuña su propio `client_id` y descarga los tracks públicos (160 kbps, mp3). La misma exigencia que YouTube: versión exacta, anti-mix y bitrate mínimo 128 kbps.
+- Secuencial, tras el fallback de YouTube: nunca corre en paralelo con YouTube ni lo sustituye.
+- DRM: si el track solo está con DRM (caso real: Las Manos Quietas 85 Versión), se salta ese candidato; si todos son DRM, la pista queda pendiente con el motivo `SOUNDCLOUD_DRM`, sin tumbar el job.
+- El rescate queda marcado con `source: "soundcloud"` en los eventos y `soundcloudRescued` en el resumen; el registro durable vive en `soundcloud-rescue.json` en la carpeta de log.
+
+Para activarlo: `soundcloud.enabled=true` en `config.json` y reiniciar spo.
+
 ## Tests
 
 ```bash

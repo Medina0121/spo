@@ -83,6 +83,31 @@
     "enabled": false,
     "quality": 3
   },
+  "soundcloud": {
+    "enabled": false,
+    "search_count": 5,
+    "min_bitrate_kbps": 128,
+    "max_download_attempts": 2
+  },
+  "deezer_rescue": {
+    "enabled": false,
+    "container": "deemix",
+    "music_dir": "~/deemix/music",
+    "search_count": 5,
+    "min_bitrate_kbps": 128,
+    "max_download_attempts": 2,
+    "timeout_ms": 300000,
+    "max_downloads_per_run": 100
+  },
+  "orchestrator": {
+    "enabled": false,
+    "parallel_evaluation": true,
+    "tier2_enabled": true,
+    "tier2_min_primary_failures": 2,
+    "tier2_max_tracks_per_run": 50,
+    "max_download_attempts_per_track": 2,
+    "ledger_path": ""
+  },
   "logging": {
     "level": "info"
   },

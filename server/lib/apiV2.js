@@ -462,6 +462,12 @@ export const buildCapabilities = ({
   youtubeBotCheck = null,
   youtubePoToken = null,
   youtubeProxy = null,
+  soundcloud = null,
+  // [#RESCATE-DEEZER] Config deezer_rescue + estado resuelto por
+  // el llamador (deezerStatus, docker inspect + caché 30 s).
+  deezerRescue = null,
+  deezerStatus = null,
+  orchestrator = null,
 }) => ({
   apiVersion: API_VERSION,
   operations: [...OPERATIONS],
@@ -492,6 +498,11 @@ export const buildCapabilities = ({
     mediaToolsStatus: true,
     youtubePoTokenLocal: true,
     youtubeLocalProxy: true,
+    // [#ORQUESTADOR-PARALELO] Capacidades del servidor, no del
+    // config: el rescate existe aunque esté apagado.
+    orchestratorParallel: true,
+    deezerRescue: true,
+    soundcloudRescue: true,
   },
   // Herramientas reales del servidor. Sin ffprobe la descarga
   // sigue degradada (sin verificación ni calidad medida); sin
@@ -537,6 +548,42 @@ export const buildCapabilities = ({
           retryAt: youtubeBotCheck?.retryAt ?? null,
           nextAttemptAt: youtubeBotCheck?.nextAttemptAt ?? youtubeBotCheck?.retryAt ?? null,
         },
+  },
+  // [#RESCATE-SOUNDCLOUD] Segunda fuente de audio (rescate tras
+  // YouTube). Solo config, sin llamadas de red: el cliente sabe si
+  // el rescate está encendido y con qué límites. Apagado por
+  // defecto (soundcloud.enabled=false).
+  soundcloud: {
+    enabled: Boolean(soundcloud?.enabled),
+    searchCount: Number(soundcloud?.search_count ?? soundcloud?.searchCount ?? 5) || 5,
+    minBitrateKbps: Number(soundcloud?.min_bitrate_kbps ?? soundcloud?.minBitrateKbps ?? 128) || 128,
+    maxDownloadAttempts: Number(soundcloud?.max_download_attempts ?? soundcloud?.maxDownloadAttempts ?? 2) || 2,
+  },
+  // [#RESCATE-DEEZER] Rescate vía Deemix en Docker. El estado
+  // (available/containerRunning/reasonCode/checkedAt) lo resuelve
+  // el llamador con `deezerStatus()` (docker inspect + caché 30 s,
+  // sin red ni ARL); aquí solo se expone lo que ya trae, sin tocar
+  // la red. La ARL nunca aparece: no hay campo para ella. El
+  // estado solo dice si el contenedor corre, no si la sesión es
+  // válida (eso solo se sabe al descargar).
+  deezer: {
+    enabled: Boolean(deezerRescue?.enabled),
+    container: String(deezerRescue?.container ?? "deemix"),
+    musicDirConfigured: Boolean(deezerRescue?.music_dir),
+    available: deezerStatus?.available ?? null,
+    containerRunning: deezerStatus?.containerRunning ?? null,
+    reasonCode: deezerStatus?.reasonCode ?? null,
+    checkedAt: deezerStatus?.checkedAt ?? null,
+  },
+  // [#ORQUESTADOR-PARALELO] Evaluación en paralelo por pista.
+  // Solo config, sin llamadas de red. Apagado por defecto.
+  orchestrator: {
+    enabled: Boolean(orchestrator?.enabled),
+    parallelEvaluation: Boolean(orchestrator?.parallel_evaluation ?? true),
+    tier2Enabled: Boolean(orchestrator?.tier2_enabled ?? true),
+    tier2MinPrimaryFailures: Number(orchestrator?.tier2_min_primary_failures ?? 2) || 2,
+    primaries: ["youtube", "deezer"],
+    tier2: ["soundcloud"],
   },
   limits: {
     maxPlaylistTracks,

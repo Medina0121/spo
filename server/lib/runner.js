@@ -253,8 +253,49 @@ function normalizeSummary(summary) {
   // cambiar la forma clásica en corridas sin bot-check.
   if (s.youtubeBotCheck) normalized.youtubeBotCheck = s.youtubeBotCheck;
   if (s.mediaTools) normalized.mediaTools = s.mediaTools;
+  // [#RESCATE-SOUNDCLOUD] Conteo de rescatadas por SoundCloud.
+  // Solo si el motor lo reportó (0 cuenta, null/ausente no): con
+  // `?? null` del llamador, Number(null) es 0 y un chequeo numérico
+  // solo lo añadiría siempre, cambiando la forma clásica.
+  if (s.soundcloudRescued != null)
+    normalized.soundcloudRescued = num(s.soundcloudRescued);
+  // [#RESCATE-DEEZER] Conteo de rescatadas por Deezer (mismo
+  // patrón: solo si el motor lo reportó, 0 cuenta).
+  if (s.deezerRescued != null)
+    normalized.deezerRescued = num(s.deezerRescued);
+  // [#ORQUESTADOR-PARALELO] Decisiones del orquestador y pendientes
+  // reintentables (mismo patrón: solo si el motor lo reportó).
+  if (s.orchestrator != null) normalized.orchestrator = s.orchestrator;
+  if (s.youtubeRetryable != null)
+    normalized.youtubeRetryable = num(s.youtubeRetryable);
   return normalized;
 }
+
+// [#ORQUESTADOR-PARALELO] Decisión waiting_window (DESIGN §2.5):
+// solo si alguna pista pendiente tiene youtubeRetryable === true Y
+// el egress está limitado (su reasonCode). Si ninguna pista trae el
+// campo (jobs viejos / camino legacy), se conserva la conducta
+// actual: cualquier código de egress en el summary, el error o
+// alguna pista. Exportada para tests.
+export const shouldWaitForEgress = ({ tracks = [], egressWait = null, thrown = null } = {}) => {
+  const egressCodes = ["YOUTUBE_EGRESS_LIMITED", "YOUTUBE_BOT_CHECK"];
+  const egressLimitedByState =
+    egressCodes.includes(egressWait?.reasonCode) ||
+    egressCodes.includes(thrown?.code) ||
+    egressCodes.includes(thrown?.reasonCode);
+  const hasRetryableInfo = tracks.some(
+    (t) => t.youtubeRetryable === true || t.youtubeRetryable === false,
+  );
+  if (hasRetryableInfo) {
+    return tracks.some(
+      (t) => t.youtubeRetryable === true && egressCodes.includes(t.reasonCode),
+    );
+  }
+  return (
+    egressLimitedByState ||
+    tracks.some((t) => egressCodes.includes(t.reasonCode))
+  );
+};
 
 // Reconstruye { tracks, summary } desde el last-run.json del job.
 // `progressTracks` aporta la fuente (official/reupload) que el reporte
@@ -321,6 +362,11 @@ export function buildJobReport(jobDir, progressTracks = []) {
         : (missing?.retryAfterSec ?? prev?.retryAfterSec ?? null),
       nextAttemptAt: file ? null : (missing?.nextAttemptAt ?? prev?.nextAttemptAt ?? null),
       egressId: file ? null : (missing?.egressId ?? prev?.egressId ?? null),
+      // [#ORQUESTADOR-PARALELO] Reintentable en la siguiente ventana
+      // de YouTube (last-run.json manda; progreso de respaldo).
+      youtubeRetryable: file
+        ? null
+        : (missing?.youtubeRetryable ?? prev?.youtubeRetryable ?? null),
       // [#SPLAY-PROGRESO] Portada del progreso en vivo; el reporte en
       // disco no la guarda. % final: 100 si hay archivo, null si no.
       coverUrl: prev?.coverUrl ?? t.coverUrl ?? null,
@@ -344,6 +390,7 @@ export function buildJobReport(jobDir, progressTracks = []) {
       retryAfterSec: t.retryAfterSec ?? null,
       nextAttemptAt: t.nextAttemptAt ?? null,
       egressId: t.egressId ?? null,
+      youtubeRetryable: t.youtubeRetryable ?? null,
       coverUrl: t.coverUrl ?? null,
       progress: t.progress ?? null,
     });
@@ -362,6 +409,14 @@ export function buildJobReport(jobDir, progressTracks = []) {
     youtubeBotCheck:
       report?.youtubeBotCheck ?? report?.summary?.youtubeBotCheck ?? null,
     mediaTools: report?.mediaTools ?? report?.summary?.mediaTools ?? null,
+    // [#RESCATE-SOUNDCLOUD] Conteo del motor (last-run.json).
+    soundcloudRescued: report?.summary?.soundcloudRescued ?? null,
+    // [#RESCATE-DEEZER] Conteo del motor (last-run.json).
+    deezerRescued: report?.summary?.deezerRescued ?? null,
+    // [#ORQUESTADOR-PARALELO] Decisiones y pendientes reintentables
+    // del motor (last-run.json).
+    orchestrator: report?.summary?.orchestrator ?? null,
+    youtubeRetryable: report?.summary?.youtubeRetryable ?? null,
   });
 
   // [#SPLAY-PROGRESO] Colección desde el reporte (respaldo si el
@@ -1021,12 +1076,7 @@ export function createRunner({
       error = errorDetail;
     }
     const egressWait = v2Result?.operation?.youtubeBotCheck ?? summary?.youtubeBotCheck ?? null;
-    const egressCodes = ["YOUTUBE_EGRESS_LIMITED", "YOUTUBE_BOT_CHECK"];
-    const egressLimited =
-      egressCodes.includes(egressWait?.reasonCode) ||
-      egressCodes.includes(thrown?.code) ||
-      egressCodes.includes(thrown?.reasonCode) ||
-      tracks.some((t) => egressCodes.includes(t.reasonCode));
+    const egressLimited = shouldWaitForEgress({ tracks, egressWait, thrown });
     const waitTrack = tracks
       .filter((t) => t.nextAttemptAt)
       .sort((a, b) => a.nextAttemptAt.localeCompare(b.nextAttemptAt))[0] ?? null;

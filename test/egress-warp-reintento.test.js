@@ -261,3 +261,107 @@ describe("job egress-limited: waiting_window persistente y reanuda", () => {
     }
   });
 });
+
+describe("waiting_window con youtubeRetryable (orquestador paralelo, DESIGN §2.5)", () => {
+  const metaTracks = [
+    { song_id: "song-animals", name: "Animals", artists: ["Martin Garrix"], artist: "Martin Garrix", duration: 304, list_name: "Prueba" },
+    { song_id: "song-lasmanos", name: "Las Manos Quietas - 85 Versión", artists: ["Carlos Pérez"], artist: "Carlos Pérez", duration: 222, list_name: "Prueba" },
+  ];
+  const waitFor = async (jobStore, id, status, timeoutMs = 8000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const current = jobStore.get(id);
+      if (current.status === status) return current;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return jobStore.get(id);
+  };
+  const runJob = async ({ retryable }) => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "spo-wait-rt-"));
+    const jobStore = createJobStore(dataDir);
+    const nextAttemptAt = new Date(Date.now() + 900).toISOString();
+    let engineCalls = 0;
+    const engine = async ({ jobDir }) => {
+      engineCalls++;
+      if (engineCalls === 1) {
+        // Como el motor con el orquestador: cada pista trae su
+        // youtubeRetryable; el summary trae orchestrator.
+        fs.writeFileSync(
+          path.join(jobDir, "last-run.json"),
+          JSON.stringify({
+            summary: {
+              orchestrator: { enabled: true, decisions: 2, tier2Tracks: 0 },
+              youtubeRetryable: retryable ? 1 : 0,
+            },
+            perJob: [{ metadataTracks: metaTracks.map((t) => ({ name: t.name, artists: t.artists })) }],
+            missingTracks: [
+              { song_id: "song-animals", name: "Animals", artists: ["Martin Garrix"], reason: "YouTube está limitando las salidas disponibles.", reasonCode: "YOUTUBE_EGRESS_LIMITED", retryAfterSec: 1, nextAttemptAt, egressId: "warp", youtubeRetryable: retryable },
+              { song_id: "song-lasmanos", name: "Las Manos Quietas - 85 Versión", artists: ["Carlos Pérez"], reason: "Sin coincidencia en Deezer.", reasonCode: "DEEZER_NO_MATCH", youtubeRetryable: false },
+            ],
+            youtubeBotCheck: {
+              reasonCode: "YOUTUBE_EGRESS_LIMITED",
+              tracks: 1,
+              retryAfterSec: 1,
+              nextAttemptAt,
+              egressId: "warp",
+            },
+          }),
+        );
+        return { exitCode: 1 };
+      }
+      const folder = path.join(jobDir, "Prueba");
+      fs.mkdirSync(folder, { recursive: true });
+      fs.writeFileSync(path.join(folder, "Martin Garrix - Animals.opus"), "audio");
+      fs.writeFileSync(path.join(folder, "Carlos Pérez - Las Manos Quietas - 85 Versión.mp3"), "audio");
+      fs.writeFileSync(path.join(jobDir, "last-run.json"), JSON.stringify({ missingTracks: [] }));
+      return { exitCode: 0 };
+    };
+    const runner = createRunner({
+      jobStore,
+      engine,
+      operationDeps: {
+        fetchMetadata: async () => metaTracks,
+        fetchLyrics: async () => ({ provider: null, path: null }),
+      },
+    });
+    const job = jobStore.create("https://open.spotify.com/playlist/x", {
+      apiVersion: 2,
+      clientOperationId: `op-retryable-${retryable}`,
+      operation: { kind: "repair" },
+    });
+    jobStore.attachRequest(job.id, {
+      kind: "repair",
+      knownTracks: metaTracks.map((t) => ({ songId: t.song_id, state: "missing" })),
+      actions: metaTracks.map((t) => ({ songId: t.song_id, type: "download-missing" })),
+    });
+    runner.enqueue(job.id);
+    return { dataDir, jobStore, job, engineCalls: () => engineCalls, waitFor };
+  };
+
+  it("1 reintentable + 1 terminal → waiting_window (no failed)", async () => {
+    const { dataDir, jobStore, job, waitFor } = await runJob({ retryable: true });
+    try {
+      const waiting = await waitFor(jobStore, job.id, "waiting_window");
+      assert.equal(waiting.status, "waiting_window");
+      assert.equal(waiting.errorCode, "YOUTUBE_EGRESS_LIMITED");
+      assert.equal(waiting.egressId, "warp");
+      assert.ok(Date.parse(waiting.nextAttemptAt) > Date.now() - 1000);
+      const done = await waitFor(jobStore, job.id, "done");
+      assert.equal(done.status, "done");
+    } finally {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("0 reintentables (con código de egress en el summary) → failed, sin espera", async () => {
+    const { dataDir, jobStore, job, waitFor } = await runJob({ retryable: false });
+    try {
+      const failed = await waitFor(jobStore, job.id, "failed");
+      assert.equal(failed.status, "failed");
+      assert.notEqual(failed.status, "waiting_window");
+      assert.equal(failed.nextAttemptAt, null);
+    } finally {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});

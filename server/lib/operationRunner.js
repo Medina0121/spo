@@ -73,6 +73,9 @@ const plannedTrack = (meta, planEntry) => ({
   retryAfterSec: null,
   nextAttemptAt: null,
   egressId: null,
+  // [#ORQUESTADOR-PARALELO] Reintentable en la siguiente ventana
+  // de YouTube (del missingTracks del motor; null = sin dato).
+  youtubeRetryable: null,
   progress: planEntry.action === "none" ? 100 : 0,
 });
 
@@ -264,6 +267,9 @@ export const executeOperation = async ({
 
   let operationMediaTools = null;
   let engineBotCheck = null;
+  // [#ORQUESTADOR-PARALELO] Decisiones del orquestador según el
+  // reporte del motor (null = el motor no lo reportó).
+  let engineOrchestrator = null;
   const finish = (exitCode) => {
     const result = summarizeOperation(tracks);
     const botTracks = tracks.filter(
@@ -310,6 +316,13 @@ export const executeOperation = async ({
       operation: result,
       ...(youtubeBotCheck ? { youtubeBotCheck } : {}),
       ...(operationMediaTools ? { mediaTools: operationMediaTools } : {}),
+      // [#ORQUESTADOR-PARALELO] Decisiones del orquestador y
+      // pendientes reintentables (solo si hay dato: sin el campo,
+      // la forma clásica no cambia).
+      ...(engineOrchestrator ? { orchestrator: engineOrchestrator } : {}),
+      ...(tracks.some((t) => t.youtubeRetryable === true || t.youtubeRetryable === false)
+        ? { youtubeRetryable: tracks.filter((t) => t.youtubeRetryable === true).length }
+        : {}),
     };
     const operation = {
       kind,
@@ -417,6 +430,8 @@ export const executeOperation = async ({
     const lastRun = readJsonIfExists(path.join(jobDir, "last-run.json"));
     engineBotCheck =
       result?.summary?.youtubeBotCheck ?? lastRun?.youtubeBotCheck ?? null;
+    engineOrchestrator =
+      result?.summary?.orchestrator ?? lastRun?.summary?.orchestrator ?? null;
     if (!operationMediaTools && lastRun?.mediaTools) {
       operationMediaTools = lastRun.mediaTools;
     }
@@ -452,6 +467,7 @@ export const executeOperation = async ({
         track.retryAfterSec = null;
         track.nextAttemptAt = null;
         track.egressId = null;
+        track.youtubeRetryable = null;
       } else {
         track.status = "failed";
         track.progress = null;
@@ -461,6 +477,7 @@ export const executeOperation = async ({
         track.retryAfterSec = missing?.retryAfterSec ?? null;
         track.nextAttemptAt = missing?.nextAttemptAt ?? null;
         track.egressId = missing?.egressId ?? null;
+        track.youtubeRetryable = missing?.youtubeRetryable ?? null;
         track.lyricsState = track.lyricsState === "unknown" ? "none" : track.lyricsState;
       }
       emit({ type: "track", track: { ...track } });

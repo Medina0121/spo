@@ -201,6 +201,48 @@ const DEFAULTS = {
     // que ya se descarga; 9 (FLAC) exige HiFi de pago.
     quality: 3,
   },
+  // [#RESCATE-SOUNDCLOUD] Segunda fuente de audio tras YouTube.
+  // Sin login, sin cookies, sin cuenta: yt-dlp acuña su propio
+  // client_id. Apagado por defecto: solo corre si Toon lo enciende
+  // (reversible con restart). Sin credenciales que guardar.
+  soundcloud: {
+    enabled: false,
+    search_count: 5,
+    min_bitrate_kbps: 128,
+    max_download_attempts: 2,
+  },
+  // [#RESCATE-DEEZER] Segunda fuente principal vía Deemix en
+  // Docker (imagen ghcr.io/bambanah/deemix, contenedor "deemix",
+  // UI local en 6595). La ARL vive DENTRO de Deemix (su Settings),
+  // nunca en este config ni en código ni en logs: ponerla aquí es
+  // error duro de config (ver #validate). Apagado por defecto.
+  // max_downloads_per_run: tope de descargas Deemix por corrida,
+  // guarda de ARL (0 = sin tope).
+  deezer_rescue: {
+    enabled: false,
+    container: "deemix",
+    music_dir: "~/deemix/music",
+    search_count: 5,
+    min_bitrate_kbps: 128,
+    max_download_attempts: 2,
+    timeout_ms: 300000,
+    max_downloads_per_run: 100,
+  },
+  // [#ORQUESTADOR-PARALELO] Evaluación en paralelo por pista:
+  // YouTube + Deezer como primarios, SoundCloud solo 2º nivel
+  // (umbral tier2_min_primary_failures). Apagado por defecto: con
+  // enabled:false el pipeline clásico queda intacto. ledger_path
+  // vacío = default por entorno (server/data en servidor,
+  // paths.log en CLI).
+  orchestrator: {
+    enabled: false,
+    parallel_evaluation: true,
+    tier2_enabled: true,
+    tier2_min_primary_failures: 2,
+    tier2_max_tracks_per_run: 50,
+    max_download_attempts_per_track: 2,
+    ledger_path: "",
+  },
   logging: { level: "info", file: "spotify-dl.log" },
   // [#MEJORAS-7] paths.cache: carpeta de los cachés de disco
   // (metadata/search/enriquecimiento). "" = no configurada → cae a
@@ -330,7 +372,7 @@ export class Config {
   }
 
   #validate() {
-    for (const key of ["spotify", "paths", "logging", "deezer", "server", "library", "youtube", "watch", "source_reputation", "whisper", "silence", "spectrum"]) {
+    for (const key of ["spotify", "paths", "logging", "deezer", "soundcloud", "server", "library", "youtube", "watch", "source_reputation", "whisper", "silence", "spectrum"]) {
       if (!this.#config[key]) {
         throw new AppError(`Falta la sección "${key}"`, "INVALID_CONFIG");
       }
@@ -431,6 +473,9 @@ export class Config {
     checkKeys(this.#rawUser, Object.keys(DEFAULTS), "");
     checkKeys(this.#rawUser.spotify, spotifyKnown, "spotify.");
     checkKeys(this.#rawUser.deezer, Object.keys(DEFAULTS.deezer), "deezer.");
+    checkKeys(this.#rawUser.soundcloud, Object.keys(DEFAULTS.soundcloud), "soundcloud.");
+    checkKeys(this.#rawUser.deezer_rescue, Object.keys(DEFAULTS.deezer_rescue), "deezer_rescue.");
+    checkKeys(this.#rawUser.orchestrator, Object.keys(DEFAULTS.orchestrator), "orchestrator.");
     checkKeys(this.#rawUser.paths, Object.keys(DEFAULTS.paths), "paths.");
     checkKeys(this.#rawUser.logging, Object.keys(DEFAULTS.logging), "logging.");
     checkKeys(this.#rawUser.server, Object.keys(DEFAULTS.server), "server.");
@@ -630,6 +675,112 @@ export class Config {
     if (![1, 3, 9].includes(Number(this.#config.deezer.quality))) {
       errors.push(
         `deezer.quality inválido: ${this.#config.deezer.quality} (usa 1, 3, o 9)`,
+      );
+    }
+
+    // [#RESCATE-SOUNDCLOUD] Rangos del bloque soundcloud.
+    const scCount = Number(this.#config.soundcloud.search_count);
+    if (!Number.isInteger(scCount) || scCount < 1 || scCount > 10) {
+      errors.push(
+        `soundcloud.search_count inválido: ${this.#config.soundcloud.search_count} (usa un entero 1-10)`,
+      );
+    }
+    const scBitrate = Number(this.#config.soundcloud.min_bitrate_kbps);
+    if (!Number.isInteger(scBitrate) || scBitrate < 96 || scBitrate > 320) {
+      errors.push(
+        `soundcloud.min_bitrate_kbps inválido: ${this.#config.soundcloud.min_bitrate_kbps} (usa un entero 96-320)`,
+      );
+    }
+    const scAttempts = Number(this.#config.soundcloud.max_download_attempts);
+    if (!Number.isInteger(scAttempts) || scAttempts < 1 || scAttempts > 3) {
+      errors.push(
+        `soundcloud.max_download_attempts inválido: ${this.#config.soundcloud.max_download_attempts} (usa un entero 1-3)`,
+      );
+    }
+
+    // [#RESCATE-DEEZER] Rangos del bloque deezer_rescue. La ARL
+    // NUNCA va en config.json: vive dentro de Deemix (su Settings).
+    // Si alguien la escribe aquí, el arranque falla a propósito.
+    const dz = this.#config.deezer_rescue ?? {};
+    if (dz.arl !== undefined && String(dz.arl).trim() !== "") {
+      errors.push(
+        "deezer_rescue.arl no debe ir en config.json: la ARL vive dentro de Deemix (su Settings), no en este archivo ni en logs",
+      );
+    }
+    const dzCount = Number(dz.search_count);
+    if (!Number.isInteger(dzCount) || dzCount < 1 || dzCount > 10) {
+      errors.push(
+        `deezer_rescue.search_count inválido: ${dz.search_count} (usa un entero 1-10)`,
+      );
+    }
+    const dzBitrate = Number(dz.min_bitrate_kbps);
+    if (!Number.isInteger(dzBitrate) || dzBitrate < 96 || dzBitrate > 320) {
+      errors.push(
+        `deezer_rescue.min_bitrate_kbps inválido: ${dz.min_bitrate_kbps} (usa un entero 96-320)`,
+      );
+    }
+    const dzAttempts = Number(dz.max_download_attempts);
+    if (!Number.isInteger(dzAttempts) || dzAttempts < 1 || dzAttempts > 3) {
+      errors.push(
+        `deezer_rescue.max_download_attempts inválido: ${dz.max_download_attempts} (usa un entero 1-3)`,
+      );
+    }
+    const dzTimeout = Number(dz.timeout_ms);
+    if (!Number.isInteger(dzTimeout) || dzTimeout < 60_000 || dzTimeout > 900_000) {
+      errors.push(
+        `deezer_rescue.timeout_ms inválido: ${dz.timeout_ms} (usa un entero 60000-900000)`,
+      );
+    }
+    const dzMaxRun = Number(dz.max_downloads_per_run);
+    if (!Number.isInteger(dzMaxRun) || dzMaxRun < 0 || dzMaxRun > 300) {
+      errors.push(
+        `deezer_rescue.max_downloads_per_run inválido: ${dz.max_downloads_per_run} (usa un entero 0-300, 0 = sin tope)`,
+      );
+    }
+    if (typeof dz.container !== "string" || dz.container.trim() === "") {
+      errors.push("deezer_rescue.container inválido: usa el nombre del contenedor Deemix (p. ej. \"deemix\")");
+    }
+    if (typeof dz.music_dir !== "string" || dz.music_dir.trim() === "") {
+      errors.push("deezer_rescue.music_dir inválido: usa la carpeta de música de Deemix (p. ej. \"~/deemix/music\")");
+    }
+
+    // [#ORQUESTADOR-PARALELO] Rangos del bloque orchestrator. La
+    // ARL tampoco va aquí: cualquier clave de credencial bajo
+    // orchestrator es error duro, igual que en deezer_rescue.
+    const oc = this.#config.orchestrator ?? {};
+    if (oc.arl !== undefined && String(oc.arl).trim() !== "") {
+      errors.push(
+        "orchestrator.arl no debe ir en config.json: la ARL vive dentro de Deemix (su Settings), no en este archivo ni en logs",
+      );
+    }
+    for (const flag of ["parallel_evaluation", "tier2_enabled"]) {
+      if (typeof oc[flag] !== "boolean") {
+        errors.push(
+          `orchestrator.${flag} inválido: ${oc[flag]} (usa true o false)`,
+        );
+      }
+    }
+    const ocThreshold = Number(oc.tier2_min_primary_failures);
+    if (!Number.isInteger(ocThreshold) || ocThreshold < 1 || ocThreshold > 5) {
+      errors.push(
+        `orchestrator.tier2_min_primary_failures inválido: ${oc.tier2_min_primary_failures} (usa un entero 1-5)`,
+      );
+    }
+    const ocTier2Tracks = Number(oc.tier2_max_tracks_per_run);
+    if (!Number.isInteger(ocTier2Tracks) || ocTier2Tracks < 1 || ocTier2Tracks > 300) {
+      errors.push(
+        `orchestrator.tier2_max_tracks_per_run inválido: ${oc.tier2_max_tracks_per_run} (usa un entero 1-300)`,
+      );
+    }
+    const ocAttempts = Number(oc.max_download_attempts_per_track);
+    if (!Number.isInteger(ocAttempts) || ocAttempts < 1 || ocAttempts > 2) {
+      errors.push(
+        `orchestrator.max_download_attempts_per_track inválido: ${oc.max_download_attempts_per_track} (usa un entero 1-2)`,
+      );
+    }
+    if (typeof oc.ledger_path !== "string") {
+      errors.push(
+        `orchestrator.ledger_path inválido: ${oc.ledger_path} (usa una ruta o "" para el default)`,
       );
     }
 
