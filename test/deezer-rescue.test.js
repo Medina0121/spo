@@ -503,6 +503,148 @@ describe("Deezer rescate: descarga, localización y verificación", () => {
   });
 });
 
+describe("Deezer rescate: archivo existente en staging (salto de Deemix)", () => {
+  const meta = { artist: "Martin Garrix", title: "Animals", duration: 10 };
+  const expectedName = "Martin Garrix - Animals.mp3";
+
+  it("(a) Archivo existente + descarga exitosa → se reclama el nuevo y el viejo queda en .spo-respaldo con su contenido", async () => {
+    const staging = tmpDir("spo-dz-staging-");
+    const logger = mkLogger();
+    const oldPath = path.join(staging, expectedName);
+    makeMp3(oldPath, { durationSec: 5 });
+    const oldSize = fs.statSync(oldPath).size;
+    fs.utimesSync(oldPath, new Date(Date.now() - 3600_000), new Date(Date.now() - 3600_000));
+    const dl = new DeezerRescueDownloader({
+      config: stubConfig({ "deezer_rescue.music_dir": staging }),
+      logger,
+      fetchJson: fetchJsonFor({}),
+    });
+    installProcessStub({
+      execBehavior: () => {
+        makeMp3(path.join(staging, expectedName), { durationSec: 10 });
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    const out = await dl.downloadCandidate({ id: 2102633427 }, staging, meta);
+    assert.equal(out.duration, 10, "se reclamó el archivo nuevo, no el viejo de 5 s");
+    assert.equal(out.file, path.join(staging, expectedName));
+    const backup = path.join(staging, ".spo-respaldo", expectedName);
+    assert.ok(fs.existsSync(backup), "el viejo queda en .spo-respaldo/");
+    assert.equal(fs.statSync(backup).size, oldSize, "el respaldo conserva el contenido viejo");
+    assert.ok(
+      logger.lines.some((l) => l.includes(".spo-respaldo") && l.includes(expectedName)),
+      "la ruta del respaldo queda registrada en el log",
+    );
+  });
+
+  it("(b) Archivo existente + exec fallido → el viejo queda restaurado en su lugar", async () => {
+    const staging = tmpDir("spo-dz-staging-");
+    const oldPath = path.join(staging, expectedName);
+    makeMp3(oldPath, { durationSec: 5 });
+    const oldSize = fs.statSync(oldPath).size;
+    fs.utimesSync(oldPath, new Date(Date.now() - 3600_000), new Date(Date.now() - 3600_000));
+    const dl = new DeezerRescueDownloader({
+      config: stubConfig({ "deezer_rescue.music_dir": staging }),
+      logger: silentLogger,
+      fetchJson: fetchJsonFor({}),
+    });
+    installProcessStub({
+      execBehavior: () => {
+        const err = new AppError("deemix: boom", "PROCESS_EXIT_ERROR");
+        err.stdout = "";
+        err.stderr = "deemix: boom";
+        err.exitCode = 1;
+        throw err;
+      },
+    });
+    await assert.rejects(
+      () => dl.downloadCandidate({ id: 2102633427 }, staging, meta),
+      (err) => err.code === "DEEZER_DOWNLOAD_FAILED",
+    );
+    assert.ok(fs.existsSync(oldPath), "el viejo vuelve a su nombre original");
+    assert.equal(fs.statSync(oldPath).size, oldSize, "el contenido restaurado es el viejo");
+    const backupDir = path.join(staging, ".spo-respaldo");
+    assert.deepEqual(fs.existsSync(backupDir) ? fs.readdirSync(backupDir) : [], [], "no queda respaldo colgado");
+  });
+
+  it("(b2) Archivo existente + audio inválido → el viejo se restaura y el archivo malo se elimina del nombre esperado", async () => {
+    const staging = tmpDir("spo-dz-staging-");
+    const oldPath = path.join(staging, expectedName);
+    makeMp3(oldPath, { durationSec: 5 });
+    const oldSize = fs.statSync(oldPath).size;
+    fs.utimesSync(oldPath, new Date(Date.now() - 3600_000), new Date(Date.now() - 3600_000));
+    const dl = new DeezerRescueDownloader({
+      config: stubConfig({ "deezer_rescue.music_dir": staging }),
+      logger: silentLogger,
+      fetchJson: fetchJsonFor({}),
+    });
+    installProcessStub({
+      execBehavior: () => {
+        makeMp3(path.join(staging, expectedName), { durationSec: 10, bitrateKbps: 64 });
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await assert.rejects(
+      () => dl.downloadCandidate({ id: 2102633427 }, staging, meta),
+      (err) => err.code === "DEEZER_BAD_AUDIO",
+    );
+    assert.ok(fs.existsSync(oldPath), "el viejo vuelve a su nombre original");
+    assert.equal(fs.statSync(oldPath).size, oldSize, "el contenido restaurado es el viejo (5 s), no el malo de 64 kbps");
+    const backupDir = path.join(staging, ".spo-respaldo");
+    assert.deepEqual(fs.existsSync(backupDir) ? fs.readdirSync(backupDir) : [], [], "no queda respaldo colgado");
+  });
+
+  it("(c) Sin archivo existente → sin cambios: no se crea .spo-respaldo y la descarga procede igual", async () => {
+    const staging = tmpDir("spo-dz-staging-");
+    const dl = new DeezerRescueDownloader({
+      config: stubConfig({ "deezer_rescue.music_dir": staging }),
+      logger: silentLogger,
+      fetchJson: fetchJsonFor({}),
+    });
+    installProcessStub({
+      execBehavior: () => {
+        makeMp3(path.join(staging, expectedName), { durationSec: 10 });
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    const out = await dl.downloadCandidate({ id: 2102633427 }, staging, meta);
+    assert.equal(out.duration, 10);
+    assert.equal(fs.existsSync(path.join(staging, ".spo-respaldo")), false, "sin existente no hay respaldo");
+  });
+
+  it("Respaldo con colisión de nombre: el respaldo previo no se pisa, el nuevo lleva sufijo con timestamp", async () => {
+    const staging = tmpDir("spo-dz-staging-");
+    const backupDir = path.join(staging, ".spo-respaldo");
+    fs.mkdirSync(backupDir, { recursive: true });
+    fs.writeFileSync(path.join(backupDir, expectedName), "respaldo previo");
+    const oldPath = path.join(staging, expectedName);
+    makeMp3(oldPath, { durationSec: 5 });
+    const oldSize = fs.statSync(oldPath).size;
+    const dl = new DeezerRescueDownloader({
+      config: stubConfig({ "deezer_rescue.music_dir": staging }),
+      logger: silentLogger,
+      fetchJson: fetchJsonFor({}),
+    });
+    installProcessStub({
+      execBehavior: () => {
+        makeMp3(path.join(staging, expectedName), { durationSec: 10 });
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    const out = await dl.downloadCandidate({ id: 2102633427 }, staging, meta);
+    assert.equal(out.duration, 10);
+    assert.equal(
+      fs.readFileSync(path.join(backupDir, expectedName), "utf8"),
+      "respaldo previo",
+      "el respaldo previo no se pisa",
+    );
+    const others = fs.readdirSync(backupDir).filter((n) => n !== expectedName);
+    assert.equal(others.length, 1, "un solo respaldo nuevo con sufijo");
+    assert.ok(others[0].startsWith(`${expectedName}.`), `sufijo con timestamp: ${others[0]}`);
+    assert.equal(fs.statSync(path.join(backupDir, others[0])).size, oldSize, "el respaldo nuevo es el viejo");
+  });
+});
+
 describe("Deezer rescate: errores, contrato y auditoría", () => {
   it("Contenedor caído: docker inspect exit != 0 → DEEMIX_DOWN; el segundo intento falla rápido sin spawnear docker (memoización)", async () => {
     const staging = tmpDir("spo-dz-staging-");
