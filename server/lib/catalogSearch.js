@@ -124,6 +124,46 @@ export const searchCatalog = async ({
   return { type, query, results: rows.map(normalize).filter(Boolean) };
 };
 
+// «Lo más escuchado» para Buscar sin buscar: chart público de
+// Deezer (/chart/0/tracks, sin cuenta). Caché en memoria del
+// servidor: el chart cambia lento y cada apertura de la pestaña no
+// debe gastar cuota pública. Si Deezer falla y hay caché vencida,
+// se sirve la vencida (mejor lista de hace una hora que pantalla
+// muerta); sin caché, el error tipado de siempre.
+export const CHART_CACHE_MS = 30 * 60 * 1000;
+let chartCache = null;
+
+export const catalogChart = async ({
+  limit = 25,
+  fetchFn = defaultFetch,
+  now = Date.now(),
+} = {}) => {
+  const capped = Math.min(50, Math.max(1, Math.floor(Number(limit)) || 25));
+  if (chartCache && now - chartCache.at < CHART_CACHE_MS) {
+    return { results: chartCache.results.slice(0, capped), cached: true };
+  }
+  try {
+    const body = await fetchJson(
+      fetchFn,
+      `${DEEZER_API}/chart/0/tracks?limit=${capped}`,
+    );
+    const rows = Array.isArray(body.data) ? body.data : [];
+    const results = rows.map(normalizeCatalogTrack).filter(Boolean);
+    chartCache = { at: now, results };
+    return { results, cached: false };
+  } catch (err) {
+    if (chartCache) {
+      return { results: chartCache.results.slice(0, capped), cached: true };
+    }
+    throw err;
+  }
+};
+
+// Solo para tests: la caché es estado del proceso.
+export const resetChartCache = () => {
+  chartCache = null;
+};
+
 const validId = (id) => Number.isInteger(Number(id)) && Number(id) > 0;
 
 export const catalogAlbumTracks = async ({ albumId, fetchFn = defaultFetch } = {}) => {

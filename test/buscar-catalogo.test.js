@@ -7,6 +7,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  catalogChart,
+  resetChartCache,
   searchCatalog,
   catalogAlbumTracks,
   validateSearchTrack,
@@ -86,6 +88,34 @@ describe("catalogSearch", () => {
       durationSec: 304, previewUrl: "https://x",
     });
     assert.equal(bad.ok, false);
+  });
+});
+
+describe("catalogChart (lo más escuchado)", () => {
+  it("normaliza el chart y cachea 30 min sin volver a llamar", async () => {
+    resetChartCache();
+    let calls = 0;
+    const spy = async (url) => { calls += 1; assert.match(url, /\/chart\/0\/tracks/); return fakeFetch(url); };
+    const first = await catalogChart({ fetchFn: spy, now: 1000 });
+    assert.equal(first.results[0].title, "Animals");
+    assert.equal(first.cached, false);
+    const second = await catalogChart({ fetchFn: spy, now: 1000 + 10 * 60 * 1000 });
+    assert.equal(second.cached, true);
+    assert.equal(calls, 1);
+  });
+
+  it("con caché vencida y Deezer caído sirve la vencida; sin caché, error tipado", async () => {
+    resetChartCache();
+    const down = async () => { throw new Error("red caída"); };
+    await assert.rejects(
+      catalogChart({ fetchFn: down, now: 0 }),
+      (err) => err.code === "CATALOG_SEARCH_FAILED",
+    );
+    await catalogChart({ fetchFn: fakeFetch, now: 0 });
+    const stale = await catalogChart({ fetchFn: down, now: 60 * 60 * 1000 });
+    assert.equal(stale.cached, true);
+    assert.equal(stale.results.length, 1);
+    resetChartCache();
   });
 });
 

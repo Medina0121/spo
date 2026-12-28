@@ -42,6 +42,7 @@ import { createJobsRouter } from "./routes/jobs.js";
 import {
   catalogAlbumTracks,
   catalogArtistTop,
+  catalogChart,
   searchCatalog,
 } from "./lib/catalogSearch.js";
 import { createRateLimiter } from "./lib/rateLimit.js";
@@ -283,6 +284,11 @@ export const createApp = ({ dataDir, engine, musicDir, accessCode, accessCodes, 
     }
   };
   const catalogDeps = catalogFetchFn ? { fetchFn: catalogFetchFn } : {};
+  // Antes de /api/search a secas no hace falta orden (rutas distintas),
+  // pero queda junto: chart para Buscar vacío, misma auth y tope.
+  app.get("/api/search/chart", catalogHandler((req) =>
+    catalogChart({ limit: req.query.limit, ...catalogDeps }),
+  ));
   app.get("/api/search", catalogHandler((req) =>
     searchCatalog({ q: req.query.q, type: req.query.type ?? "track", limit: req.query.limit, ...catalogDeps }),
   ));
