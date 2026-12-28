@@ -74,7 +74,10 @@ import {
   DEFAULT_MAX_PLAYLIST_TRACKS,
   DEFAULT_MIN_FREE_DISK_MB,
   DEFAULT_JOB_TIMEOUT_MS,
+  DEFAULT_MAX_ACTIVE_JOBS_GLOBAL,
+  DEFAULT_MAX_ACTIVE_JOBS_PER_PRINCIPAL,
   MB_BYTES,
+  checkActiveJobLimits,
   checkDiskSpace,
   checkTrackCount,
   estimateEtaMs,
@@ -82,6 +85,7 @@ import {
   deadlineAtIso,
 } from "../lib/limits.js";
 import { getFreeDiskBytes } from "../lib/runner.js";
+import { validateSearchTrack } from "../lib/catalogSearch.js";
 import SpotifyMetadata from "../../src/spotify/SpotifyMetadata.js";
 import {
   LOCAL_PRINCIPAL,
@@ -200,6 +204,8 @@ export function createJobsRouter({
   // del dataDir.
   maxJobMb = DEFAULT_MAX_JOB_MB,
   minFreeDiskMb = DEFAULT_MIN_FREE_DISK_MB,
+  maxActiveJobsPerPrincipal = DEFAULT_MAX_ACTIVE_JOBS_PER_PRINCIPAL,
+  maxActiveJobsGlobal = DEFAULT_MAX_ACTIVE_JOBS_GLOBAL,
   statfsFn = fs.statfsSync,
 }) {
   const router = express.Router();
@@ -245,6 +251,70 @@ export function createJobsRouter({
   router.post("/", async (req, res) => {
     const principal = req.principal ?? LOCAL_PRINCIPAL;
     const body = req.body ?? {};
+    // Pista de Buscar: metadata de catálogo validada, sin URL de
+    // Spotify. Mismo cupo de activos y misma cola que el resto.
+    if (body.searchTrack !== undefined) {
+      const validated = validateSearchTrack(body.searchTrack);
+      if (!validated.ok) {
+        return res.status(400).json({
+          error: validated.error,
+          errorCode: validated.errorCode,
+          errorDetail: validated.error,
+        });
+      }
+      const { searchTrack, clientOperationId } = validated;
+      if (clientOperationId) {
+        const existing = jobStore.list().find(
+          (j) =>
+            j.clientOperationId === clientOperationId &&
+            (j.ownerPrincipal ?? LOCAL_PRINCIPAL) === principal,
+        );
+        if (existing) {
+          return res.status(200).json({
+            id: existing.id, status: existing.status, url: existing.url,
+            createdAt: existing.createdAt, position: runner.position(existing.id),
+            deduplicated: true,
+          });
+        }
+      }
+      const activeSame = jobStore.list().find(
+        (j) =>
+          j.searchTrack?.deezerId === searchTrack.deezerId &&
+          ["queued", "running", "downloading", "waiting_window", "egress_limited"].includes(j.status) &&
+          (j.ownerPrincipal ?? LOCAL_PRINCIPAL) === principal,
+      );
+      if (activeSame) {
+        return res.status(200).json({
+          id: activeSame.id, status: activeSame.status, url: activeSame.url,
+          createdAt: activeSame.createdAt, position: runner.position(activeSame.id),
+          deduplicated: true,
+        });
+      }
+      const activeCheck = checkActiveJobLimits({
+        jobs: jobStore.list(),
+        principal,
+        maxPerPrincipal: maxActiveJobsPerPrincipal,
+        maxGlobal: maxActiveJobsGlobal,
+      });
+      if (!activeCheck.ok) {
+        return res.status(429).json({
+          error: activeCheck.detail,
+          errorCode: activeCheck.code,
+          errorDetail: activeCheck.detail,
+          activeMine: activeCheck.activeMine,
+          activeGlobal: activeCheck.activeGlobal,
+        });
+      }
+      const job = jobStore.create(
+        `https://www.deezer.com/track/${searchTrack.deezerId}`,
+        { ownerPrincipal: principal, apiVersion: 1, clientOperationId, searchTrack },
+      );
+      const position = runner.enqueue(job.id);
+      return res.status(201).json({
+        id: job.id, status: "queued", url: job.url,
+        createdAt: job.createdAt, position, deduplicated: false,
+      });
+    }
     // API v2 si trae apiVersion/operation; si no, job clásico {url}
     // de siempre (compatibilidad total con S!Play/web actuales).
     const isV2 = body.apiVersion !== undefined || body.operation !== undefined;
@@ -441,6 +511,27 @@ export function createJobsRouter({
           "Tope de disco: no se pudo medir el espacio libre, se encola sin verificar.",
         );
       }
+    }
+
+    // Tope de activos+cola por principal y global. Va justo antes
+    // de crear, en el tramo síncrono tras el preflight: dos POST en
+    // paralelo no pueden pasar ambos el chequeo y crear de más.
+    // La idempotencia/dedupe de arriba ya devolvió el job existente
+    // sin consumir cupo. check también cuenta: ocupa la cola igual.
+    const activeCheck = checkActiveJobLimits({
+      jobs: jobStore.list(),
+      principal,
+      maxPerPrincipal: maxActiveJobsPerPrincipal,
+      maxGlobal: maxActiveJobsGlobal,
+    });
+    if (!activeCheck.ok) {
+      return res.status(429).json({
+        error: activeCheck.detail,
+        errorCode: activeCheck.code,
+        errorDetail: activeCheck.detail,
+        activeMine: activeCheck.activeMine,
+        activeGlobal: activeCheck.activeGlobal,
+      });
     }
 
     const job = jobStore.create(canonical, {

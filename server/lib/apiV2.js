@@ -21,6 +21,11 @@
 // dueño del job es un principal derivado con HMAC (ver abajo).
 
 import crypto from "node:crypto";
+import { arlSessionStatus } from "./arlExpiry.js";
+import {
+  DEFAULT_MAX_ACTIVE_JOBS_GLOBAL,
+  DEFAULT_MAX_ACTIVE_JOBS_PER_PRINCIPAL,
+} from "./limits.js";
 
 export const API_VERSION = 2;
 export const OPERATIONS = ["download", "check", "refresh", "repair"];
@@ -468,6 +473,9 @@ export const buildCapabilities = ({
   deezerRescue = null,
   deezerStatus = null,
   orchestrator = null,
+  maxActiveJobsPerPrincipal = DEFAULT_MAX_ACTIVE_JOBS_PER_PRINCIPAL,
+  maxActiveJobsGlobal = DEFAULT_MAX_ACTIVE_JOBS_GLOBAL,
+  now = Date.now(),
 }) => ({
   apiVersion: API_VERSION,
   operations: [...OPERATIONS],
@@ -502,6 +510,10 @@ export const buildCapabilities = ({
     // config: el rescate existe aunque esté apagado.
     orchestratorParallel: true,
     deezerRescue: true,
+    deezerSessionExpiry: true,
+    perPrincipalActiveJobLimit: true,
+    catalogSearch: true,
+    catalogPreview: true,
     soundcloudRescue: true,
   },
   // Herramientas reales del servidor. Sin ffprobe la descarga
@@ -574,6 +586,11 @@ export const buildCapabilities = ({
     containerRunning: deezerStatus?.containerRunning ?? null,
     reasonCode: deezerStatus?.reasonCode ?? null,
     checkedAt: deezerStatus?.checkedAt ?? null,
+    // Vencimiento ESTIMADO de la sesión de rescate desde la fecha
+    // configurada (nunca el valor de la ARL): state ok | expiring |
+    // expired | not-configured | invalid | disabled. Sin fecha no
+    // hay aviso falso; el cliente avisa solo en expiring/expired.
+    session: arlSessionStatus({ deezerRescue: deezerRescue ?? {}, now }),
   },
   // [#ORQUESTADOR-PARALELO] Evaluación en paralelo por pista.
   // Solo config, sin llamadas de red. Apagado por defecto.
@@ -594,5 +611,7 @@ export const buildCapabilities = ({
     maxJobMb,
     minFreeDiskMb,
     maxJobsPerHourPerIp: 10,
+    maxActiveJobsPerPrincipal,
+    maxActiveJobsGlobal,
   },
 });

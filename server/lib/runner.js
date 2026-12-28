@@ -476,7 +476,7 @@ const metadataProgressText = (progress) => {
 // emite una línea en la terminal; si no responde o no hay proxy
 // configurado, el job sigue sin proxy y también se avisa. Sin UI de
 // proxy: el visitante no configura nada.
-export async function realEngine({ url, jobDir, onProgress, signal, _run, sharedCacheDir = null, maxTrackSearchMs = DEFAULT_MAX_TRACK_SEARCH_MS, deezerEnrichTimeoutMs = DEFAULT_DEEZER_ENRICH_TIMEOUT_MS, onlySongIds = null, refreshMetadata = false, lyricsEnabled = true } = {}) {
+export async function realEngine({ url, searchTrack = null, jobDir, onProgress, signal, _run, sharedCacheDir = null, maxTrackSearchMs = DEFAULT_MAX_TRACK_SEARCH_MS, deezerEnrichTimeoutMs = DEFAULT_DEEZER_ENRICH_TIMEOUT_MS, onlySongIds = null, refreshMetadata = false, lyricsEnabled = true } = {}) {
   // [#MEJORAS-7] La caché del motor vive en la carpeta compartida,
   // no en la del job: sin esto cada job estrenaba cachés vacíos.
   const cacheDir = sharedCacheDir ?? resolveSharedCacheDir();
@@ -546,8 +546,18 @@ export async function realEngine({ url, jobDir, onProgress, signal, _run, shared
     level: "info",
   });
 
-  const run = _run ?? (await import("../../src/orchestrator.js")).run;
+  const orchestrator = _run ? null : await import("../../src/orchestrator.js");
+  const run = _run ?? orchestrator.run;
   const config = new Config({ configPath: jobConfigPath, env });
+  // Pista de Buscar: sin URL de Spotify; misma config de job y
+  // misma fase paralela (YouTube+Deezer, letra .lrc).
+  if (searchTrack) {
+    return orchestrator.downloadSingleTrack(searchTrack, {
+      config,
+      onProgress,
+      signal,
+    });
+  }
   // API v2: onlySongIds acota el pipeline al subconjunto planeado
   // (refresh/repair) y refreshMetadata fuerza metadata fresca.
   return run([url], {
@@ -694,7 +704,7 @@ export function createRunner({
   }
 
   function pump() {
-    if (processing) return;
+    if (processing || aborted) return;
     const id = queue.shift();
     if (!id) return;
     processing = true;
@@ -881,7 +891,18 @@ export function createRunner({
     let result = null;
     let thrown = null;
     try {
-      if (job.apiVersion === 2) {
+      if (job.searchTrack) {
+        result = await engine({
+          searchTrack: job.searchTrack,
+          url: job.url,
+          jobDir,
+          onProgress: handleProgress,
+          signal: currentController.signal,
+          sharedCacheDir,
+          maxTrackSearchMs,
+          deezerEnrichTimeoutMs,
+        });
+      } else if (job.apiVersion === 2) {
         const defaults = operationDeps.fetchMetadata
           ? {}
           : defaultFetchMetadata({ sharedCacheDir, metadataFetchFn });
@@ -979,10 +1000,14 @@ export function createRunner({
     let errorCode = null;
     let errorDetail = null;
     if (aborted) {
-      status = "error";
-      error = "Cancelado: el servidor se está apagando.";
-      errorCode = "JOB_ABORTED";
-      errorDetail = error;
+      // Apagado limpio (systemctl restart, SIGTERM): el job NO muere,
+      // vuelve a la cola persistente y el próximo arranque lo reanuda
+      // solo, igual que tras un apagón (jobStore). Antes quedaba
+      // 'error' terminal y había que pedirlo de nuevo a mano.
+      status = "queued";
+      error = null;
+      errorCode = "SERVER_RESTARTED";
+      errorDetail = "El servidor se reinició a mitad de la operación; quedó en cola y sigue sola.";
     } else if (wasCancelled) {
       // [#MEJORAS-8] Cancelación del usuario: manda sobre el timeout
       // y sobre lo que devuelva o lance el engine al abortar (puede
@@ -1103,13 +1128,14 @@ export function createRunner({
       jobStore.appendLine(id, `✖ ${error}`, "error");
     }
     const waiting = status === "waiting_window";
+    const requeued = status === "queued";
     jobStore.update(id, {
       status,
-      finishedAt: waiting ? null : new Date().toISOString(),
+      finishedAt: waiting || requeued ? null : new Date().toISOString(),
       summary, error, errorCode, errorDetail,
       nextAttemptAt: waiting ? nextAttemptAt : null,
       egressId: egressWait?.egressId ?? waitTrack?.egressId ?? thrown?.egressId ?? tracks.find(t=>t.egressId)?.egressId ?? null,
-      attempt: (job.attempt ?? 0) + (waiting ? 1 : 0),
+      attempt: (job.attempt ?? 0) + (waiting || requeued ? 1 : 0),
     });
     if (waiting) scheduleWait(jobStore.get(id));
 

@@ -227,6 +227,13 @@ const DEFAULTS = {
     max_download_attempts: 2,
     timeout_ms: 300000,
     max_downloads_per_run: 100,
+    // Fecha en que se pegó la ARL en Deemix ("YYYY-MM-DD"), SOLO la
+    // fecha, nunca el valor. Con ella spo estima el vencimiento
+    // (~90-120 días) y avisa antes (server/lib/arlExpiry.js).
+    // "" = sin aviso. Al renovar la ARL, actualizar esta fecha.
+    arl_installed_at: "",
+    arl_valid_days: 90,
+    arl_warn_days: 14,
   },
   // [#ORQUESTADOR-PARALELO] Evaluación en paralelo por pista:
   // YouTube + Deezer como primarios, SoundCloud solo 2º nivel
@@ -282,6 +289,11 @@ const DEFAULTS = {
     // server/lib/limits.js para la fórmula de estimación.
     max_job_mb: 2048,
     min_free_disk_mb: 256,
+    // Tope de jobs activos+en cola por principal (código de acceso)
+    // y global: la cola corre de 1 en 1, esto acota cuánto puede
+    // encolar cada quien (ver server/lib/limits.js).
+    max_active_jobs_per_principal: 2,
+    max_active_jobs_global: 6,
     // [#MEJORAS-17] Techo de búsqueda por pista (10 min) y timeout
     // del enriquecimiento Deezer (180 s), solo servidor: null = sin
     // techo (default en el CLI, que no cambia). El servidor inyecta
@@ -739,6 +751,27 @@ export class Config {
     }
     if (typeof dz.container !== "string" || dz.container.trim() === "") {
       errors.push("deezer_rescue.container inválido: usa el nombre del contenedor Deemix (p. ej. \"deemix\")");
+    }
+    if (
+      dz.arl_installed_at !== undefined &&
+      String(dz.arl_installed_at).trim() !== "" &&
+      !/^\d{4}-\d{2}-\d{2}$/.test(String(dz.arl_installed_at).trim())
+    ) {
+      errors.push(
+        `deezer_rescue.arl_installed_at inválido: ${dz.arl_installed_at} (usa la fecha en que pegaste la ARL en Deemix, "YYYY-MM-DD", nunca el valor de la ARL)`,
+      );
+    }
+    const dzValidDays = Number(dz.arl_valid_days);
+    if (!Number.isInteger(dzValidDays) || dzValidDays < 30 || dzValidDays > 180) {
+      errors.push(
+        `deezer_rescue.arl_valid_days inválido: ${dz.arl_valid_days} (usa un entero 30-180)`,
+      );
+    }
+    const dzWarnDays = Number(dz.arl_warn_days);
+    if (!Number.isInteger(dzWarnDays) || dzWarnDays < 1 || dzWarnDays > 60) {
+      errors.push(
+        `deezer_rescue.arl_warn_days inválido: ${dz.arl_warn_days} (usa un entero 1-60)`,
+      );
     }
     if (typeof dz.music_dir !== "string" || dz.music_dir.trim() === "") {
       errors.push("deezer_rescue.music_dir inválido: usa la carpeta de música de Deemix (p. ej. \"~/deemix/music\")");

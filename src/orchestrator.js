@@ -4425,3 +4425,123 @@ function finalize(ctx, outcome) {
     },
   };
 }
+
+// ─────────────────────────────────────────────
+// Pista suelta desde Buscar (catálogo Deezer público): sin URL de
+// Spotify ni credenciales. La metadata viene del catálogo
+// (título/artista/duración/ISRC/portada) y la descarga corre la
+// misma fase paralela YouTube+Deezer con las mismas reglas de
+// versión exacta y letra .lrc. Escribe last-run.json con la forma
+// que el runner web ya reconcilia. deps inyectables para tests.
+export const downloadSingleTrack = async (
+  searchTrack,
+  { config, onProgress, signal, deps = {} } = {},
+) => {
+  const cfg = config ?? getConfig();
+  const destination = cfg.get("paths.music");
+  const logDir = cfg.get("paths.log");
+  fs.mkdirSync(destination, { recursive: true });
+  fs.mkdirSync(logDir, { recursive: true });
+  const pythonExecutable =
+    deps.pythonExecutable ??
+    resolvePythonExecutable(cfg.get("spotify.python_executable"), { logger });
+  const track = {
+    name: searchTrack.version
+      ? `${searchTrack.title} ${searchTrack.version}`.trim()
+      : searchTrack.title,
+    artists: [searchTrack.artist],
+    artist: searchTrack.artist,
+    album_name: searchTrack.album ?? null,
+    duration: searchTrack.durationSec ?? null,
+    isrc: searchTrack.isrc ?? null,
+    cover_url: searchTrack.coverUrl ?? null,
+    song_id: null,
+    list_name: null,
+  };
+  const fallback =
+    deps.fallback ??
+    new YtDlpFallback({ config: cfg, logger, pythonExecutable });
+  const deezerRescueDownloader =
+    deps.deezerRescueDownloader ??
+    new DeezerRescueDownloader({ config: cfg, logger, pythonExecutable });
+  const soundcloudDownloader =
+    deps.soundcloudDownloader ??
+    new SoundcloudDownloader({
+      config: cfg,
+      logger,
+      ytDlpExecutable: cfg.get("spotify.yt_dlp_executable", ""),
+      pythonExecutable,
+    });
+  const lyricsFetcher = deps.lyricsFetcher ?? new LyricsFetcher(logger, cfg);
+  const lyricsMissingCache =
+    deps.lyricsMissingCache ??
+    new LyricsMissingCache({
+      logDir,
+      logger,
+      ttlMs: cfg.get("spotify.lyrics_missing_cache_ttl_ms", 30 * 24 * 3600 * 1000),
+    });
+  const recoveredFiles = new Set();
+  const lyricsMap = new Map();
+  const plainLyricsMap = new Map();
+  const coverMap = new Map();
+  const notFoundReasons = new Map();
+  const notFoundReasonCodes = new Map();
+  const startedAt = Date.now();
+  const result = await parallelOrchestratorPhase([track], {
+    fallback,
+    deezerRescueDownloader,
+    soundcloudDownloader,
+    destination,
+    lyricsFetcher,
+    lyricsMissingCache,
+    recoveredFiles,
+    lyricsMap,
+    coverMap,
+    plainLyricsMap,
+    lyricsMissingReasons: new Map(),
+    notFoundReasons,
+    notFoundReasonCodes,
+    onProgress,
+    signal,
+    logDir,
+    config: cfg,
+    ledger: deps.ledger ?? null,
+    trackTimeoutMs:
+      cfg.get("server.max_track_search_ms", null) ?? SEARCH_FALLBACK_TIMEOUT_MS,
+  });
+  const ok = result.recovered > 0;
+  const summary = {
+    total: 1,
+    ok: ok ? 1 : 0,
+    failed: ok ? 0 : 1,
+    withLyrics: lyricsMap.size,
+    lyricsMissingByReason: { rateLimited: 0, notFound: 0, unknown: 0 },
+    official: 0,
+    reuploads: 0,
+    deezerRescued: result.orchestratorStats?.deezerRescued ?? 0,
+    soundcloudRescued: result.orchestratorStats?.soundcloudRescued ?? 0,
+  };
+  const report = {
+    version: 1,
+    partial: false,
+    startedAt: new Date(startedAt).toISOString(),
+    finishedAt: new Date().toISOString(),
+    durationMs: Date.now() - startedAt,
+    exitCode: ok ? 0 : 1,
+    timestamp: new Date().toISOString(),
+    summary,
+    lyricsByFile: Object.fromEntries(lyricsMap),
+    missingTracks: result.stillNotFoundTracks,
+    perJob: [
+      {
+        collectionName: null,
+        source: `deezer-search:${searchTrack.deezerId}`,
+        metadataTracks: [track],
+      },
+    ],
+  };
+  const reportTmp = path.join(logDir, `.last-run.${process.pid}.tmp`);
+  fs.writeFileSync(reportTmp, JSON.stringify(report, null, 2));
+  fs.renameSync(reportTmp, path.join(logDir, "last-run.json"));
+  return { exitCode: ok ? 0 : 1, summary };
+};

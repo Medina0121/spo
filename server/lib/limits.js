@@ -256,3 +256,64 @@ export function deadlineAtIso({ startedAt, timeoutMs } = {}) {
   if (!Number.isFinite(start) || !Number.isFinite(t) || t < 1) return null;
   return new Date(start + t).toISOString();
 }
+
+// Tope de jobs activos+en cola por principal y global. La cola
+// corre de 1 en 1: sin tope, un dispositivo puede encolar horas de
+// trabajo y dejar al resto esperando (círculo cerrado, pero igual).
+// Identidad: el principal derivado del código de acceso (apiV2);
+// sin códigos todo es el principal local, un solo cubo. Jobs viejos
+// sin dueño (ownerPrincipal null) cuentan solo en el global: no se
+// le cargan a nadie. Defaults: 2 por principal (una corriendo y
+// una en cola, o dos en cola tras la de otro) y 6 global.
+export const DEFAULT_MAX_ACTIVE_JOBS_PER_PRINCIPAL = 2;
+export const DEFAULT_MAX_ACTIVE_JOBS_GLOBAL = 6;
+export const ACTIVE_JOB_STATUSES = [
+  "queued", "running", "downloading", "waiting_window", "egress_limited",
+];
+
+export const resolveMaxActiveJobsPerPrincipal = ({ repoConfig = {}, env = process.env } = {}) =>
+  asPositiveInt(env?.SPO_MAX_ACTIVE_JOBS_PER_PRINCIPAL) ??
+  asPositiveInt(repoConfig?.server?.max_active_jobs_per_principal) ??
+  DEFAULT_MAX_ACTIVE_JOBS_PER_PRINCIPAL;
+
+export const resolveMaxActiveJobsGlobal = ({ repoConfig = {}, env = process.env } = {}) =>
+  asPositiveInt(env?.SPO_MAX_ACTIVE_JOBS_GLOBAL) ??
+  asPositiveInt(repoConfig?.server?.max_active_jobs_global) ??
+  DEFAULT_MAX_ACTIVE_JOBS_GLOBAL;
+
+// Decisión pura: ¿cabe un job más de este principal? Primero el
+// tope propio (mensaje accionable para quien pide), luego el global.
+export const checkActiveJobLimits = ({
+  jobs = [],
+  principal = null,
+  maxPerPrincipal = DEFAULT_MAX_ACTIVE_JOBS_PER_PRINCIPAL,
+  maxGlobal = DEFAULT_MAX_ACTIVE_JOBS_GLOBAL,
+} = {}) => {
+  const active = (jobs ?? []).filter((j) => ACTIVE_JOB_STATUSES.includes(j?.status));
+  const mine = principal
+    ? active.filter((j) => (j.ownerPrincipal ?? null) === principal).length
+    : 0;
+  if (principal && mine >= maxPerPrincipal) {
+    return {
+      ok: false,
+      code: "TOO_MANY_ACTIVE_JOBS",
+      activeMine: mine,
+      activeGlobal: active.length,
+      detail:
+        `Ya hay ${mine} descarga(s) en curso o en cola de este dispositivo y el límite es ${maxPerPrincipal}. ` +
+        `Se espera a que termine una y se reintenta.`,
+    };
+  }
+  if (active.length >= maxGlobal) {
+    return {
+      ok: false,
+      code: "SERVER_QUEUE_FULL",
+      activeMine: mine,
+      activeGlobal: active.length,
+      detail:
+        `La cola del servidor está llena (${active.length} descarga(s) en curso o en cola). ` +
+        `Se espera a que avance y se reintenta.`,
+    };
+  }
+  return { ok: true, activeMine: mine, activeGlobal: active.length };
+};

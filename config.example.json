@@ -97,7 +97,10 @@
     "min_bitrate_kbps": 128,
     "max_download_attempts": 2,
     "timeout_ms": 300000,
-    "max_downloads_per_run": 100
+    "max_downloads_per_run": 100,
+    "arl_installed_at": "",
+    "arl_valid_days": 90,
+    "arl_warn_days": 14
   },
   "orchestrator": {
     "enabled": false,
@@ -124,7 +127,9 @@
     "min_free_disk_mb": 256,
     "cover_timeout_ms": 10000,
     "max_track_search_ms": null,
-    "deezer_enrich_timeout_ms": null
+    "deezer_enrich_timeout_ms": null,
+    "max_active_jobs_per_principal": 2,
+    "max_active_jobs_global": 6
   },
   "paths": {
     "music": "~/Music/Spotify",

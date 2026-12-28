@@ -370,6 +370,8 @@ Distinto del upgrade de arriba: el rescate descarga el audio completo de una pis
 
 Para activarlo: `"deezer_rescue": {"enabled": true, "container": "deemix", "music_dir": "~/deemix/music", "search_count": 5, "min_bitrate_kbps": 128, "max_download_attempts": 2, "timeout_ms": 300000}` en `config.json` y reiniciar spo.
 
+**Aviso de vencimiento de la sesión**: la ARL dura ~90–120 días, así que spo avisa antes de que muera en silencio. Al pegar la ARL en Deemix, anota solo la fecha en `config.json`: `"arl_installed_at": "2026-12-25"` dentro de `deezer_rescue` (nunca el valor de la ARL). Con `arl_valid_days: 90` (estimación conservadora) y `arl_warn_days: 14`, el servidor avisa en el log al arrancar cuando falten 14 días o ya haya vencido la estimación, y lo expone en capabilities (`deezer.session.state`: `ok`/`expiring`/`expired`; S!Play lo muestra en lenguaje llano). Sin fecha configurada no hay aviso (`not-configured`). Al renovar la ARL en Deemix, actualiza `arl_installed_at` a la fecha nueva y reinicia spo. Ojo: cerrar sesión o cambiar la contraseña invalida la ARL antes de la estimación; eso se detecta al descargar (`DEEZER_AUTH`), no con la fecha.
+
 ## SoundCloud (segundo nivel, deshabilitado)
 
 SoundCloud es la segunda fuente de audio, solo para pistas que los primarios (YouTube y Deezer) dejaron pendientes con varios fallos. Está **deshabilitado por defecto** (`soundcloud.enabled=false`): con el rescate apagado, el comportamiento es idéntico al de siempre.
@@ -467,10 +469,24 @@ declara cada salida (`id`, `kind`, `state`, `nextAttemptAt`, `poAvailable`,
 última salida y último cliente), sin exponer el token. `youtube.jsRuntime`
 declara el runtime JS detectado (Deno/Node) y su aviso. `orchestrator` declara
 si está activo, sus primarios (`youtube`, `deezer`) y su 2º nivel (`soundcloud`);
-`deezer` declara si el rescate está activo, el contenedor y si Deemix corre
-(vía `docker inspect`, sin red ni ARL); `soundcloud` declara su config.
+`deezer` declara si el rescate está activo, el contenedor, si Deemix corre
+(vía `docker inspect`, sin red ni ARL) y `deezer.session` el vencimiento
+estimado de la sesión desde `arl_installed_at`; `soundcloud` declara su config.
 Capabilities no expone IP, host, proxy crudo, código de acceso ni ARL: es
-solo diagnóstico y no hace llamadas a YouTube. `POST /api/jobs` acepta además del
+solo diagnóstico y no hace llamadas a YouTube.
+
+**Buscar (catálogo)**: `GET /api/search?q=&type=track|album|artist`,
+`GET /api/search/album/:id` y `GET /api/search/artist/:id/top`
+(autenticados, 60/min por IP) consultan la API pública de Deezer, sin
+credenciales de Spotify ni cuenta premium. Cada canción trae portada,
+duración, ISRC y vista previa temporal de 30 s (firmada: se reproduce
+al momento, nunca se guarda). Descargar una canción buscada es
+`POST /api/jobs` con `{ "searchTrack": { deezerId, title, version,
+artist, album, durationSec, isrc, coverUrl, clientOperationId } }`
+(sin la preview; campos extra se rechazan): crea un job de pista
+suelta que corre la misma fase paralela YouTube+Deezer con letra
+`.lrc`, respeta el cupo de jobs activos y deduplica la misma canción
+en curso. No hay streaming completo: solo la vista previa pública. `POST /api/jobs` acepta además del
 clásico `{ url }`:
 
 ```json
@@ -523,9 +539,25 @@ clásico `{ url }`:
   muro, el job usa `errorCode: YOUTUBE_BOT_CHECK`. Fixture del contrato compartida con
   S!Play: `test/fixtures/splay-contract-v2.json`.
 - El manifiesto `knownTracks`/`actions` vive solo en memoria: no
-  se persiste ni se loguea. Si el servidor se reinicia con el job
-  en cola, el job queda `error` como cualquier otro; al reintentar
-  tras un error terminal hay que usar otro `clientOperationId`.
+  se persiste ni se loguea. Para reanudar tras un reinicio se
+  guarda solo el mínimo (`songId` + audio sí/no + estado de letra
+  por pista, y las actions), sin títulos ni rutas del cliente.
+- **Apagón/reinicio**: un job en curso o en cola no muere. Al
+  arrancar, `running` vuelve a `queued` con `attempt+1` y
+  `errorCode: SERVER_RESTARTED`, y la cola lo reanuda sola (el
+  apagado limpio por SIGTERM hace lo mismo, ya no deja `error`
+  terminal). Lo ya descargado queda en la carpeta del job y la
+  importación del cliente es idempotente por ruta: reanudar no
+  duplica archivos en la biblioteca. `waiting_window` reprograma
+  su temporizador como siempre.
+- **Tope de activos por dispositivo**: máximo
+  `server.max_active_jobs_per_principal` jobs activos+en cola por
+  principal (código de acceso; default 2) y
+  `server.max_active_jobs_global` en total (default 6; env
+  `SPO_MAX_ACTIVE_JOBS_PER_PRINCIPAL` / `SPO_MAX_ACTIVE_JOBS_GLOBAL`).
+  Sin códigos todo es el principal local, un solo cubo. El rechazo
+  es 429 con `TOO_MANY_ACTIVE_JOBS` o `SERVER_QUEUE_FULL` y mensaje
+  llano; la idempotencia por `clientOperationId` no consume cupo.
 - Varios códigos: `SPO_ACCESS_CODES` (separados por coma) suma
   códigos al `SPO_ACCESS_CODE` de siempre, uno por persona. Cada
   código es un dueño distinto: lista, detalle, cancelación, SSE,
@@ -539,7 +571,7 @@ clásico `{ url }`:
 - **Config por job**: el `config.json` del repo fusionado con `paths.music` y `paths.log` apuntando a la carpeta del job, Deezer deshabilitado y el proxy del servidor cuando responde (ver "Proxy del servidor"). El motor (`src/orchestrator.js`) no se reescribe: se llama a `run([url], { config, onProgress })`. En un job de playlist, la subcarpeta `<Nombre>/` se crea dentro de la carpeta del job, igual que en el CLI, y el ZIP la incluye.
 - **Progreso**: `run()` acepta un `onProgress` opcional que emite `{ type: 'line'|'track'|'phase'|'summary' }`. Sin él, el CLI se comporta exactamente igual. Las líneas usan los mismos textos que el CLI loguea (sin emojis: la terminal web pasa por `stripEmojis` en `jobStore`); la fuente por pista (`official`/`reupload`) sale de la autoridad del uploader que ya calcula el scoring.
 - **Reporte**: al terminar, el reporte se reconstruye desde el `last-run.json` del job (fuente de verdad en disco) mezclado con las pistas de progreso.
-- **Limpieza**: al arrancar y tras cada job se conservan como máximo 20 jobs / 7 días; nunca se borra un job en curso. Si el servidor se reinicia a mitad de run, esos jobs quedan como `error` (el motor no tiene checkpoint para reanudar).
+- **Limpieza**: al arrancar y tras cada job se conservan como máximo 20 jobs / 7 días; nunca se borra un job en curso. Si el servidor se reinicia a mitad de run, esos jobs vuelven a la cola y se reanudan solos al arrancar (sin checkpoint por pista: la corrida se repite y reusa lo ya presente).
 - **Estado en disco**: `server/data/` está en `.gitignore`. El estado sobrevive a reinicios.
 
 ### Seguridad
