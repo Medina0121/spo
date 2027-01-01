@@ -22,6 +22,8 @@ import {
   DEFAULT_MAX_JOB_MB,
   DEFAULT_MAX_PLAYLIST_TRACKS,
   DEFAULT_MAX_TRACK_SEARCH_MS,
+  DEFAULT_MAX_ACTIVE_JOBS_GLOBAL,
+  DEFAULT_MAX_ACTIVE_JOBS_PER_PRINCIPAL,
   DEFAULT_MIN_FREE_DISK_MB,
 } from "./lib/limits.js";
 import {
@@ -37,6 +39,13 @@ import {
   validateServerSecurity,
 } from "./lib/serverSecurity.js";
 import { createJobsRouter } from "./routes/jobs.js";
+import {
+  catalogAlbumTracks,
+  catalogArtistTop,
+  catalogChart,
+  searchCatalog,
+} from "./lib/catalogSearch.js";
+import { createRateLimiter } from "./lib/rateLimit.js";
 import { createCastRouter, DEFAULT_COVER_TIMEOUT_MS } from "./routes/cast.js";
 import { getMediaTools } from "../src/utils/mediaTools.js";
 import { sharedYoutubeEgressManager } from "../src/utils/youtubeEgress.js";
@@ -115,7 +124,7 @@ export const parseAccessCodes = ({ accessCode, accessCodes, env = process.env } 
   return [...new Set(raw.map((c) => String(c ?? "").trim()).filter(Boolean))];
 };
 
-export const createApp = ({ dataDir, engine, musicDir, accessCode, accessCodes, operationDeps, metadataFetchFn, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, maxJobMb = DEFAULT_MAX_JOB_MB, minFreeDiskMb = DEFAULT_MIN_FREE_DISK_MB, maxTrackSearchMs = DEFAULT_MAX_TRACK_SEARCH_MS, deezerEnrichTimeoutMs = DEFAULT_DEEZER_ENRICH_TIMEOUT_MS, statfsFn, trustProxy = DEFAULT_TRUST_PROXY, authMaxAttempts = DEFAULT_AUTH_MAX_ATTEMPTS, authBlockMs = DEFAULT_AUTH_BLOCK_MS, requireAccessCode = false, coverTimeoutMs = DEFAULT_COVER_TIMEOUT_MS, coverSpawnFn, mediaToolsFn = null, botCheckStatusFn = null, poTokenStatusFn = null, poTokenConfig = {}, youtubeProxyUrl = "", youtubeProxyHealthTimeoutMs = 750, youtubeEgressConfig = {}, soundcloudConfig = {}, deezerRescueConfig = {}, orchestratorConfig = {}, deezerStatusFn = null, pythonExecutable = null, ytDlpExecutable = "" } = {}) => {
+export const createApp = ({ dataDir, engine, musicDir, accessCode, accessCodes, operationDeps, metadataFetchFn, localLibraryDir, maxPlaylistTracks, jobTimeoutMs, maxJobMb = DEFAULT_MAX_JOB_MB, minFreeDiskMb = DEFAULT_MIN_FREE_DISK_MB, maxTrackSearchMs = DEFAULT_MAX_TRACK_SEARCH_MS, deezerEnrichTimeoutMs = DEFAULT_DEEZER_ENRICH_TIMEOUT_MS, statfsFn, trustProxy = DEFAULT_TRUST_PROXY, authMaxAttempts = DEFAULT_AUTH_MAX_ATTEMPTS, authBlockMs = DEFAULT_AUTH_BLOCK_MS, requireAccessCode = false, coverTimeoutMs = DEFAULT_COVER_TIMEOUT_MS, coverSpawnFn, mediaToolsFn = null, botCheckStatusFn = null, poTokenStatusFn = null, poTokenConfig = {}, youtubeProxyUrl = "", youtubeProxyHealthTimeoutMs = 750, youtubeEgressConfig = {}, soundcloudConfig = {}, deezerRescueConfig = {}, orchestratorConfig = {}, deezerStatusFn = null, catalogFetchFn = null, pythonExecutable = null, ytDlpExecutable = "", maxActiveJobsPerPrincipal = DEFAULT_MAX_ACTIVE_JOBS_PER_PRINCIPAL, maxActiveJobsGlobal = DEFAULT_MAX_ACTIVE_JOBS_GLOBAL } = {}) => {
   const expectedCodes = parseAccessCodes({ accessCode, accessCodes });
   const expectedCode = expectedCodes[0] ?? "";
   // [#MEJORAS-12] Despliegue marcado como expuesto sin código: no
@@ -235,11 +244,62 @@ export const createApp = ({ dataDir, engine, musicDir, accessCode, accessCodes, 
           ? await deezerStatusFn()
           : await deezerStatus(deezerRescueConfig?.container ?? "deemix"),
         orchestrator: orchestratorConfig ?? {},
+        maxActiveJobsPerPrincipal,
+        maxActiveJobsGlobal,
       }),
     );
   });
 
-  app.use("/api/jobs", createJobsRouter({ jobStore, runner, metadataFetchFn, maxPlaylistTracks, jobTimeoutMs, maxJobMb, minFreeDiskMb, ...(statfsFn ? { statfsFn } : {}) }));
+  // Catálogo de Buscar (Deezer público, sin credenciales): tras la
+  // misma auth de /api y con tope por IP para no gastar la cuota
+  // pública con un bucle del cliente.
+  const catalogLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    max: 60,
+    message: "Demasiadas búsquedas seguidas. Se espera un minuto y se reintenta.",
+  });
+  const catalogHandler = (fn) => async (req, res) => {
+    const rate = catalogLimiter.check(req.ip ?? "unknown");
+    if (!rate.allowed) {
+      res.setHeader("Retry-After", String(rate.retryAfterSec));
+      return res.status(429).json({
+        error: "Demasiadas búsquedas seguidas. Se espera un minuto y se reintenta.",
+        errorCode: "RATE_LIMITED",
+        retryAfterSec: rate.retryAfterSec,
+      });
+    }
+    try {
+      const out = await fn(req);
+      return res.json(out);
+    } catch (err) {
+      const code = err?.code === "INVALID_SEARCH" ? "INVALID_SEARCH" : "CATALOG_SEARCH_FAILED";
+      return res.status(code === "INVALID_SEARCH" ? 400 : 502).json({
+        error:
+          code === "INVALID_SEARCH"
+            ? err.message
+            : "No se pudo consultar el catálogo de música. Se reintenta en unos minutos.",
+        errorCode: code,
+        errorDetail: err?.message ?? null,
+      });
+    }
+  };
+  const catalogDeps = catalogFetchFn ? { fetchFn: catalogFetchFn } : {};
+  // Antes de /api/search a secas no hace falta orden (rutas distintas),
+  // pero queda junto: chart para Buscar vacío, misma auth y tope.
+  app.get("/api/search/chart", catalogHandler((req) =>
+    catalogChart({ limit: req.query.limit, ...catalogDeps }),
+  ));
+  app.get("/api/search", catalogHandler((req) =>
+    searchCatalog({ q: req.query.q, type: req.query.type ?? "track", limit: req.query.limit, ...catalogDeps }),
+  ));
+  app.get("/api/search/album/:id", catalogHandler((req) =>
+    catalogAlbumTracks({ albumId: req.params.id, ...catalogDeps }),
+  ));
+  app.get("/api/search/artist/:id/top", catalogHandler((req) =>
+    catalogArtistTop({ artistId: req.params.id, ...catalogDeps }),
+  ));
+
+  app.use("/api/jobs", createJobsRouter({ jobStore, runner, metadataFetchFn, maxPlaylistTracks, jobTimeoutMs, maxJobMb, minFreeDiskMb, maxActiveJobsPerPrincipal, maxActiveJobsGlobal, ...(statfsFn ? { statfsFn } : {}) }));
   // [#MEJORAS-14] Timeout duro del ffmpeg de la portada y caché en
   // memoria (ver server/routes/cast.js); `coverSpawnFn` solo se pasa
   // en tests, en producción es el spawn real.

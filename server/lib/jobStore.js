@@ -256,8 +256,22 @@ export function createJobStore(dataDir) {
       if (job.apiVersion === undefined) job.apiVersion = 1;
       if (job.clientOperationId === undefined) job.clientOperationId = null;
       if (job.operation === undefined) job.operation = null;
+      if (job.searchTrack === undefined) job.searchTrack = null;
       job.nextAttemptAt ??= null; job.egressId ??= null; job.attempt ??= 0;
-      if (["running","downloading"].includes(job.status)) { job.status="queued"; job.nextAttemptAt=null; persist(job); }
+      if (["running","downloading"].includes(job.status)) {
+        // Apagón/reinicio a mitad de job: vuelve a la cola y el
+        // runner lo reanuda solo al arrancar. attempt+1 y causa
+        // real visibles; lo ya descargado queda en su carpeta y el
+        // motor reusa lo presente, sin duplicar en la biblioteca
+        // (la importación del cliente es idempotente por ruta).
+        job.status = "queued";
+        job.nextAttemptAt = null;
+        job.attempt = (job.attempt ?? 0) + 1;
+        job.error = null;
+        job.errorCode = "SERVER_RESTARTED";
+        job.errorDetail = "El servidor se reinició a mitad de la operación; quedó en cola y sigue sola.";
+        persist(job);
+      }
       // queued/waiting_window/egress_limited sobreviven: runner los reanuda.
       jobs.set(job.id, job);
     } catch {
@@ -290,6 +304,8 @@ export function createJobStore(dataDir) {
         apiVersion: extras.apiVersion ?? 1,
         clientOperationId: extras.clientOperationId ?? null,
         operation: extras.operation ?? null,
+        // Pista de Buscar (metadata de catálogo, sin preview firmado).
+        searchTrack: extras.searchTrack ?? null,
         status: "queued", nextAttemptAt:null, egressId:null, attempt:0,
         createdAt: now,
         startedAt: null,
@@ -324,11 +340,11 @@ export function createJobStore(dataDir) {
     // runner usa peekRequest.
     attachRequest(id, request) {
       const job = jobs.get(id);
-      if (job) { job._request = request; job._resumeRequest = request ? { kind:request.kind??null, known:(request.knownTracks??[]).map(t=>({songId:t.songId,state:t.state??null,lyricsState:t.lyricsState??null})), actions:(request.actions??[]).map(a=>({songId:a.songId,type:a.type})) } : null; persist(job); }
+      if (job) { job._request = request; job._resumeRequest = request ? { kind:request.kind??null, known:(request.knownTracks??[]).map(t=>({songId:t.songId,audio:t.audio===true,lyrics:["synced","plain","none"].includes(t.lyrics)?t.lyrics:"none"})), actions:(request.actions??[]).map(a=>({songId:a.songId,type:a.type})), options:request.options??{} } : null; persist(job); }
     },
 
     peekRequest(id) {
-      const r=jobs.get(id)?._request ?? jobs.get(id)?._resumeRequest ?? null; return r ? {...r, knownTracks:r.knownTracks??r.known??[]} : null;
+      const r=jobs.get(id)?._request ?? jobs.get(id)?._resumeRequest ?? null; return r ? {...r, knownTracks:(r.knownTracks??r.known??[]).map(t=>({songId:t.songId,audio:t.audio===true,lyrics:["synced","plain","none"].includes(t.lyrics)?t.lyrics:"none"}))} : null;
     },
 
     list() {

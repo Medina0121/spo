@@ -20,7 +20,10 @@ import {
   resolveMaxTrackSearchMs,
   resolveMinFreeDiskMb,
   resolveJobTimeoutMs,
+  resolveMaxActiveJobsGlobal,
+  resolveMaxActiveJobsPerPrincipal,
 } from "./lib/limits.js";
+import { arlSessionStatus, arlStartupWarning } from "./lib/arlExpiry.js";
 import {
   resolveAuthAttempts,
   resolveRequireAccessCode,
@@ -146,6 +149,18 @@ if (trustProxy > 0) console.log(`Trust proxy: ${trustProxy} salto(s) de confianz
   }
 }
 
+const maxActiveJobsPerPrincipal = resolveMaxActiveJobsPerPrincipal({ repoConfig });
+const maxActiveJobsGlobal = resolveMaxActiveJobsGlobal({ repoConfig });
+console.log(
+  `Tope de jobs activos: ${maxActiveJobsPerPrincipal} por dispositivo, ${maxActiveJobsGlobal} en total`,
+);
+// Aviso de vencimiento estimado de la sesión de rescate: solo si
+// hay fecha configurada y vence pronto o ya venció la estimación.
+const arlWarning = arlStartupWarning(
+  arlSessionStatus({ deezerRescue: repoConfig.deezer_rescue ?? {} }),
+);
+if (arlWarning) console.warn(`⚠️  ${arlWarning}`);
+
 const { app, jobStore, runner } = createApp({
   dataDir,
   localLibraryDir,
@@ -167,6 +182,8 @@ const { app, jobStore, runner } = createApp({
   // el servidor los lee del config.json del repo y los pasa a la
   // app; apagados por defecto en src/config.js.
   deezerRescueConfig: repoConfig.deezer_rescue ?? {},
+  maxActiveJobsPerPrincipal,
+  maxActiveJobsGlobal,
   orchestratorConfig: repoConfig.orchestrator ?? {},
   youtubeEgressConfig: { statePath: repoConfig.youtube?.egress_state_path || `${repoConfig.paths?.log || "logs"}/youtube-egress.json`, cooldownMs: repoConfig.spotify?.bot_check_cooldown_ms, minIntervalMs: repoConfig.youtube?.egress_min_interval_ms, budgetPerHour: repoConfig.youtube?.egress_budget_per_hour },
   youtubeProxyHealthTimeoutMs: repoConfig.youtube?.proxy_health_timeout_ms ?? 750,
